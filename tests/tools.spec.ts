@@ -54,10 +54,10 @@ class FakeHelper implements HelperLike {
   dispose(): void {}
 }
 
-function setup(options: { vision?: boolean; mode?: Settings['accessMode']; typing?: Settings['typingMode']; skills?: SkillStore; autoApprove?: boolean; harnessUrl?: string } = {}) {
+function setup(options: { vision?: boolean; mode?: Settings['accessMode']; typing?: Settings['typingMode']; skills?: SkillStore; autoApprove?: boolean; autoScreenshot?: boolean; harnessUrl?: string } = {}) {
   const helper = new FakeHelper()
   const access = new AccessControl()
-  const settings = { ...SETTINGS, accessMode: options.mode ?? 'per-app', typingMode: options.typing ?? SETTINGS.typingMode, harnessUrl: options.harnessUrl }
+  const settings = { ...SETTINGS, accessMode: options.mode ?? 'per-app', typingMode: options.typing ?? SETTINGS.typingMode, autoScreenshot: options.autoScreenshot ?? SETTINGS.autoScreenshot, harnessUrl: options.harnessUrl }
   const overlay = new OverlayController(helper, () => settings, () => {})
   const computer = new Computer(helper, access, overlay, () => settings)
   const saved: number[] = []
@@ -77,6 +77,21 @@ function setup(options: { vision?: boolean; mode?: Settings['accessMode']; typin
   const render = (name: string, value: unknown) => tool(name).output.render({}, value as never)
   return { helper, overlay, access, run, render, saved, cancelled: () => cancelled }
 }
+
+describe('automatic screenshots when opening apps or switching displays', () => {
+  it.each([true, false])('respects autoScreenshot=%s and still serves explicit screenshots', async autoScreenshot => {
+    const t = setup({ mode: 'allow-all', autoScreenshot })
+    const opened = await t.run('open_application', { name: 'Chrome' })
+    expect(opened.text).toContain('chrome.exe')
+    expect(Boolean(opened.image)).toBe(autoScreenshot)
+    expect((await t.run('switch_display', {})).image).toBeUndefined()
+    const switched = await t.run('switch_display', { index: 0 })
+    expect(switched.text).toContain('Switched to display 0')
+    expect(Boolean(switched.image)).toBe(autoScreenshot)
+    expect(t.helper.calls.filter(call => call.cmd === 'screenshot')).toHaveLength(autoScreenshot ? 2 : 0)
+    expect((await t.run('computer', { action: 'screenshot' })).image).toBeDefined()
+  })
+})
 
 describe('browser host and semantic actions', () => {
   const target = { role: 'Button', name: 'Open', runtimeId: '42,1,2', x: 100, y: 100, width: 100, height: 40 }

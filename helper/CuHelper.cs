@@ -279,7 +279,12 @@ namespace DshComputerUse
                 case "settle": return Screen2.Settle(r);
                 case "cursor": { Native.POINT p; Native.GetCursorPos(out p); return Pt(p.X, p.Y); }
                 case "move": using (new PassThrough()) { Overlay.Dodge(Args.Int(r, "x", 0), Args.Int(r, "y", 0)); Input.Move(Args.Int(r, "x", 0), Args.Int(r, "y", 0)); } return null;
-                case "click": using (new PassThrough()) return Input.Click(r);
+                case "click":
+                    Native.POINT clickPoint;
+                    if (Args.Has(r, "x")) clickPoint = new Native.POINT(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
+                    else if (!Native.GetCursorPos(out clickPoint)) throw new Exception("Cannot read cursor position");
+                    using (CardLayer.UncoverClick(clickPoint))
+                    using (new PassThrough()) return Input.Click(r);
                 case "button": using (new PassThrough()) return Input.Button(r);
                 case "drag": using (new PassThrough()) return Input.Drag(r);
                 case "scroll": using (new PassThrough()) return Input.Scroll(r);
@@ -1005,6 +1010,57 @@ namespace DshComputerUse
             var r = Frame(Hwnd);
             r.Inflate(32, 32);
             return new Hidden(r.IntersectsWith(area) ? Hwnd : IntPtr.Zero);
+        }
+
+        // Chromium cards can swallow SendInput even after WS_EX_TRANSPARENT has
+        // changed the hit test. Hide the card through dispatch only when it covers
+        // the click, keeping its position, z-order and the work window's focus.
+        public static IDisposable UncoverClick(Native.POINT point)
+        {
+            var hwnd = Hwnd;
+            if (!Live()) return null;
+            Native.RECT rect;
+            if (!Native.GetWindowRect(hwnd, out rect)) throw new Exception("Cannot verify the control card bounds");
+            if (point.X < rect.Left || point.X >= rect.Right || point.Y < rect.Top || point.Y >= rect.Bottom) return null;
+            if (Native.GetForegroundWindow() == hwnd) throw new Exception("The control card is focused. Focus the work window before clicking.");
+            object expected;
+            if (!Windows.At(point.X, point.Y).TryGetValue("hwnd", out expected))
+                throw new Exception("No work window found under the control card");
+            var uncovered = new Uncovered(hwnd);
+            try
+            {
+                object hit;
+                if (!Windows.At(point.X, point.Y).TryGetValue("hwnd", out hit) || !Object.Equals(expected, hit))
+                    throw new Exception("The window under the control card changed. Look again before clicking.");
+                return uncovered;
+            }
+            catch
+            {
+                uncovered.Dispose();
+                throw;
+            }
+        }
+
+        sealed class Uncovered : IDisposable
+        {
+            // NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | NOOWNERZORDER.
+            const uint PreservePlacement = 0x0217;
+            readonly IntPtr hwnd;
+
+            public Uncovered(IntPtr hwnd)
+            {
+                this.hwnd = hwnd;
+                if (!Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, PreservePlacement | 0x0080)
+                    || Native.IsWindowVisible(hwnd))
+                    throw new Exception("Cannot hide the control card for the click");
+            }
+
+            public void Dispose()
+            {
+                if (Hwnd == hwnd && Native.IsWindow(hwnd)
+                    && !Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, PreservePlacement | 0x0040))
+                    Native.ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
+            }
         }
 
         sealed class Hidden : IDisposable
@@ -1900,11 +1956,10 @@ namespace DshComputerUse
                 if (String.Join(",", el.GetRuntimeId()) == runtimeId) { target = el; break; }
                 if (el.Current.ControlType == ControlType.Window) break;
             }
-            // A point that resolves to something else (another window's tree owns the
-            // hit, e.g. an overlay above the target) is not a changed target: report
-            // that no semantic action ran and let the host use its verified pointer
-            // click, which the card already lets through.
-            if (target == null || target.Current.IsOffscreen) return result;
+            // Some providers stop the hit test at a host pane. The caller can
+            // re-resolve the control and verify its window before a pointer click.
+            if (target == null) return result;
+            if (target.Current.IsOffscreen) throw new Exception("The named target is offscreen");
             if (!target.Current.IsEnabled)
                 throw new Exception("The named target is disabled");
             object pattern = null;

@@ -207,7 +207,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
 
   tools.push(defineTool({
     name: 'open_application',
-    description: 'Open an app by name (e.g. "Chrome", "记事本", "微信", "Excel"), an .exe path, or a URL, or bring it to the front if it is already running. Faster and more reliable than clicking the taskbar or Start menu. Returns a screenshot.',
+    description: 'Open an app by name (e.g. "Chrome", "记事本", "微信", "Excel"), an .exe path, or a URL, or bring it to the front if it is already running. Faster and more reliable than clicking the taskbar or Start menu. Includes a screenshot when automatic screenshots are enabled and the model supports images.',
     parameters: {
       name: { type: 'string', required: true, description: 'App name as shown in the Start menu, an executable path, or an http(s) URL.' },
       new_instance: { type: 'boolean', description: 'Open a separate browser window for a URL, or start another app instance. Use only when explicitly requested.' },
@@ -217,9 +217,9 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
       const text = await openApp(String((args as { name: string }).name ?? ''), (args as { new_instance?: boolean }).new_instance === true, call)
+      if (!call.vision || !computer.settings().autoScreenshot) return { text }
       await computer.settle(call.signal)
-      const shot = call.vision ? await computer.screenshot() : undefined
-      return withShot(host, text, shot, call)
+      return withShot(host, text, await computer.screenshot(), call)
     },
     presentCall: args => card(`打开应用 · ${(args as { name?: string }).name ?? ''}`),
   }))
@@ -479,7 +479,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       const rows = await computer.refreshDisplays()
       const list = rows.map((d, i) => `${i}: ${d.width}x${d.height} at (${d.x}, ${d.y}), ${Math.round(d.dpi / 96 * 100)}% scale${d.primary ? ', primary' : ''}${i === computer.currentIndex ? ' ← current' : ''}`).join('\n')
       if (index === undefined) return { text: list }
-      const shot = call.vision ? await computer.screenshot() : undefined
+      const shot = call.vision && computer.settings().autoScreenshot ? await computer.screenshot() : undefined
       return withShot(host, `Switched to display ${index}.\n${list}`, shot, call)
     },
     presentCall: () => card('切换显示器'),

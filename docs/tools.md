@@ -7,12 +7,12 @@
 | `computer` | 截图、点击、移动、拖动、滚动、输入、按键、等待和放大。 |
 | `computer_batch` | 按顺序执行多个动作，遇错即停。默认在末尾回传一张截图。 |
 | `ui_elements` | 读取窗口的 UI Automation 控件，包括打开的菜单。传入 `text: true` 读取窗口文字。 |
-| `open_application` | 按应用名或 exe 路径启动应用，或聚焦已有窗口。可从系统托盘恢复应用。打开 HTTP(S) 地址时，优先在当前已核验且获准的 Chrome 窗口中开新标签。其他浏览器或明确要求 `new_instance: true` 时，使用默认浏览器的新窗口。 |
+| `open_application` | 按应用名或 exe 路径启动应用，或聚焦已有窗口。可从系统托盘恢复应用。打开 HTTP(S) 地址时，优先在当前已核验且获准的 Chrome 窗口中开新标签。其他浏览器或明确要求 `new_instance: true` 时，使用默认浏览器的新窗口。启用自动截图且模型支持图片时附上截图。 |
 
 要沿用当前 Chrome，先按应用名聚焦它，再将网址传给 `open_application`。如果同一窗口里有本轮记录的 DSH Web 标签，插件只会操作新开的工作标签页面，标签栏、整窗快捷键和原 DSH 标签仍受保护。
 | `windows` | 列出、聚焦、最小化、最大化、还原或关闭窗口。`tidy` 将原本最小化或在托盘的窗口放回原状态，并列出本轮打开的窗口。 |
 | `clipboard` | 读写剪贴板文本。 |
-| `switch_display` | 切换当前截图所在的屏幕。 |
+| `switch_display` | 列出显示器，或切换截图和坐标所用的屏幕。启用自动截图且模型支持图片时，切换后附上新屏幕截图。 |
 | `request_access` / `list_granted_applications` | 申请目标应用的权限及查询授权状态。 |
 | `app_skill` | 通过 `list`、`read`、`append`、`write` 管理应用操作笔记。单份上限 4000 字。 |
 

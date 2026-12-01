@@ -11,8 +11,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const SETTINGS: Settings = {
-  accessMode: 'per-app', blockedApps: [], overlay: true, overlayLabel: 'DeepSeek Harness', hostWindow: 'keep', cardOpacity: 80,
-  maxLongEdge: 1366, maxPixels: 1_150_000, jpegQuality: 80, autoScreenshot: true, settleMs: 0, pauseOnUserInput: true, userIdleMs: 50, typingMode: 'paste', quickSteps: false,
+  accessMode: 'per-app', defaultSessionEnabled: false, blockedApps: [], overlay: true, overlayLabel: 'DeepSeek Harness', hostWindow: 'keep', cardOpacity: 80,
+  maxLongEdge: 1366, maxPixels: 1_150_000, jpegQuality: 80, autoScreenshot: true, autoScreenshotDetail: 'standard', settleMs: 0, pauseOnUserInput: true, userIdleMs: 50, typingMode: 'paste', quickSteps: false, nativeHelper: true,
 }
 const CHROME = { hwnd: 11, exe: 'chrome.exe', title: 'GitHub - Google Chrome', pid: 1, className: 'Chrome_WidgetWin_1', path: '', x: 0, y: 0, width: 2560, height: 1504, minimized: false, maximized: true }
 const HOST = { ...CHROME, hwnd: 22, exe: 'DeepSeek Harness.exe', title: 'chat — DeepSeek Harness' }
@@ -54,10 +54,10 @@ class FakeHelper implements HelperLike {
   dispose(): void {}
 }
 
-function setup(options: { vision?: boolean; mode?: Settings['accessMode']; typing?: Settings['typingMode']; skills?: SkillStore; autoApprove?: boolean; autoScreenshot?: boolean; harnessUrl?: string } = {}) {
+function setup(options: { vision?: boolean; mode?: Settings['accessMode']; typing?: Settings['typingMode']; skills?: SkillStore; autoApprove?: boolean; autoScreenshot?: boolean; autoScreenshotDetail?: Settings['autoScreenshotDetail']; harnessUrl?: string } = {}) {
   const helper = new FakeHelper()
   const access = new AccessControl()
-  const settings = { ...SETTINGS, accessMode: options.mode ?? 'per-app', typingMode: options.typing ?? SETTINGS.typingMode, autoScreenshot: options.autoScreenshot ?? SETTINGS.autoScreenshot, harnessUrl: options.harnessUrl }
+  const settings = { ...SETTINGS, accessMode: options.mode ?? 'per-app', typingMode: options.typing ?? SETTINGS.typingMode, autoScreenshot: options.autoScreenshot ?? SETTINGS.autoScreenshot, autoScreenshotDetail: options.autoScreenshotDetail ?? SETTINGS.autoScreenshotDetail, harnessUrl: options.harnessUrl }
   const overlay = new OverlayController(helper, () => settings, () => {})
   const computer = new Computer(helper, access, overlay, () => settings)
   const saved: number[] = []
@@ -784,5 +784,104 @@ describe('sessions that never prompt for approval', () => {
   it('still never grants DeepSeek Harness itself', async () => {
     const t = setup({ autoApprove: true })
     await expect(t.run('open_application', { name: 'DeepSeek Harness' })).rejects.toThrow(/not granted/)
+  })
+})
+
+describe('screenshot budget and deduplication (#15)', () => {
+  it('deduplicates explicit screenshot and zoom unless force=true is passed', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: false })
+    const original = t.helper.call.bind(t.helper)
+    t.helper.call = async <T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
+      if (cmd === 'screenshot' && args.compare === true) {
+        t.helper.calls.push({ cmd, args })
+        return { unchanged: true } as T
+      }
+      return original<T>(cmd, args)
+    }
+
+    const lastShotArgs = () => t.helper.calls.filter(c => c.cmd === 'screenshot').at(-1)?.args
+
+    const sameShot = await t.run('computer', { action: 'screenshot' })
+    expect(sameShot.image).toBeUndefined()
+    expect(sameShot.text).toContain('Screenshot unchanged')
+    expect(lastShotArgs()).toMatchObject({ compare: true, slot: 'full' })
+
+    const forcedShot = await t.run('computer', { action: 'screenshot', force: true })
+    expect(forcedShot.image).toBeDefined()
+    expect(lastShotArgs()?.compare).toBeUndefined()
+
+    const sameZoom = await t.run('computer', { action: 'zoom', region: [0, 0, 400, 300] })
+    expect(sameZoom.image).toBeUndefined()
+    expect(sameZoom.text).toContain('unchanged')
+    expect(lastShotArgs()).toMatchObject({ compare: true, slot: 'zoom' })
+
+    const forcedZoom = await t.run('computer', { action: 'zoom', region: [0, 0, 400, 300], force: true })
+    expect(forcedZoom.image).toBeDefined()
+    expect(lastShotArgs()?.compare).toBeUndefined()
+  })
+
+  it('does not fall back to a full freshShot when a batch ends with an unchanged zoom', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: true })
+    const original = t.helper.call.bind(t.helper)
+    t.helper.call = async <T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
+      if (cmd === 'screenshot' && args.slot === 'zoom' && args.compare === true) {
+        t.helper.calls.push({ cmd, args })
+        return { unchanged: true } as T
+      }
+      return original<T>(cmd, args)
+    }
+
+    const result = await t.run('computer_batch', { actions: [{ action: 'key', text: 'Return' }, { action: 'zoom', region: [0, 0, 400, 300] }] })
+    expect(result.image).toBeUndefined()
+    expect(result.text).toContain('unchanged')
+    expect(t.helper.calls.filter(c => c.cmd === 'screenshot')).toHaveLength(1)
+  })
+
+  it('uses compact auto-screenshots or detail=low and keeps subsequent click coordinates exact', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: true, autoScreenshotDetail: 'compact' })
+    const lowShot = await t.run('computer', { action: 'screenshot', detail: 'low', force: true })
+    expect(lowShot.image).toBeDefined()
+    const shotArgs = t.helper.calls.find(c => c.cmd === 'screenshot')!.args
+    const lowW = Number(shotArgs.outWidth)
+    const lowH = Number(shotArgs.outHeight)
+    expect(lowW).toBeLessThan(1100)
+    expect(Number(shotArgs.quality)).toBeLessThan(80)
+
+    // Clicking the center of the compact screenshot must still hit the exact center of the 2560x1600 display.
+    await t.run('computer', { action: 'left_click', coordinate: [Math.round(lowW / 2), Math.round(lowH / 2)] })
+    const click = t.helper.calls.find(c => c.cmd === 'click')!
+    expect(Number(click.args.x)).toBeGreaterThanOrEqual(1275)
+    expect(Number(click.args.x)).toBeLessThanOrEqual(1285)
+    expect(Number(click.args.y)).toBeGreaterThanOrEqual(795)
+    expect(Number(click.args.y)).toBeLessThanOrEqual(805)
+  })
+})
+
+describe('click target metadata and repeat warning (#17)', () => {
+  it('warns starting on the 3rd click at the same spot and passes label coordinates', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: false })
+    const r1 = await t.run('computer', { action: 'left_click', coordinate: [300, 200] })
+    const r2 = await t.run('computer', { action: 'left_click', coordinate: [302, 201] })
+    const r3 = await t.run('computer', { action: 'left_click', coordinate: [301, 200] })
+    expect(r1.text).not.toContain('same spot clicked')
+    expect(r2.text).not.toContain('same spot clicked')
+    expect(r3.text).toContain('same spot clicked 3 times — screenshot before clicking again')
+    const clickCall = t.helper.calls.find(c => c.cmd === 'click')!
+    expect(clickCall.args.labelX).toBe(300)
+    expect(clickCall.args.labelY).toBe(200)
+  })
+
+  it('honors structured repeat count returned by the helper', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: false })
+    const original = t.helper.call.bind(t.helper)
+    t.helper.call = async <T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
+      if (cmd === 'click') {
+        t.helper.calls.push({ cmd, args })
+        return { x: args.x, y: args.y, button: 'right', count: 1, repeat: 4 } as T
+      }
+      return original<T>(cmd, args)
+    }
+    const r = await t.run('computer', { action: 'right_click', coordinate: [120, 80] })
+    expect(r.text).toContain('same spot clicked 4 times — screenshot before clicking again')
   })
 })

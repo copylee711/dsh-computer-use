@@ -401,9 +401,15 @@ namespace DshComputerUse
             finally { bmp.UnlockBits(data); }
         }
 
-        /** What the screen looked like in the last screenshot the model was shown. */
-        static byte[] marked;
-        static string markedRect;
+        /** What the screen looked like in the last screenshot the model was shown (per slot: full vs zoom). */
+        sealed class MarkedFrame
+        {
+            public string Rect;
+            public byte[] Sample;
+            public long OutPixels;
+            public int Quality;
+        }
+        static readonly Dictionary<string, MarkedFrame> markedBySlot = new Dictionary<string, MarkedFrame>();
 
         static string RectKey(int x, int y, int w, int h) { return x + "," + y + "," + w + "," + h; }
 
@@ -491,16 +497,26 @@ namespace DshComputerUse
                 bool compare = Args.Bool(r, "compare", false), mark = Args.Bool(r, "mark", false) || compare;
                 if (mark)
                 {
+                    string slot = Args.Str(r, "slot", "full");
+                    if (slot.Length == 0) slot = "full";
                     string key = RectKey(x, y, w, h);
                     byte[] sample = SampleBitmap(bmp);
-                    if (compare && marked != null && markedRect == key && Changed(marked, sample) < Args.Double(r, "threshold", 0.0005))
+                    long outPixels = (long)ow * oh;
+                    MarkedFrame prev;
+                    if (compare && markedBySlot.TryGetValue(slot, out prev) && prev.Rect == key
+                        && outPixels <= prev.OutPixels && quality <= prev.Quality
+                        && Changed(prev.Sample, sample) < Args.Double(r, "threshold", 0.0005))
                     {
                         var same = new Dictionary<string, object>();
                         same["unchanged"] = true;
                         return same;
                     }
-                    marked = sample;
-                    markedRect = key;
+                    var next = new MarkedFrame();
+                    next.Rect = key;
+                    next.Sample = sample;
+                    next.OutPixels = outPixels;
+                    next.Quality = quality;
+                    markedBySlot[slot] = next;
                 }
                 Bitmap output = bmp;
                 Bitmap scaled = null;
@@ -625,18 +641,75 @@ namespace DshComputerUse
             Send(list);
         }
 
+        sealed class ClickRecord
+        {
+            public int X;
+            public int Y;
+            public DateTime At;
+        }
+        static readonly List<ClickRecord> ClickHistory = new List<ClickRecord>();
+        static readonly object ClickLock = new object();
+
+        static int NoteClick(int x, int y)
+        {
+            var now = DateTime.UtcNow;
+            var cutoff = now.AddMinutes(-2);
+            lock (ClickLock)
+            {
+                int removeCount = 0;
+                while (removeCount < ClickHistory.Count && ClickHistory[removeCount].At < cutoff) removeCount++;
+                if (removeCount > 0) ClickHistory.RemoveRange(0, removeCount);
+                var rec = new ClickRecord();
+                rec.X = x;
+                rec.Y = y;
+                rec.At = now;
+                ClickHistory.Add(rec);
+                int hits = 0;
+                for (int i = 0; i < ClickHistory.Count; i++)
+                {
+                    var item = ClickHistory[i];
+                    if (Math.Abs(item.X - x) <= 24 && Math.Abs(item.Y - y) <= 24) hits++;
+                }
+                return hits;
+            }
+        }
+
         public static object Click(Dictionary<string, object> r)
         {
-            if (Args.Has(r, "x"))
+            int x, y;
+            bool moved = Args.Has(r, "x");
+            if (moved)
             {
-                int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0);
+                x = Args.Int(r, "x", 0);
+                y = Args.Int(r, "y", 0);
                 Overlay.Dodge(x, y);
                 Move(x, y);
-                Thread.Sleep(30);
             }
-            uint down, up; Flags(Args.Str(r, "button", "left"), out down, out up);
+            else
+            {
+                Native.POINT pos;
+                if (!Native.GetCursorPos(out pos)) { x = 0; y = 0; }
+                else { x = pos.X; y = pos.Y; }
+            }
+            string button = Args.Str(r, "button", "left");
+            if (button != "right" && button != "middle") button = "left";
+            uint down, up; Flags(button, out down, out up);
             int count = Math.Max(1, Math.Min(3, Args.Int(r, "count", 1)));
             var mods = Args.Ints(r, "modifiers");
+            string coordLabel = Args.Has(r, "labelX") && Args.Has(r, "labelY")
+                ? Args.Int(r, "labelX", x) + ", " + Args.Int(r, "labelY", y)
+                : x + ", " + y;
+            bool showTarget = Overlay.ShowClickTarget;
+            if (showTarget)
+            {
+                string preVerb = count >= 3 ? "三击" : count == 2 ? "双击" : button == "right" ? "右键" : button == "middle" ? "中键" : "点击";
+                Overlay.Mark(x, y, preVerb + " " + coordLabel, Color.FromArgb(217, 119, 87), 2000, false);
+                Thread.Sleep(200);
+            }
+            else if (moved)
+            {
+                Thread.Sleep(30);
+            }
             Modifiers(mods, false);
             try
             {
@@ -649,7 +722,18 @@ namespace DshComputerUse
                 }
             }
             finally { Modifiers(mods, true); }
-            return null;
+            if (showTarget)
+            {
+                Overlay.MarkResult(x, y, button, count, coordLabel);
+            }
+            int repeat = NoteClick(x, y);
+            var result = new Dictionary<string, object>();
+            result["x"] = x;
+            result["y"] = y;
+            result["button"] = button;
+            result["count"] = count;
+            result["repeat"] = repeat;
+            return result;
         }
 
         public static object Button(Dictionary<string, object> r)
@@ -2479,6 +2563,11 @@ namespace DshComputerUse
         {
             Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200); // NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER
         }
+
+        public void SetCapturable(bool capturable)
+        {
+            try { Native.SetWindowDisplayAffinity(Handle, capturable ? 0u : 0x11u); } catch (Exception) { }
+        }
     }
 
     /** The progress card's instruction box: a small focusable window laid over the card's field. */
@@ -2553,6 +2642,10 @@ namespace DshComputerUse
         static Native.LowLevelKeyboardProc hookProc;
         static volatile bool visible;
         static volatile bool paused;
+        static volatile bool clickTargetEnabled = true;
+        static LayeredForm markForm;
+        static DateTime markExpiresAt = DateTime.MinValue;
+        static bool markActive;
         static int lastTyping = int.MinValue / 2;
         static int lastEmit;
         static readonly object RectLock = new object();
@@ -2636,6 +2729,7 @@ namespace DshComputerUse
                     catch (Exception) { icon = null; }
                 }
                 petAlpha = (byte)Math.Max(90, Math.Min(255, Args.Int(r, "petOpacity", 90) * 255 / 100));
+                clickTargetEnabled = Args.Bool(r, "glow", true);
                 if (visible && !petFinished) { RenderPill(); return; }
                 if (visible) HideCore(); // the previous run's "done" card is still up
                 petMode = Args.Bool(r, "pet", false);
@@ -2728,6 +2822,7 @@ namespace DshComputerUse
             Ui(delegate
             {
                 if (!visible || !petMode) { HideCore(); return; }
+                HideMark();
                 CloseInput(false);
                 foreach (var g in glows) g.Close();
                 glows.Clear();
@@ -2755,6 +2850,7 @@ namespace DshComputerUse
         static void HideCore()
         {
             {
+                HideMark();
                 CloseInput(false);
                 petFinished = false;
                 visible = false;
@@ -2775,6 +2871,141 @@ namespace DshComputerUse
         {
             if (thread == null) return;
             try { Hide(); Ui(delegate { Application.ExitThread(); }); } catch (Exception) { }
+        }
+
+        public static bool ShowClickTarget { get { return visible && clickTargetEnabled; } }
+
+        static void MonitorAt(int x, int y, out float scale, out Rectangle bounds)
+        {
+            scale = 1f;
+            bounds = Rectangle.Empty;
+            bool found = false;
+            foreach (Dictionary<string, object> d in Screen2.Displays())
+            {
+                var r = new Rectangle((int)d["x"], (int)d["y"], (int)d["width"], (int)d["height"]);
+                float s = (int)d["dpi"] / 96f;
+                if (r.Contains(x, y)) { scale = s; bounds = r; return; }
+                if (!found || (bool)d["primary"]) { scale = s; bounds = r; found = true; }
+            }
+        }
+
+        static Bitmap DrawMark(string text, Color color, float scale, bool labelAbove, out int cx, out int cy)
+        {
+            float s = Math.Max(0.75f, scale);
+            float px = 1.333f * s;
+            float ringR = 18f * s;
+            float arm = 25f * s;
+            float gap = 6f * s;
+            float pad = 4f * s;
+            float labelGap = 6f * s;
+            using (var font = new Font("Microsoft YaHei UI", 8.5f * px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var probe = new Bitmap(1, 1))
+            using (var mg = Graphics.FromImage(probe))
+            using (var fmt = new StringFormat(StringFormat.GenericTypographic))
+            {
+                mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+                SizeF textSize = string.IsNullOrEmpty(text) ? SizeF.Empty : mg.MeasureString(text, font, 10000, fmt);
+                float pillPadX = 8f * s, pillPadY = 3f * s;
+                float pillW = textSize.Width > 0 ? textSize.Width + 2f * pillPadX : 0f;
+                float pillH = textSize.Height > 0 ? textSize.Height + 2f * pillPadY : 0f;
+                float ringSpan = 2f * (arm + pad);
+                int W = (int)Math.Ceiling(Math.Max(ringSpan, pillW + 2f * pad));
+                if (W % 2 == 1) W++;
+                int H = (int)Math.Ceiling(ringSpan + (pillH > 0 ? labelGap + pillH + pad : 0f));
+                cx = W / 2;
+                cy = labelAbove && pillH > 0 ? (int)Math.Round(pad + pillH + labelGap + arm) : (int)Math.Round(pad + arm);
+
+                var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+                    // Soft tinted halo inside the ring so the mark reads clearly in screenshots.
+                    using (var fill = new SolidBrush(Color.FromArgb(40, color)))
+                        g.FillEllipse(fill, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
+                    // High-contrast dark outline behind the colored ring & crosshair.
+                    using (var halo = new Pen(Color.FromArgb(180, 20, 20, 20), Math.Max(3.5f, 4.2f * s)))
+                        g.DrawEllipse(halo, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
+                    using (var pen = new Pen(Color.FromArgb(245, color), Math.Max(2f, 2.6f * s)))
+                    {
+                        g.DrawEllipse(pen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
+                        g.DrawLine(pen, cx - arm, cy, cx - gap, cy);
+                        g.DrawLine(pen, cx + gap, cy, cx + arm, cy);
+                        g.DrawLine(pen, cx, cy - arm, cx, cy - gap);
+                        g.DrawLine(pen, cx, cy + gap, cx, cy + arm);
+                    }
+                    float dotR = Math.Max(2f, 2.4f * s);
+                    using (var dot = new SolidBrush(Color.FromArgb(245, color)))
+                        g.FillEllipse(dot, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
+
+                    if (pillW > 0 && pillH > 0)
+                    {
+                        float pillY = labelAbove ? pad : cy + arm + labelGap;
+                        var pillBox = new RectangleF((W - pillW) / 2f, pillY, pillW, pillH);
+                        using (var path = Rounded(pillBox, pillH / 2f))
+                        {
+                            using (var bg = new SolidBrush(Color.FromArgb(228, 28, 27, 26))) g.FillPath(bg, path);
+                            using (var border = new Pen(Color.FromArgb(230, color), Math.Max(1f, 1.3f * s))) g.DrawPath(border, path);
+                        }
+                        using (var fg = new SolidBrush(Color.White))
+                            g.DrawString(text, font, fg, pillBox.X + pillPadX, pillBox.Y + (pillH - textSize.Height) / 2f, fmt);
+                    }
+                }
+                return bmp;
+            }
+        }
+
+        public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable)
+        {
+            Ensure();
+            Ui(delegate
+            {
+                if (markForm == null)
+                {
+                    markForm = new LayeredForm(true);
+                    markForm.Show();
+                }
+                markForm.SetCapturable(capturable || !ExcludeFromCapture);
+                float scale; Rectangle mon;
+                MonitorAt(x, y, out scale, out mon);
+                bool labelAbove = !mon.IsEmpty && y + (int)(66 * scale) > mon.Bottom;
+                int cx, cy;
+                using (var bmp = DrawMark(text, color, scale, labelAbove, out cx, out cy))
+                {
+                    markForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
+                }
+                markForm.KeepOnTop();
+                markActive = true;
+                markExpiresAt = holdMs > 0 ? DateTime.UtcNow.AddMilliseconds(holdMs) : DateTime.MaxValue;
+                if (!timer.Enabled) timer.Start();
+            });
+        }
+
+        public static void MarkResult(int x, int y, string button, int count, string coordLabel)
+        {
+            Color color;
+            string verb;
+            if (count >= 3) { color = Color.FromArgb(249, 115, 22); verb = "已三击"; }
+            else if (count == 2) { color = Color.FromArgb(147, 51, 234); verb = "已双击"; }
+            else if (button == "right") { color = Color.FromArgb(34, 197, 94); verb = "已右键"; }
+            else if (button == "middle") { color = Color.FromArgb(6, 182, 212); verb = "已中键"; }
+            else { color = Color.FromArgb(59, 130, 246); verb = "已单击"; }
+            Mark(x, y, verb + " " + coordLabel, color, 4000, true);
+        }
+
+        static void HideMark()
+        {
+            markActive = false;
+            markExpiresAt = DateTime.MinValue;
+            if (markForm != null)
+            {
+                markForm.SetCapturable(false);
+                markForm.Close();
+                markForm = null;
+            }
         }
 
         /// Move the status pill out of the way when an injected pointer action
@@ -2855,7 +3086,12 @@ namespace DshComputerUse
 
         static void Tick()
         {
-            if (!visible) return;
+            if (markActive && DateTime.UtcNow >= markExpiresAt) HideMark();
+            if (!visible)
+            {
+                if (!markActive) timer.Stop();
+                return;
+            }
             if (petFinished)
             {
                 Native.POINT p; Native.GetCursorPos(out p);
@@ -2875,6 +3111,7 @@ namespace DshComputerUse
                 foreach (var g in glows) g.KeepOnTop();
                 if (pill != null) pill.KeepOnTop();
                 if (pet != null) pet.KeepOnTop();
+                if (markForm != null) markForm.KeepOnTop();
                 if (input != null) Native.SetWindowPos(input.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
             }
         }

@@ -6,9 +6,11 @@
  * from the host routes in ../routes.ts.
  */
 import * as React from 'react'
+import { compactLimits, describeScreenshotSize, type ScreenshotSizeInfo } from '../coords.js'
 import { DEFAULTS, ENTRY_ID, resolveConfig } from '../settings.js'
 import type { Settings } from '../computer.js'
 import { ACCENT, ACCENT_INK, AccentPicker, installAccent } from './accent.js'
+import { createComposerPill } from './composer-pill.js'
 import { registerNavIcon } from './nav-icon.js'
 import { Select, selectCss } from './select.js'
 import { SkillsCard } from './skills-card.js'
@@ -45,12 +47,13 @@ interface Status {
   error?: string
   platform: string
   controlling: boolean
-  displays: Array<{ width: number; height: number; dpi: number; primary: boolean; shot: { width: number; height: number } }>
+  displays: Array<{ width: number; height: number; dpi: number; primary: boolean; shot: ScreenshotSizeInfo; compactShot?: ScreenshotSizeInfo }>
 }
 
 /** Form state: numbers and lists as text so half-typed values do not jump. */
 interface Draft {
   accessMode: Settings['accessMode']
+  defaultSessionEnabled: boolean
   blockedApps: string
   overlay: boolean
   overlayLabel: string
@@ -61,6 +64,7 @@ interface Draft {
   pauseOnUserInput: boolean
   userIdleMs: string
   autoScreenshot: boolean
+  autoScreenshotDetail: Settings['autoScreenshotDetail']
   settleMs: string
   maxLongEdge: string
   maxMegapixels: string
@@ -73,6 +77,7 @@ function draftFrom(value: unknown): Draft {
   const s = resolveConfig(value)
   return {
     accessMode: s.accessMode,
+    defaultSessionEnabled: s.defaultSessionEnabled,
     blockedApps: s.blockedApps.join('\n'),
     overlay: s.overlay,
     overlayLabel: s.overlayLabel,
@@ -83,6 +88,7 @@ function draftFrom(value: unknown): Draft {
     pauseOnUserInput: s.pauseOnUserInput,
     userIdleMs: String(s.userIdleMs),
     autoScreenshot: s.autoScreenshot,
+    autoScreenshotDetail: s.autoScreenshotDetail,
     settleMs: String(s.settleMs),
     maxLongEdge: String(s.maxLongEdge),
     maxMegapixels: String(Math.round(s.maxPixels / 10_000) / 100),
@@ -108,6 +114,7 @@ function validate(d: Draft): Partial<Record<keyof Draft, string>> {
 function valuesFrom(d: Draft): Record<string, unknown> {
   return {
     accessMode: d.accessMode,
+    defaultSessionEnabled: d.defaultSessionEnabled,
     blockedApps: d.blockedApps.split(/[\n,，]/).map(item => item.trim()).filter(Boolean),
     overlay: d.overlay,
     overlayLabel: d.overlayLabel.trim() || DEFAULTS.overlayLabel,
@@ -118,6 +125,7 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     pauseOnUserInput: d.pauseOnUserInput,
     userIdleMs: Math.round(Number(d.userIdleMs)),
     autoScreenshot: d.autoScreenshot,
+    autoScreenshotDetail: d.autoScreenshotDetail,
     settleMs: Math.round(Number(d.settleMs)),
     maxLongEdge: Math.round(Number(d.maxLongEdge)),
     maxPixels: Math.round(Number(d.maxMegapixels) * 1_000_000),
@@ -310,6 +318,21 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
 
   const primary = status?.displays.find(d => d.primary) ?? status?.displays[0]
   const helperOk = status?.helper === 'ready'
+  const limitLabel = (by: ScreenshotSizeInfo['limitedBy']): string =>
+    by === 'pixels' ? '受限于总像素上限' : by === 'longEdge' ? '受限于最长边' : '未缩放'
+  const draftMaxEdge = Number(draft.maxLongEdge)
+  const draftMaxPixels = Number(draft.maxMegapixels) * 1_000_000
+  const draftQuality = Number(draft.jpegQuality)
+  const liveShot = primary && Number.isFinite(draftMaxEdge) && draftMaxEdge >= 640 && Number.isFinite(draftMaxPixels) && draftMaxPixels >= 300_000
+    ? describeScreenshotSize(primary, { maxLongEdge: Math.round(draftMaxEdge), maxPixels: Math.round(draftMaxPixels) })
+    : primary?.shot
+  const liveCompactShot = primary && Number.isFinite(draftMaxEdge) && draftMaxEdge >= 640 && Number.isFinite(draftMaxPixels) && draftMaxPixels >= 300_000
+    ? describeScreenshotSize(primary, compactLimits({
+      maxLongEdge: Math.round(draftMaxEdge),
+      maxPixels: Math.round(draftMaxPixels),
+      jpegQuality: Number.isFinite(draftQuality) ? Math.round(draftQuality) : DEFAULTS.jpegQuality,
+    }))
+    : primary?.compactShot
 
   return h('div', { style: S.page },
     h('style', null, selectCss),
@@ -339,6 +362,13 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     // Access
     h('section', { style: S.card },
       h('h3', { style: S.cardTitle }, '授权'),
+      h(ToggleRow, {
+        title: '新会话默认开启电脑控制',
+        hint: '关闭时（推荐），普通对话不会加载桌面工具与系统提示；需要在输入框左下角点击「电脑控制」胶囊为当前会话按需开启，子代理自动继承。',
+        checked: draft.defaultSessionEnabled,
+        disabled,
+        onChange: value => edit('defaultSessionEnabled', value),
+      }),
       h('div', { style: S.label },
         '授权方式',
         h(Select, {
@@ -432,14 +462,30 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     // Screenshots
     h('section', { style: S.card },
       h('h3', { style: S.cardTitle }, '截图'),
-      h(ToggleRow, { title: '操作后自动回传截图', hint: '省去模型再截一次图的一轮调用；关闭可省 token。', checked: draft.autoScreenshot, disabled, onChange: value => edit('autoScreenshot', value) }),
+      h(ToggleRow, { title: '操作后自动回传截图', hint: '省去模型再截一次图的一轮调用；关闭可省 token。画面未变化时自动跳过重复图片。', checked: draft.autoScreenshot, disabled, onChange: value => edit('autoScreenshot', value) }),
+      h('div', { style: S.label },
+        '自动回传截图清晰度',
+        h(Select, {
+          label: '自动回传截图清晰度',
+          disabled: disabled || !draft.autoScreenshot,
+          value: draft.autoScreenshotDetail,
+          options: [
+            { value: 'standard', label: '标准（与下方分辨率一致）' },
+            { value: 'compact', label: '紧凑（自动降一档，省约 30%–40% 字节）' },
+          ],
+          onChange: (value: string) => edit('autoScreenshotDetail', value as Settings['autoScreenshotDetail']),
+        }),
+        h('span', { style: { ...S.hint, fontWeight: 400 } }, '紧凑档只降低操作后的自动确认截图；模型显式调用 screenshot / zoom 时仍保持标准清晰度。'),
+      ),
       h('div', { style: S.grid2 },
         h(NumberField, { label: '操作后至少等待（之后画面静止即截图，最多约 2.5 秒）', unit: '毫秒', value: draft.settleMs, error: errors.settleMs, disabled, onChange: value => edit('settleMs', value) }),
         h(NumberField, { label: '截图最长边', unit: '像素', value: draft.maxLongEdge, error: errors.maxLongEdge, disabled, onChange: value => edit('maxLongEdge', value) }),
         h(NumberField, { label: '截图总像素上限', unit: '百万像素', value: draft.maxMegapixels, error: errors.maxMegapixels, disabled, onChange: value => edit('maxMegapixels', value) }),
         h(NumberField, { label: 'JPEG 质量', unit: '30–100', value: draft.jpegQuality, error: errors.jpegQuality, disabled, onChange: value => edit('jpegQuality', value) }),
       ),
-      h('p', { style: S.hint }, '截图越大越清晰、点得越准，但每张图消耗的 token 也越多。默认值（最长边 1366、1.15 百万像素）适合大多数模型。'),
+      liveShot
+        ? h('p', { style: S.hint }, `当前主屏实际输出：${liveShot.width}×${liveShot.height}（${liveShot.megapixels} MP，${limitLabel(liveShot.limitedBy)}）${liveCompactShot ? `；紧凑档：${liveCompactShot.width}×${liveCompactShot.height}（${liveCompactShot.megapixels} MP）` : ''}。最长边与总像素上限同时生效，取更紧的一项。`)
+        : h('p', { style: S.hint }, '截图越大越清晰、点得越准，但每张图消耗的 token 也越多。最长边与总像素上限同时生效，取更紧的一项；默认值（最长边 1366、1.15 百万像素）适合大多数模型。'),
     ),
 
     h(SkillsCard, { S }),
@@ -489,4 +535,12 @@ export function apply(ctx: ClientContext): void {
     order: 61,
     label: () => '电脑控制',
   }, () => h(ComputerUseSection, { ctx })))
+  const ComposerPill = createComposerPill(listener => ctx.remote.$on?.('settings/document-updated', (ns: unknown) => {
+    if (ns === ENTRY_ID) listener()
+  }))
+  ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+    name: 'conversation.input.left',
+    id: ENTRY_ID,
+    order: 40,
+  }, props => h(ComposerPill, props as { sessionId?: string })))
 }

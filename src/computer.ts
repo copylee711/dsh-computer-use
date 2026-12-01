@@ -6,17 +6,21 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { appMatches, isHostWindow, isTransientShell, type AccessControl, type AccessMode, type WindowLike } from './access.js'
 import { isBrowser, isHarnessAddress, readBrowserTab, safeSharedBrowserKeys, type BrowserTab } from './browser-host.js'
-import { contains, regionToPhysical, screenshotSize, toPhysical, toScreenshot, type Display, type Point, type Size } from './coords.js'
+import { compactLimits, contains, regionToPhysical, screenshotSize, toPhysical, toScreenshot, type Display, type Point, type ScreenshotBudget, type ScreenshotDetail, type Size } from './coords.js'
 import type { HelperLike } from './helper-client.js'
 import { parseKeys, parseModifiers } from './keys.js'
 import { matchTarget, type UiElement } from './target.js'
 import { splitBlocks, typingPieces } from './text.js'
 import type { CancellableAgent, HostWindowMode, OverlayController } from './overlay.js'
 
+export type AutoScreenshotDetail = 'standard' | 'compact'
+
 export interface Settings {
   /** Web GUI origin, inferred from the local web server unless configured. */
   harnessUrl?: string | undefined
   accessMode: AccessMode
+  /** Whether new sessions start with computer-use tools enabled (default false; toggle per session in composer). */
+  defaultSessionEnabled: boolean
   blockedApps: string[]
   overlay: boolean
   overlayLabel: string
@@ -27,6 +31,8 @@ export interface Settings {
   maxPixels: number
   jpegQuality: number
   autoScreenshot: boolean
+  /** Detail tier for automatic post-action screenshots: standard or compact (smaller/cheaper). */
+  autoScreenshotDetail: AutoScreenshotDetail
   settleMs: number
   /** Pause while the user types on the physical keyboard. */
   pauseOnUserInput: boolean
@@ -101,6 +107,10 @@ export interface ActionInput {
   until?: string
   /** wait: wait for it to disappear instead. */
   gone?: boolean
+  /** screenshot / zoom: capture even when pixels match the previous image. */
+  force?: boolean
+  /** Screenshot detail: 'high' uses full configured limits; 'low' uses a compact budget for quick checks. */
+  detail?: ScreenshotDetail
 }
 
 /** Actions that change something on screen and deserve a fresh screenshot. */
@@ -111,10 +121,18 @@ const MUTATING = new Set<Action>([
 
 export interface ActionOutcome {
   text: string
-  /** A screenshot or zoom image to return to the model. */
-  image?: Shot
+  /** A screenshot or zoom image to return to the model, or 'unchanged' when deduplicated. */
+  image?: Shot | 'unchanged'
   /** The action was not performed because the user took over the keyboard. */
   skipped?: boolean
+}
+
+export interface ClickResult {
+  x?: number
+  y?: number
+  button?: string
+  count?: number
+  repeat?: number
 }
 
 /** Actions that wait for the user to stop typing before they run. */
@@ -137,10 +155,22 @@ const POLL_MS = 200
 /** Longest adaptive wait for the screen to settle after an action. */
 export const MAX_SETTLE_MS = 2500
 
+/** Same-spot click warning window (2 minutes) and radius (±24 physical pixels). */
+const REPEAT_WINDOW_MS = 2 * 60_000
+const REPEAT_RADIUS_PX = 24
+
+function displayKey(display: Display): string {
+  return `${display.x},${display.y},${display.width},${display.height}`
+}
+
 export class Computer {
   private displays: Display[] = []
   private displayIndex = -1
   private heldButton = false
+  /** Dimensions of the latest full-display screenshot shown to the model (keeps coordinate conversion exact across detail modes). */
+  private lastShot: { displayKey: string; size: Size } | undefined
+  /** Recent click locations (fallback repeat counter when helper does not report repeat). */
+  private readonly clickHistory: Array<{ x: number; y: number; at: number }> = []
   /** The agent that last wrote the clipboard; when it goes idle the user's clipboard comes back. */
   clipboardAgent: CancellableAgent | undefined
 
@@ -174,6 +204,7 @@ export class Computer {
     const rows = await this.refreshDisplays()
     if (!Number.isInteger(index) || index < 0 || index >= rows.length) throw new Error(`Display ${index} does not exist; there are ${rows.length} (0-${rows.length - 1}).`)
     this.displayIndex = index
+    this.lastShot = undefined
     return rows[index]!
   }
 
@@ -181,44 +212,78 @@ export class Computer {
     return Math.max(0, this.displayIndex)
   }
 
-  shotSize(display: Display): Size {
+  private shotBudget(detail: ScreenshotDetail = 'high'): ScreenshotBudget {
     const s = this.settings()
-    return screenshotSize(display, { maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels })
+    const base: ScreenshotBudget = { maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels, jpegQuality: s.jpegQuality }
+    return detail === 'low' ? compactLimits(base) : base
+  }
+
+  shotSize(display: Display, detail: ScreenshotDetail = 'high'): Size {
+    return screenshotSize(display, this.shotBudget(detail))
+  }
+
+  /** Coordinate space of the latest full screenshot of `display` (or its default full size before any capture). */
+  coordSize(display: Display): Size {
+    return this.lastShot?.displayKey === displayKey(display) ? this.lastShot.size : this.shotSize(display)
   }
 
   private async point(coordinate: number[] | undefined, field = 'coordinate'): Promise<Point> {
     if (!Array.isArray(coordinate) || coordinate.length !== 2) throw new Error(`${field} must be [x, y] in screenshot pixels.`)
     const display = await this.display()
-    return toPhysical({ x: coordinate[0]!, y: coordinate[1]! }, display, this.shotSize(display))
+    return toPhysical({ x: coordinate[0]!, y: coordinate[1]! }, display, this.coordSize(display))
   }
 
   async toModel(point: Point): Promise<Point & { offscreen: boolean }> {
     const display = await this.display()
-    return { ...toScreenshot(point, display, this.shotSize(display)), offscreen: !contains(display, point) }
+    return { ...toScreenshot(point, display, this.coordSize(display)), offscreen: !contains(display, point) }
   }
 
   // ---------------------------------------------------------- screenshots
 
-  async screenshot(): Promise<Shot> {
+  /** Unconditional full screenshot (used when the model must see a fresh frame, e.g. after pause/switch). */
+  async screenshot(detail: ScreenshotDetail = 'high'): Promise<Shot> {
     await this.refreshDisplays()
     const display = await this.display()
-    const size = this.shotSize(display)
-    const shot = await this.capture(display, size, { mark: true })
+    const budget = this.shotBudget(detail)
+    const size = screenshotSize(display, budget)
+    const shot = (await this.capture(display, size, { mark: true, slot: 'full', quality: budget.jpegQuality }))!
+    this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
     await this.remember()
-    return shot as Shot
+    return shot
   }
 
-
   /**
-   * A fresh screenshot, or 'unchanged' when the screen looks the same as in
-   * the last one the model saw (saves an image and tells it the action had no
-   * visible effect).
+   * Explicit model-requested screenshot: deduplicates against the last full
+   * screenshot shown to the model unless `force: true` or higher detail is asked.
    */
-  async freshShot(): Promise<Shot | 'unchanged'> {
+  async takeScreenshot(options: { force?: boolean; detail?: ScreenshotDetail } = {}): Promise<Shot | 'unchanged'> {
+    const detail = options.detail ?? 'high'
+    if (options.force) return this.screenshot(detail)
     await this.refreshDisplays()
     const display = await this.display()
+    const budget = this.shotBudget(detail)
+    const size = screenshotSize(display, budget)
+    const shot = await this.capture(display, size, { compare: true, threshold: UNCHANGED_DIFF, slot: 'full', quality: budget.jpegQuality })
+    if (shot) this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
+    await this.remember()
+    return shot ?? 'unchanged'
+  }
+
+  /**
+   * A fresh post-action screenshot, or 'unchanged' when the screen looks the
+   * same as in the last one the model saw (saves an image and tells it the
+   * action had no visible effect). Respects `autoScreenshotDetail` unless
+   * overridden by an explicit `detail`.
+   */
+  async freshShot(detail?: ScreenshotDetail): Promise<Shot | 'unchanged'> {
+    await this.refreshDisplays()
+    const display = await this.display()
+    const effective: ScreenshotDetail = detail ?? (this.settings().autoScreenshotDetail === 'compact' ? 'low' : 'high')
+    const budget = this.shotBudget(effective)
+    const size = screenshotSize(display, budget)
     // One capture: the helper compares it with the last one shown and only encodes it if it differs.
-    const shot = await this.capture(display, this.shotSize(display), { compare: true, threshold: UNCHANGED_DIFF })
+    const shot = await this.capture(display, size, { compare: true, threshold: UNCHANGED_DIFF, slot: 'full', quality: budget.jpegQuality })
+    if (shot) this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
     await this.remember()
     return shot ?? 'unchanged'
   }
@@ -251,23 +316,50 @@ export class Computer {
     return now && now.hwnd !== seen.hwnd && now.pid !== seen.pid ? now : undefined
   }
 
-  private async capture(rect: { x: number; y: number; width: number; height: number }, out: Size, options: { mark?: boolean; compare?: boolean; threshold?: number } = {}): Promise<Shot | undefined> {
+  private async capture(
+    rect: { x: number; y: number; width: number; height: number },
+    out: Size,
+    options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number } = {},
+  ): Promise<Shot | undefined> {
+    const { quality, ...rest } = options
     const result = await this.helper.call<{ data?: string; width: number; height: number; unchanged?: boolean }>('screenshot', {
       x: rect.x, y: rect.y, width: rect.width, height: rect.height,
-      outWidth: out.width, outHeight: out.height, quality: this.settings().jpegQuality, ...options,
+      outWidth: out.width, outHeight: out.height, quality: quality ?? this.settings().jpegQuality, ...rest,
     }, 30_000)
     if (result.unchanged || result.data === undefined) return undefined
     return { data: Buffer.from(result.data, 'base64'), width: result.width, height: result.height }
   }
 
-  async zoom(region: number[] | undefined): Promise<Shot> {
+  async zoom(region: number[] | undefined, options: { force?: boolean; detail?: ScreenshotDetail } = {}): Promise<Shot | 'unchanged'> {
     if (!Array.isArray(region)) throw new Error('zoom needs region: [x1, y1, x2, y2] in screenshot pixels.')
     const display = await this.display()
-    const rect = regionToPhysical(region, display, this.shotSize(display))
-    const s = this.settings()
+    const rect = regionToPhysical(region, display, this.coordSize(display))
+    const budget = this.shotBudget(options.detail ?? 'high')
     // Show the region at native resolution, shrunk only to the screenshot limits.
-    const out = screenshotSize(rect, { maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels })
-    return (await this.capture(rect, out))!
+    const out = screenshotSize(rect, budget)
+    const shot = await this.capture(rect, out, {
+      mark: true,
+      ...(options.force ? {} : { compare: true, threshold: UNCHANGED_DIFF }),
+      slot: 'zoom',
+      quality: budget.jpegQuality,
+    })
+    return shot ?? 'unchanged'
+  }
+
+  /** Record a physical click position and return how many times this spot (±24 px) was clicked in the last 2 minutes. */
+  private noteClick(point: Point | undefined, helperRepeat?: number): number {
+    const now = Date.now()
+    while (this.clickHistory.length > 0 && now - this.clickHistory[0]!.at > REPEAT_WINDOW_MS) {
+      this.clickHistory.shift()
+    }
+    let local = 0
+    if (point) {
+      this.clickHistory.push({ x: point.x, y: point.y, at: now })
+      for (const entry of this.clickHistory) {
+        if (Math.abs(entry.x - point.x) <= REPEAT_RADIUS_PX && Math.abs(entry.y - point.y) <= REPEAT_RADIUS_PX) local++
+      }
+    }
+    return typeof helperRepeat === 'number' && Number.isFinite(helperRepeat) && helperRepeat > 0 ? helperRepeat : local
   }
 
   // ---------------------------------------------------------------- state
@@ -665,11 +757,17 @@ export class Computer {
     if (KEYBOARD.has(action)) await this.refocusFromHost()
     switch (action) {
       case 'screenshot': {
-        const shot = await this.screenshot()
+        const shot = await this.takeScreenshot({ force: input.force === true, ...(input.detail ? { detail: input.detail } : {}) })
+        if (shot === 'unchanged') {
+          return { text: `Screenshot unchanged for display ${this.currentIndex}: the screen looks identical to your previous screenshot (pass force: true to capture anyway).` }
+        }
         return { text: `Screenshot ${shot.width}x${shot.height} of display ${this.currentIndex}.`, image: shot }
       }
       case 'zoom': {
-        const shot = await this.zoom(input.region)
+        const shot = await this.zoom(input.region, { force: input.force === true, ...(input.detail ? { detail: input.detail } : {}) })
+        if (shot === 'unchanged') {
+          return { text: `Zoomed view of region [${(input.region ?? []).join(', ')}] is unchanged from your previous zoom of this region (pass force: true to capture anyway).` }
+        }
         return { text: `Zoomed view of region [${(input.region ?? []).join(', ')}] at ${shot.width}x${shot.height}. Pixel positions in this image are NOT screen coordinates; keep using full-screenshot coordinates for actions.`, image: shot }
       }
       case 'cursor_position': {
@@ -703,8 +801,14 @@ export class Computer {
           if (await this.semanticAction(call, named, semantic)) return { text: `${semantic === 'focus' ? 'Focused' : 'Invoked'}${label}.` }
         }
         if (named) p = await this.namedClickPoint(call, input.target!, named)
-        await this.helper.call('click', { ...(p ?? {}), button, count, modifiers })
-        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.` }
+        const labelCoord = input.coordinate
+          ? { labelX: Math.round(input.coordinate[0]!), labelY: Math.round(input.coordinate[1]!) }
+          : p ? await this.toModel(p).then(m => ({ labelX: m.x, labelY: m.y })) : {}
+        const clickRes = await this.helper.call<ClickResult | null>('click', { ...(p ?? {}), ...labelCoord, button, count, modifiers })
+        const clickedAt = p ?? (typeof clickRes?.x === 'number' && typeof clickRes?.y === 'number' ? { x: clickRes.x, y: clickRes.y } : undefined)
+        const repeat = this.noteClick(clickedAt, clickRes?.repeat)
+        const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
+        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${repeatHint}` }
       }
       case 'left_click_drag': {
         const from = await this.point(input.start_coordinate, 'start_coordinate')
@@ -831,13 +935,13 @@ export class Computer {
    * (vision models only). A wait already waited, so it is captured at once:
    * "wait, then look" should be one step, not two.
    */
-  async after(inputs: readonly ActionInput[], call: CallContext): Promise<Shot | 'unchanged' | undefined> {
+  async after(inputs: readonly ActionInput[], call: CallContext, detail?: ScreenshotDetail): Promise<Shot | 'unchanged' | undefined> {
     const s = this.settings()
     if (!s.autoScreenshot || !call.vision) return undefined
     const mutating = inputs.some(input => MUTATING.has(input.action))
     if (!mutating && !inputs.some(input => input.action === 'wait')) return undefined
     if (mutating) await this.settle(call.signal)
-    return this.freshShot()
+    return this.freshShot(detail ?? inputs.at(-1)?.detail)
   }
 
   // ------------------------------------------------------------- windows

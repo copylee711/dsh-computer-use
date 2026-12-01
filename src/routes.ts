@@ -3,11 +3,12 @@
  * resulting screenshot size) and a short overlay preview.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { screenshotSize, type Display } from './coords.js'
+import { compactLimits, describeScreenshotSize, type Display, type ScreenshotSizeInfo } from './coords.js'
 import type { Settings } from './computer.js'
 import type { HelperLike } from './helper-client.js'
 import type { OverlayController } from './overlay.js'
 import type { ScreenshotCache } from './screenshots.js'
+import type { SessionGate, SessionToggleStatus } from './sessions.js'
 import type { SkillStore } from './skills.js'
 
 export const STATUS_ROUTE = '/api/dsh-computer-use/status'
@@ -15,6 +16,7 @@ export const PREVIEW_ROUTE = '/api/dsh-computer-use/preview'
 export const SCREENSHOTS_ROUTE = '/api/dsh-computer-use/screenshots'
 export const SCREENSHOTS_CLEAN_ROUTE = '/api/dsh-computer-use/screenshots/clean'
 export const SKILLS_ROUTE = '/api/dsh-computer-use/skills'
+export const SESSION_ROUTE = '/api/dsh-computer-use/session'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
@@ -28,20 +30,25 @@ export interface StatusBody {
   platform: string
   helper: 'ready' | 'error'
   error?: string
-  displays: Array<Display & { shot: { width: number; height: number } }>
+  displays: Array<Display & { shot: ScreenshotSizeInfo; compactShot: ScreenshotSizeInfo }>
   controlling: boolean
 }
 
 export function statusRoute(helper: HelperLike, settings: () => Settings, overlay: OverlayController): Handler {
   return async (_req, res) => {
     const s = settings()
+    const compact = compactLimits({ maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels, jpegQuality: s.jpegQuality })
     try {
       const displays = await helper.call<Display[]>('displays', {}, 30_000)
       json(res, 200, {
         ok: true,
         platform: process.platform,
         helper: 'ready',
-        displays: displays.map(d => ({ ...d, shot: screenshotSize(d, { maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels }) })),
+        displays: displays.map(d => ({
+          ...d,
+          shot: describeScreenshotSize(d, { maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels }),
+          compactShot: describeScreenshotSize(d, compact),
+        })),
         controlling: overlay.controller !== undefined,
       } satisfies StatusBody)
     } catch (error) {
@@ -134,5 +141,38 @@ export function skillsRoute(skills: SkillStore): Handler {
       }
     }
     json(res, 200, { ok: true, dir: skills.userDir, skills: skills.list() })
+  }
+}
+
+/** Per-session computer-use toggle: GET ?sessionId=... reads resolved state; POST { sessionId, enabled } updates and syncs live agents. */
+export function sessionRoute(
+  gate: SessionGate,
+  settings: () => Settings,
+  parentIdsFor: (sessionId: string) => readonly string[],
+  sync: () => void,
+): Handler {
+  return async (req, res) => {
+    if (req.method === 'POST') {
+      const input = await body(req)
+      const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+      if (sessionId === '') { json(res, 400, { ok: false, error: 'sessionId is required' }); return }
+      if (typeof input.enabled !== 'boolean') { json(res, 400, { ok: false, error: 'enabled must be a boolean' }); return }
+      gate.set(sessionId, input.enabled)
+      sync()
+      const state: SessionToggleStatus = gate.status(sessionId, {
+        defaultEnabled: settings().defaultSessionEnabled,
+        parentIds: parentIdsFor(sessionId),
+      })
+      json(res, 200, { ok: true, ...state })
+      return
+    }
+    const url = new URL(req.url ?? SESSION_ROUTE, 'http://127.0.0.1')
+    const sessionId = (url.searchParams.get('sessionId') ?? '').trim()
+    if (sessionId === '') { json(res, 400, { ok: false, error: 'sessionId is required' }); return }
+    const state: SessionToggleStatus = gate.status(sessionId, {
+      defaultEnabled: settings().defaultSessionEnabled,
+      parentIds: parentIdsFor(sessionId),
+    })
+    json(res, 200, { ok: true, ...state })
   }
 }

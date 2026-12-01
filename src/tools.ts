@@ -9,6 +9,7 @@ import { appMatches, isHostWindow, isTransientShell, normalizeApp } from './acce
 import { isHarnessAddress, readBrowserTab } from './browser-host.js'
 import { SKILL_MAX_CHARS, type SkillStore } from './skills.js'
 import type { UiElement } from './target.js'
+import type { ScreenshotDetail } from './coords.js'
 import { ACTIONS, Computer, UNCHANGED_TEXT, type ActionInput, type CallContext, type Shot, type WindowInfo } from './computer.js'
 
 type ToolDefinition = ReturnType<typeof defineTool>
@@ -104,6 +105,8 @@ const actionProperties = {
   until: { type: 'string', description: 'wait: observe "window:<title or exe part>", "target:<control name>", or "text:<window text>" instead of waiting a fixed time.' },
   gone: { type: 'boolean', description: 'wait until: wait for it to disappear instead.' },
   region: { type: 'array', items: { type: 'number' }, description: 'zoom: [x1, y1, x2, y2] in screenshot pixels.' },
+  force: { type: 'boolean', description: 'screenshot / zoom: capture and return a fresh image even when the pixels look identical to your previous view.' },
+  detail: { type: 'string', enum: ['high', 'low'], description: 'Screenshot detail: "high" uses full configured resolution; "low" uses a smaller, cheaper image for quick visual confirmation.' },
 } as const
 
 const BATCH_ACTIONS = ACTIONS.filter(action => action !== 'screenshot')
@@ -126,6 +129,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       try {
         const outcome = await computer.run(input, call)
         if (outcome.image) return withShot(host, outcome.text, outcome.image, call)
+        if (input.action === 'screenshot' || input.action === 'zoom') return { text: outcome.text }
         const shot = await computer.after([input], call)
         const text = shot === undefined && input.action !== 'wait' && input.action !== 'cursor_position'
           ? `${outcome.text} ${await computer.describeForeground()}`
@@ -148,6 +152,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         items: { type: 'object', additionalProperties: false, properties: { ...actionProperties, action: { ...actionProperties.action, enum: BATCH_ACTIONS } } },
       },
       finish: { type: 'string', enum: ['screenshot', 'text', 'none'], description: 'What to return after the actions: screenshot (default), text (what the foreground window says, read as text: cheaper and exact when you only need the words), or none.' },
+      detail: { type: 'string', enum: ['high', 'low'], description: 'Detail for the final screenshot when finish is "screenshot": "low" uses a smaller, cheaper image for quick confirmation.' },
     },
     output,
     timeoutMs: 30 * 60_000,
@@ -155,7 +160,9 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       const call = await host.context(exec)
       const actions = (args as { actions: ActionInput[] }).actions
       const finish = (args as { finish?: string }).finish ?? 'screenshot'
-      let zoomed: Shot | undefined
+      const detail = (args as { detail?: ScreenshotDetail }).detail
+      let zoomed: Shot | 'unchanged' | undefined
+      let endedWithZoom = false
       if (!Array.isArray(actions) || actions.length === 0) throw new Error('actions must be a non-empty array.')
       if (actions.length > 30) throw new Error('At most 30 actions per batch.')
       const lines: string[] = []
@@ -170,7 +177,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           // The zoom is of what the earlier actions left on screen, once it has settled.
           if (input.action === 'zoom' && index > 0) await computer.settle(call.signal)
           const outcome = await computer.run(input, call)
-          if (input.action === 'zoom') zoomed = outcome.image
+          if (input.action === 'zoom') { endedWithZoom = true; zoomed = outcome.image }
           if (outcome.skipped) { failure = `#${index + 1} ${input.action} skipped: the user was typing on the keyboard. Re-check the screen before continuing.`; break }
           lines.push(`#${index + 1} ${outcome.text}`)
           await sleep(60, undefined, { signal: call.signal })
@@ -188,7 +195,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       const summary = failure === undefined
         ? `All ${actions.length} actions done.\n${done}`
         : `Stopped: ${failure}${done ? `\nCompleted before it:\n${done}` : ''}\nRemaining actions were skipped.`
-      if (zoomed !== undefined && failure === undefined) return withShot(host, summary, zoomed, call)
+      if (endedWithZoom && failure === undefined) return zoomed ? withShot(host, summary, zoomed, call) : { text: summary }
       // A failed batch always shows the screen: the model has to see where it stopped.
       if (failure === undefined && finish === 'none') return { text: `${summary}\n${await computer.describeForeground()}` }
       if (failure === undefined && finish === 'text') {
@@ -198,7 +205,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       // A batch that ends with a wait has already waited for the screen: do not wait a second time.
       const waited = failure === undefined && actions[actions.length - 1]?.action === 'wait'
       const shot = call.vision && computer.settings().autoScreenshot
-        ? await (waited ? Promise.resolve() : computer.settle(call.signal)).then(() => computer.freshShot())
+        ? await (waited ? Promise.resolve() : computer.settle(call.signal)).then(() => computer.freshShot(detail))
         : undefined
       return withShot(host, shot === undefined ? `${summary}\n${await computer.describeForeground()}` : summary, shot, call)
     },

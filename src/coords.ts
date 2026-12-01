@@ -20,6 +20,17 @@ export interface ScreenshotLimits {
   maxPixels: number
 }
 
+export interface ScreenshotBudget extends ScreenshotLimits {
+  jpegQuality: number
+}
+
+export type ScreenshotDetail = 'high' | 'low'
+
+export interface ScreenshotSizeInfo extends Size {
+  megapixels: number
+  limitedBy: 'none' | 'longEdge' | 'pixels'
+}
+
 export interface Size { width: number; height: number }
 export interface Point { x: number; y: number }
 export interface Rect extends Point, Size {}
@@ -30,6 +41,34 @@ export function screenshotSize(display: Size, limits: ScreenshotLimits): Size {
   let scale = Math.min(1, limits.maxLongEdge / Math.max(width, height))
   if (width * height * scale * scale > limits.maxPixels) scale = Math.sqrt(limits.maxPixels / (width * height))
   return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) }
+}
+
+/** Output size together with which limit (`longEdge`, `pixels`, or neither) actually constrained it. */
+export function describeScreenshotSize(display: Size, limits: ScreenshotLimits): ScreenshotSizeInfo {
+  const { width, height } = display
+  const edgeScale = limits.maxLongEdge / Math.max(width, height)
+  const pixelScale = Math.sqrt(limits.maxPixels / (width * height))
+  const scale = Math.min(1, edgeScale, pixelScale)
+  const limitedBy: ScreenshotSizeInfo['limitedBy'] = scale >= 1
+    ? 'none'
+    : pixelScale < edgeScale ? 'pixels' : 'longEdge'
+  const outWidth = Math.max(1, Math.round(width * scale))
+  const outHeight = Math.max(1, Math.round(height * scale))
+  return {
+    width: outWidth,
+    height: outHeight,
+    megapixels: Math.round((outWidth * outHeight) / 10_000) / 100,
+    limitedBy,
+  }
+}
+
+/** Lower-cost screenshot budget for quick confirmation shots (~30–40% fewer bytes). */
+export function compactLimits(budget: ScreenshotBudget): ScreenshotBudget {
+  return {
+    maxLongEdge: Math.max(640, Math.min(budget.maxLongEdge, Math.round(budget.maxLongEdge * 0.78))),
+    maxPixels: Math.max(300_000, Math.min(budget.maxPixels, Math.round(budget.maxPixels * 0.58))),
+    jpegQuality: Math.max(45, Math.min(budget.jpegQuality, budget.jpegQuality - 8)),
+  }
 }
 
 /** Screenshot pixels → physical virtual-screen pixels. Throws when outside the image. */

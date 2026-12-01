@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from './system-prompt-service.js'
 import { AccessControl, normalizeApp, type AccessMode } from './access.js'
-import { Computer, type CallContext, type Settings, type TypingMode } from './computer.js'
+import { Computer, type AutoScreenshotDetail, type CallContext, type Settings, type TypingMode } from './computer.js'
 import { HelperClient, helperAssetPath } from './helper-client.js'
 import { NativeHelper } from './native/native-helper.js'
 import { OverlayController, type CancellableAgent, type HostWindowMode, type StreamFrame } from './overlay.js'
@@ -21,8 +21,9 @@ import { promptText } from './prompt.js'
 import { SkillStore } from './skills.js'
 import { resolveConfig } from './settings.js'
 import { isOperating, lowestEffort, retryMalformed } from './effort.js'
-import { PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute } from './routes.js'
+import { PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute } from './routes.js'
 import { ScreenshotCache } from './screenshots.js'
+import { SessionGate, parentSessionChain, type AgentLineageLike, type AgentRegistryLike } from './sessions.js'
 import { createTools } from './tools.js'
 
 export { DEFAULTS, ENTRY_ID, resolveConfig } from './settings.js'
@@ -33,6 +34,7 @@ export const inject = ['tools', 'attachments']
 export interface Config {
   harnessUrl?: string
   accessMode?: AccessMode
+  defaultSessionEnabled?: boolean
   overlay?: boolean
   overlayLabel?: string
   hostWindow?: HostWindowMode
@@ -40,6 +42,7 @@ export interface Config {
   /** @deprecated replaced by hostWindow: 'minimize' */
   minimizeHostWindow?: boolean
   autoScreenshot?: boolean
+  autoScreenshotDetail?: AutoScreenshotDetail
   settleMs?: number
   maxLongEdge?: number
   maxPixels?: number
@@ -64,6 +67,10 @@ export const Config: z<Config> = z.object({
   ]).default('per-app').volatile().i18n({
     'zh-CN': { $description: '授权方式。无论哪种，DeepSeek Harness 自身窗口和下方“禁止操控的应用”都不会被操作。' },
     'en-US': { $description: 'Access mode. DeepSeek Harness itself and blocked apps are never controlled.' },
+  }),
+  defaultSessionEnabled: z.boolean().default(false).volatile().i18n({
+    'zh-CN': { $description: '新会话默认开启电脑控制。关闭时（推荐），新会话隐藏桌面工具和提示词，需要在输入框点击「电脑控制」胶囊按需开启。' },
+    'en-US': { $description: 'Enable computer use by default for new sessions. Off (recommended) hides desktop tools and prompt guidance until turned on from the composer pill.' },
   }),
   overlay: z.boolean().default(true).volatile().i18n({
     'zh-CN': { $description: '控制时显示橙色光晕边框和顶部提示条（不会出现在截图里，按 Esc 可停止）' },
@@ -102,6 +109,13 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '每次操作后自动回传截图（省去一轮调用）' },
     'en-US': { $description: 'Return a screenshot after every action (saves a round trip)' },
   }),
+  autoScreenshotDetail: z.union([
+    z.const('standard').i18n({ 'zh-CN': { $description: '标准（使用上方截图分辨率与质量）' }, 'en-US': { $description: 'Standard (use the full screenshot limits below)' } }),
+    z.const('compact').i18n({ 'zh-CN': { $description: '紧凑（自动降一档，省约 30%–40% 字节；显式 screenshot / zoom 仍保持标准清晰度）' }, 'en-US': { $description: 'Compact (downscale auto-screenshots to save ~30-40% bytes; explicit screenshot/zoom keep full clarity)' } }),
+  ]).default('standard').volatile().i18n({
+    'zh-CN': { $description: '操作后自动回传截图的清晰度档位' },
+    'en-US': { $description: 'Detail tier for automatic post-action screenshots' },
+  }),
   settleMs: z.natural().max(5000).default(400).volatile().i18n({
     'zh-CN': { $description: '操作后至少等待的毫秒数；之后画面静止即截图（最多约 2.5 秒）' },
     'en-US': { $description: 'Minimum wait after an action; then the screenshot is taken once the screen stops changing (up to ~2.5 s)' },
@@ -138,9 +152,20 @@ export const Config: z<Config> = z.object({
 
 
 /** The slice of a host Agent this plugin touches. */
-interface AgentLike extends CancellableAgent {
-  readonly session: { readonly id: string; requestHeader?(): { config?: { provider?: string; model?: string } } | undefined }
+interface AgentLike extends CancellableAgent, AgentLineageLike {
+  readonly id?: string
+  readonly session: {
+    readonly id: string
+    readonly header?: { readonly parentSession?: string }
+    requestHeader?(): { config?: { provider?: string; model?: string } } | undefined
+  }
   readonly options?: { provider?: string; model?: string }
+  readonly ctx?: { readonly tools?: { restrict(filter: { readonly deny: readonly string[] }): () => void } }
+}
+
+function isAgentLike(value: unknown): value is AgentLike {
+  return value !== null && typeof value === 'object'
+    && typeof (value as { session?: { id?: unknown } }).session?.id === 'string'
 }
 
 interface ExecLike { agent?: AgentLike; signal: AbortSignal; name: string; arguments: unknown }
@@ -227,6 +252,73 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
   for (const tool of tools) ctx.effect(() => ctx.tools.register(tool), `computer-use: tool ${tool.name}`)
   const OWN_TOOLS = new Set(tools.map(tool => tool.name))
+  const ownToolNames = [...OWN_TOOLS]
+
+  // Per-session on/off toggle: hide schemas with tools.restrict({ deny }), block
+  // stale history calls with tools.guard(), and skip the system-prompt guide when off.
+  const sessionGate = new SessionGate(undefined, log)
+  const agentsRegistry = (): AgentRegistryLike | undefined => (ctx as unknown as { get(name: string): unknown }).get('agents') as AgentRegistryLike | undefined
+  const restricted = new Map<AgentLike, () => void>()
+  const isSessionEnabled = (agent: AgentLike): boolean => sessionGate.isEnabled(agent.session.id, {
+    defaultEnabled: settings().defaultSessionEnabled,
+    parentIds: parentSessionChain(agent, agentsRegistry()),
+  })
+  const syncAgent = (agent: AgentLike): void => {
+    const enabled = isSessionEnabled(agent)
+    const active = restricted.get(agent)
+    if (enabled) {
+      if (active) {
+        restricted.delete(agent)
+        try { active() } catch { /* agent already disposing */ }
+      }
+      return
+    }
+    if (active) return
+    const restrict = agent.ctx?.tools?.restrict
+    if (typeof restrict !== 'function') return
+    try {
+      const dispose = restrict.call(agent.ctx!.tools, { deny: ownToolNames })
+      restricted.set(agent, dispose)
+    } catch (error) {
+      log(`session toggle restrict skipped for ${agent.session.id}: ${String(error)}`)
+    }
+  }
+  const syncAllAgents = (): void => {
+    const list = agentsRegistry()?.list?.()
+    if (!list) return
+    for (const agent of list) syncAgent(agent as AgentLike)
+  }
+  const parentIdsFor = (sessionId: string): readonly string[] => {
+    const registry = agentsRegistry()
+    const agent = registry?.get?.(sessionId)
+    return agent ? parentSessionChain(agent, registry) : []
+  }
+
+  ctx.effect(() => ctx.tools.guard(exec => {
+    if (!OWN_TOOLS.has(exec.name)) return undefined
+    const agent = exec.agent as AgentLike | undefined
+    if (!agent || isSessionEnabled(agent)) return undefined
+    return 'Computer use is disabled for this session. Ask the user to enable the "电脑控制" (Computer use) toggle in the chat composer.'
+  }), 'computer-use: session guard')
+
+  ctx.effect(() => {
+    syncAllAgents()
+    return () => {
+      for (const dispose of restricted.values()) {
+        try { dispose() } catch { /* already disposed */ }
+      }
+      restricted.clear()
+    }
+  }, 'computer-use: session restrictions')
+
+  ctx.on('agent/created', ({ agent }) => {
+    syncAgent(agent as unknown as AgentLike)
+  })
+  ctx.on('agent/pre-step', ({ agent }, next) => {
+    syncAgent(agent as unknown as AgentLike)
+    return next()
+  })
+  ctx.on('loader/volatile-update' as never, (() => syncAllAgents()) as never)
 
   // request_access goes through DSH's own approval prompt.
   ctx.on('tools/pre-execute', async (exec, next) => {
@@ -317,8 +409,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (status === 'idle' && overlay.controller === (agent as unknown)) void overlay.end(agent as unknown as CancellableAgent)
   })
   ctx.on('agent/disposed', ({ agent }) => {
+    const target = agent as unknown as AgentLike
+    const dispose = restricted.get(target)
+    if (dispose) {
+      restricted.delete(target)
+      try { dispose() } catch { /* already disposed */ }
+    }
     overlay.forgetResume(agent)
-    access.forget((agent as unknown as AgentLike).session.id)
+    access.forget(target.session.id)
     if (overlay.controller === (agent as unknown)) void overlay.end()
   })
 
@@ -342,23 +440,25 @@ export function apply(ctx: Context, config: Config = {}): void {
     route(SCREENSHOTS_ROUTE, screenshotsRoute(screenshots))
     route(SCREENSHOTS_CLEAN_ROUTE, screenshotsCleanRoute(screenshots))
     route(SKILLS_ROUTE, skillsRoute(skills))
+    route(SESSION_ROUTE, sessionRoute(sessionGate, settings, parentIdsFor, syncAllAgents))
   })
 
   ctx.inject(['systemPrompt'], (promptCtx: Context) => {
-    let registered: AccessMode | undefined
-    let dispose: (() => void) | undefined
-    const refresh = (): void => {
-      const mode = settings().accessMode
-      if (mode === registered) return
-      dispose?.()
-      registered = mode
-      dispose = promptCtx.systemPrompt.section({ name: 'computer-use:guide', order: 72, text: promptText(mode) })
-    }
-    promptCtx.effect(() => {
-      refresh()
-      return () => { dispose?.(); dispose = undefined; registered = undefined }
-    }, 'computer-use: prompt')
-    promptCtx.on('loader/volatile-update' as never, (() => refresh()) as never)
+    promptCtx.effect(() => promptCtx.systemPrompt.section({
+      name: 'computer-use:guide',
+      order: 72,
+      text: (assembleCtx: unknown) => {
+        const c = assembleCtx as { agent?: unknown; scope?: unknown } | undefined
+        const agent = isAgentLike(c?.agent) ? c.agent : isAgentLike(c?.scope) ? c.scope : undefined
+        const s = settings()
+        if (agent) {
+          if (!isSessionEnabled(agent)) return ''
+        } else if (!s.defaultSessionEnabled) {
+          return ''
+        }
+        return promptText(s.accessMode)
+      },
+    }), 'computer-use: prompt')
   })
 
 }

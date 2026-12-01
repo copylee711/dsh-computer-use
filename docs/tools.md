@@ -42,3 +42,9 @@
 `wait` 可以等 `window:另存为`、`target:保存` 或 `text:报名成功`，也可以用 `gone: true` 等目标消失。文字等待读取开始等待时的窗口，可用时也核对浏览器标签。它依赖应用提供的文字信息。`computer_batch.finish` 支持 `screenshot`、`text` 和 `none`。单独调用 `ui_elements({ text: true })` 默认读取窗口文字的末尾 4000 字。
 
 `computer` 支持的动作包括 `screenshot`、`zoom`、`cursor_position`、`left_click`、`double_click`、`triple_click`、`right_click`、`middle_click`、`mouse_move`、`left_click_drag`、`left_mouse_down`、`left_mouse_up`、`scroll`、`type`、`key`、`hold_key` 和 `wait`。
+
+## 截图预算与点击反馈
+
+- 显式 `screenshot` 与 `zoom` 会复用画面未变去重（全屏与局部放大各自独立比较），避免重复传输完全相同的画面；确需强制抓图时可传 `force: true`。
+- `computer` 与 `computer_batch` 支持 `detail: "low" | "high"`，用于按需选择紧凑确认图或标准清晰度图，且后续点击坐标自动与最新全屏截图尺寸对齐。
+- 开启光晕与提示条时，点击前会在目标位置短暂显示橙色十字靶标（不进入截图），落点后按手势切换颜色（左键蓝、双击紫、右键绿、中键青、三击橙）并在约 4 秒内允许进入截图；2 分钟内连续点击同一区域（±24 px）达 3 次及以上时，工具结果会追加重复点击提醒。

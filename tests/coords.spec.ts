@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { regionToPhysical, screenshotSize, toPhysical, toScreenshot, type Display } from '../src/coords.js'
+import { compactLimits, describeScreenshotSize, regionToPhysical, screenshotSize, toPhysical, toScreenshot, type Display } from '../src/coords.js'
 
 const limits = { maxLongEdge: 1366, maxPixels: 1_150_000 }
 const primary: Display = { x: 0, y: 0, width: 2560, height: 1600, primary: true, dpi: 192, name: 'D1' }
@@ -14,6 +14,26 @@ describe('screenshot sizing', () => {
   })
   it('never upscales small displays', () => {
     expect(screenshotSize({ width: 1024, height: 768 }, limits)).toEqual({ width: 1024, height: 768 })
+  })
+  it('reports which limit constrains the screenshot and computes compact budgets (#15)', () => {
+    const byPixels = describeScreenshotSize({ width: 2160, height: 1440 }, { maxLongEdge: 1366, maxPixels: 1_150_000 })
+    expect(byPixels.limitedBy).toBe('pixels')
+    expect(byPixels.width).toBe(1313)
+    expect(byPixels.height).toBe(876)
+
+    const byEdge = describeScreenshotSize({ width: 2560, height: 1080 }, { maxLongEdge: 1280, maxPixels: 1_150_000 })
+    expect(byEdge.limitedBy).toBe('longEdge')
+    expect(byEdge.width).toBe(1280)
+
+    const unscaled = describeScreenshotSize({ width: 1024, height: 768 }, limits)
+    expect(unscaled.limitedBy).toBe('none')
+
+    const compact = compactLimits({ maxLongEdge: 1366, maxPixels: 1_150_000, jpegQuality: 70 })
+    expect(compact.maxLongEdge).toBeLessThan(1366)
+    expect(compact.maxPixels).toBeLessThan(1_150_000)
+    expect(compact.jpegQuality).toBeLessThan(70)
+    const compactOut = describeScreenshotSize({ width: 2160, height: 1440 }, compact)
+    expect(compactOut.width * compactOut.height).toBeLessThan(byPixels.width * byPixels.height * 0.65)
   })
 })
 

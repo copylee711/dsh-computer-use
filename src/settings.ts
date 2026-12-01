@@ -11,11 +11,13 @@ export const ENTRY_ID = 'copylee-computer-use'
 
 export const DEFAULTS: Settings = {
   accessMode: 'per-app',
+  defaultSessionEnabled: false,
   overlay: true,
   overlayLabel: 'DeepSeek Harness',
   hostWindow: 'pet',
   cardOpacity: 80,
   autoScreenshot: true,
+  autoScreenshotDetail: 'standard',
   settleMs: 400,
   maxLongEdge: 1366,
   maxPixels: 1_150_000,
@@ -42,10 +44,11 @@ export function resolveConfig(raw: unknown): Settings {
     const value = out[key]
     return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : DEFAULTS[key]
   }
-  const bool = (key: 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'quickSteps' | 'nativeHelper'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
+  const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'quickSteps' | 'nativeHelper'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
   return {
     harnessUrl: typeof out.harnessUrl === 'string' ? httpOrigin(out.harnessUrl.trim()) : undefined,
     accessMode: out.accessMode === 'allow-all' || out.accessMode === 'per-app' ? out.accessMode : DEFAULTS.accessMode,
+    defaultSessionEnabled: bool('defaultSessionEnabled'),
     overlay: bool('overlay'),
     overlayLabel: typeof out.overlayLabel === 'string' && out.overlayLabel.trim() !== '' ? out.overlayLabel.trim().slice(0, 40) : DEFAULTS.overlayLabel,
     hostWindow: out.hostWindow === 'pet' || out.hostWindow === 'card' || out.hostWindow === 'minimize' || out.hostWindow === 'keep'
@@ -53,6 +56,7 @@ export function resolveConfig(raw: unknown): Settings {
       : out.minimizeHostWindow === true ? 'minimize' : DEFAULTS.hostWindow,
     cardOpacity: num('cardOpacity', 30, 100),
     autoScreenshot: bool('autoScreenshot'),
+    autoScreenshotDetail: out.autoScreenshotDetail === 'compact' || out.autoScreenshotDetail === 'standard' ? out.autoScreenshotDetail : DEFAULTS.autoScreenshotDetail,
     settleMs: num('settleMs', 0, 5000),
     maxLongEdge: num('maxLongEdge', 640, 3840),
     maxPixels: num('maxPixels', 300_000, 8_000_000),

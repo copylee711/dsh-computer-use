@@ -184,9 +184,30 @@ function vkList(value: unknown): number[] {
   return Array.isArray(value) ? value.filter((v): v is number => typeof v === 'number') : []
 }
 
-function click(args: Args): null {
-  if (typeof args.x === 'number') { move(int(args, 'x', 0), int(args, 'y', 0)); sleep(30) }
-  const [down, up] = buttonFlags(args.button)
+const clickHistory: Array<{ x: number; y: number; at: number }> = []
+
+function noteClick(x: number, y: number): number {
+  const now = Date.now()
+  while (clickHistory.length > 0 && now - clickHistory[0]!.at > 120_000) clickHistory.shift()
+  clickHistory.push({ x, y, at: now })
+  let count = 0
+  for (const item of clickHistory) {
+    if (Math.abs(item.x - x) <= 24 && Math.abs(item.y - y) <= 24) count++
+  }
+  return count
+}
+
+function click(args: Args): Record<string, unknown> {
+  let x: number, y: number
+  if (typeof args.x === 'number') {
+    x = int(args, 'x', 0); y = int(args, 'y', 0)
+    move(x, y); sleep(30)
+  } else {
+    const pos = cursor()
+    x = pos.x; y = pos.y
+  }
+  const button = args.button === 'right' || args.button === 'middle' ? args.button : 'left'
+  const [down, up] = buttonFlags(button)
   const count = Math.max(1, Math.min(3, int(args, 'count', 1)))
   const mods = vkList(args.modifiers)
   send(mods.map(vk => key(vk, false)))
@@ -198,7 +219,7 @@ function click(args: Args): null {
   } finally {
     send([...mods].reverse().map(vk => key(vk, true)))
   }
-  return null
+  return { x, y, button, count, repeat: noteClick(x, y) }
 }
 
 function keys(args: Args): null {
@@ -440,8 +461,14 @@ function changed(a: Uint8Array, b: Uint8Array): number {
   return a.length === 0 ? 0 : diff / (a.length / 3)
 }
 
-let marked: Uint8Array | undefined
-let markedRect = ''
+interface MarkedFrame {
+  rect: string
+  sample: Uint8Array
+  outPixels: number
+  quality: number
+}
+
+const markedBySlot = new Map<string, MarkedFrame>()
 
 /** Encode a GDI+ image to JPEG in memory and return the bytes. */
 function encodeJpeg(image: bigint, quality: number): Buffer {
@@ -482,12 +509,16 @@ function screenshot(args: Args): Record<string, unknown> {
     GdiFlush()
     const compare = args.compare === true, mark = args.mark === true || compare
     if (mark) {
+      const slot = typeof args.slot === 'string' && args.slot.trim() !== '' ? args.slot : 'full'
       const key = `${x},${y},${w},${h}`
       const now = sample(bits[0], w, h)
       const threshold = typeof args.threshold === 'number' ? args.threshold : 0.0005
-      if (compare && marked && markedRect === key && changed(marked, now) < threshold) return { unchanged: true }
-      marked = now
-      markedRect = key
+      const outPixels = ow * oh
+      const prev = markedBySlot.get(slot)
+      if (compare && prev && prev.rect === key && outPixels <= prev.outPixels && quality <= prev.quality && changed(prev.sample, now) < threshold) {
+        return { unchanged: true }
+      }
+      markedBySlot.set(slot, { rect: key, sample: now, outPixels, quality })
     }
     const source: [bigint] = [0n]
     check(GdipCreateBitmapFromScan0(w, h, w * 4, 0x00022009 /* 32bppRGB */, bits[0], source), 'GdipCreateBitmapFromScan0')

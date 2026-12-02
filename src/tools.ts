@@ -13,6 +13,7 @@ import { SKILL_MAX_CHARS, type SkillStore } from './skills.js'
 import type { UiElement } from './target.js'
 import type { ScreenshotDetail } from './coords.js'
 import { ACTIONS, Computer, UNCHANGED_TEXT, type ActionInput, type CallContext, type Shot, type WindowInfo } from './computer.js'
+import { CONTROL_STOPPED_MESSAGE } from './overlay.js'
 
 type ToolDefinition = ReturnType<typeof defineTool>
 
@@ -26,6 +27,8 @@ export interface ToolHost {
   skills?: SkillStore
   /** Saved replayable action macros (optional: tests run without). */
   macros?: MacroStore
+  /** True when the sibling `@copylee/dsh-office` COM plugin is active in DSH. */
+  hasOfficePlugin?: () => boolean
 }
 
 // ----------------------------------------------------------------- output
@@ -132,6 +135,9 @@ const actionProperties = {
   scroll_amount: { type: 'integer', description: 'Wheel notches (default 3).' },
   duration: { type: 'number', description: 'Seconds for wait / hold_key (with until: the timeout, default 10).' },
   target: { type: 'string', description: 'Instead of coordinate: the visible name of a control in the foreground window or its open menu, e.g. "保存" or "按钮:保存", or a Set-of-Marks badge like "#12" from ui_elements({ marks: true }). Works for controls that were not in your last screenshot; waits up to 3 s for it. With type: clicks the field first.' },
+  operation: { type: 'string', enum: ['invoke', 'focus', 'set_checked', 'expand', 'collapse', 'select', 'set_value'], description: 'ui_action: idempotent native UIA Control Pattern operation to run on target.' },
+  checked: { type: 'boolean', description: 'ui_action (set_checked): desired checked state (true = checked, false = unchecked).' },
+  value: { type: 'string', description: 'ui_action (set_value): text value to set directly via UIA ValuePattern.' },
   until: { type: 'string', description: 'wait: observe "window:<title or exe part>", "target:<control name>", or "text:<window text>" instead of waiting a fixed time.' },
   gone: { type: 'boolean', description: 'wait until: wait for it to disappear instead.' },
   region: { type: 'array', items: { type: 'number' }, description: 'zoom: [x1, y1, x2, y2] in screenshot pixels.' },
@@ -271,10 +277,12 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     timeoutMs: 30 * 60_000,
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
-      const text = await openApp(String((args as { name: string }).name ?? ''), (args as { new_instance?: boolean }).new_instance === true, call)
-      if (!call.vision || !computer.settings().autoScreenshot) return { text }
-      await computer.settle(call.signal)
-      return withShot(host, text, await computer.screenshot(), call)
+      return computer.lease.withLease(call.session, call.signal, async () => {
+        const text = await openApp(String((args as { name: string }).name ?? ''), (args as { new_instance?: boolean }).new_instance === true, call)
+        if (!call.vision || !computer.settings().autoScreenshot) return { text }
+        await computer.settle(call.signal)
+        return withShot(host, text, await computer.screenshot(), call)
+      })
     },
     presentCall: args => card(`打开应用 · ${(args as { name?: string }).name ?? ''}`),
   }))
@@ -389,7 +397,11 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       if (fg && !isHostWindow(fg) && settings.accessMode === 'per-app' && (isUrl ? openedUrlWindow?.hwnd === fg.hwnd && openedUrlWindow.pid === fg.pid : computer.access.missing(call.session, [appName]).length === 0)) {
         computer.access.grant(call.session, [fg.exe])
       }
-      return `${how} ${await computer.describeForeground()}${skillNote(call.session, name, fg)}`
+      const isOfficeApp = (exe: string, req: string): boolean => /^(winword|excel|powerpnt|wps|et|wpp)(?:\.exe)?$/i.test(exe) || /^(word|excel|powerpoint|ppt|wps)$/i.test(req.trim())
+      const officeTip = host.hasOfficePlugin?.() && isOfficeApp(fg?.exe ?? '', name)
+        ? '\n(Tip: @copylee/dsh-office COM tools are active — prefer office_* tools for direct background Word/Excel/PowerPoint document editing instead of GUI clicks.)'
+        : ''
+      return `${how} ${await computer.describeForeground()}${officeTip}${skillNote(call.session, name, fg)}`
     }
   }
 
@@ -440,42 +452,45 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
       const { action, hwnd, name } = args as { action: string; hwnd?: number; name?: string }
-      const rows = await computer.windows()
       if (action === 'list') {
+        const rows = await computer.windows()
         const lines = await Promise.all(rows.map(async win => `hwnd=${win.hwnd} | ${win.exe} | "${win.title.slice(0, 70)}"${win.foreground ? ' | FOREGROUND' : ''}${win.minimized ? ' | minimized' : ` | ${await computer.windowBox(win)}`}${isHostWindow(win) ? ' | (your own DeepSeek Harness chat window)' : ''}${ORIGIN[computer.origin(win) ?? ''] ?? ''}`))
         const tray = (await computer.backgroundApps()).filter(win => win.tray && !isHostWindow(win))
         if (tray.length > 0) lines.push(`Running in the system tray without a window (open_application restores them; never relaunch them): ${tray.map(win => `${win.exe} ("${win.title.slice(0, 30)}")`).join(', ')}`)
         return { text: lines.join('\n') || 'No windows.' }
       }
-      if (action === 'tidy') return tidy(call)
-      const target = hwnd !== undefined
-        ? rows.find(win => win.hwnd === hwnd)
-        // By name: the program first, then a title match; DeepSeek Harness's own
-        // window (whose title often quotes the task, e.g. "用 Chrome 打开…") last.
-        : name ? rows.find(win => !isHostWindow(win) && appMatches(name, win))
-          ?? rows.find(win => !isHostWindow(win) && win.title.toLowerCase().includes(name.toLowerCase()))
-          ?? rows.find(win => appMatches(name, win)) : undefined
-      if (!target) throw new Error('Window not found; call windows with action "list". An app closed to the system tray has no window: bring it back with open_application.')
-      const settings = computer.settings()
-      const denial = computer.access.denial(call.session, target, settings.accessMode, settings.blockedApps, action)
-      // Minimizing is harmless and reversible: allowed for any window, so you can clear what is in the way.
-      if (denial && action !== 'minimize') throw new Error(denial)
-      await computer.overlay.begin(call.agent, `窗口 ${action}`)
-      await computer.overlay.yieldToUser(call.signal, false)
-      if (action === 'close') {
-        if (computer.overlay.isRememberedWebWindow(target)) throw new Error('This window contains the protected DeepSeek Harness Web tab.')
-        await computer.assertAllowed(call, target, 'close')
-      }
-      let text: string
-      if (action === 'focus') {
-        const result = await computer.focus(target)
-        text = result.focused ? `Focused ${target.exe} ("${target.title.slice(0, 60)}").` : `Windows refused to focus ${target.exe}; try clicking it.`
-      } else {
-        await computer.helper.call('window_cmd', { hwnd: target.hwnd, op: action })
-        text = `${action} ${target.exe} ("${target.title.slice(0, 60)}") done.`
-      }
-      const shot = await computer.after([{ action: 'key' }], call)
-      return withShot(host, shot ? text : `${text} ${await computer.describeForeground()}`, shot, call)
+      return computer.lease.withLease(call.session, call.signal, async () => {
+        if (action === 'tidy') return tidy(call)
+        const rows = await computer.windows()
+        const target = hwnd !== undefined
+          ? rows.find(win => win.hwnd === hwnd)
+          // By name: the program first, then a title match; DeepSeek Harness's own
+          // window (whose title often quotes the task, e.g. "用 Chrome 打开…") last.
+          : name ? rows.find(win => !isHostWindow(win) && appMatches(name, win))
+            ?? rows.find(win => !isHostWindow(win) && win.title.toLowerCase().includes(name.toLowerCase()))
+            ?? rows.find(win => appMatches(name, win)) : undefined
+        if (!target) throw new Error('Window not found; call windows with action "list". An app closed to the system tray has no window: bring it back with open_application.')
+        const settings = computer.settings()
+        const denial = computer.access.denial(call.session, target, settings.accessMode, settings.blockedApps, action)
+        // Minimizing is harmless and reversible: allowed for any window, so you can clear what is in the way.
+        if (denial && action !== 'minimize') throw new Error(denial)
+        await computer.overlay.begin(call.agent, `窗口 ${action}`)
+        await computer.overlay.yieldToUser(call.signal, false)
+        if (action === 'close') {
+          if (computer.overlay.isRememberedWebWindow(target)) throw new Error('This window contains the protected DeepSeek Harness Web tab.')
+          await computer.assertAllowed(call, target, 'close')
+        }
+        let text: string
+        if (action === 'focus') {
+          const result = await computer.focus(target)
+          text = result.focused ? `Focused ${target.exe} ("${target.title.slice(0, 60)}").` : `Windows refused to focus ${target.exe}; try clicking it.`
+        } else {
+          await computer.helper.call('window_cmd', { hwnd: target.hwnd, op: action })
+          text = `${action} ${target.exe} ("${target.title.slice(0, 60)}") done.`
+        }
+        const shot = await computer.after([{ action: 'key' }], call)
+        return withShot(host, shot ? text : `${text} ${await computer.describeForeground()}`, shot, call)
+      })
     },
     presentCall: args => card((args as { action?: string }).action === 'tidy' ? '整理窗口' : `窗口 · ${(args as { action?: string }).action ?? ''}`),
   }))
@@ -485,6 +500,8 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     description: 'Read the foreground window (or a window by hwnd) through Windows UI Automation, Set-of-Marks annotated screenshot, Windows OCR, or local Chromium CDP. Default: clickable/editable UIA controls with center coordinates. With diff: true: return only added/changed/removed controls since the previous UIA read of this window (saves tokens). With marks: true: attach a numbered Set-of-Marks screenshot so you can click/type by target "#12". With text: true: plain text (auto-falls back to CDP when enabled, then OCR). With ocr: true: Windows OCR lines + center coordinates. With cdp: true: inspect visible DOM elements when CDP is enabled in settings.',
     parameters: {
       hwnd: { type: 'integer', description: 'Window handle; default foreground window.' },
+      query: { type: 'string', description: 'Targeted UIA lookup: only return controls whose name or automationId contains this substring (fast C#-side filter).' },
+      role: { type: 'string', description: 'Targeted UIA lookup: filter by UIA control role (e.g. "Button", "Edit", "CheckBox", "TabItem", "MenuItem").' },
       diff: { type: 'boolean', description: 'Incremental UIA diff: return only added, changed, and removed controls since the last read of this window (captures baseline on first call).' },
       marks: { type: 'boolean', description: 'Return a Set-of-Marks numbered screenshot alongside the element list so you can target controls by "#1", "#2", ...' },
       text: { type: 'boolean', description: 'Return the window\'s text content instead of the element list.' },
@@ -498,7 +515,8 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     timeoutMs: 30_000,
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
-      const { hwnd, diff, marks, include_text: includeText, max, text, ocr, cdp, tail } = args as { hwnd?: number; diff?: boolean; marks?: boolean; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; cdp?: boolean; tail?: number }
+      if (computer.overlay.isControlStopped?.(call.agent)) throw new Error(CONTROL_STOPPED_MESSAGE)
+      const { hwnd, query, role, diff, marks, include_text: includeText, max, text, ocr, cdp, tail } = args as { hwnd?: number; query?: string; role?: string; diff?: boolean; marks?: boolean; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; cdp?: boolean; tail?: number }
       return computer.lease.withLease(call.session, call.signal, async () => {
         const targetWin = hwnd === undefined
           ? await computer.foreground().catch(() => undefined)
@@ -553,8 +571,46 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} No readable text found by Windows OCR.` }
         }
         if (text === true) return { text: await windowText(computer, call, hwnd, tail) }
+        const trimmedQuery = typeof query === 'string' ? query.trim() : ''
+        const trimmedRole = typeof role === 'string' ? role.trim() : ''
+        if (trimmedQuery || trimmedRole) {
+          const fast = await computer.findElements({
+            ...(hwnd === undefined ? {} : { hwnd }),
+            ...(trimmedQuery ? { query: trimmedQuery } : {}),
+            ...(trimmedRole ? { role: trimmedRole } : {}),
+            maxMatches: Math.min(120, Math.max(5, max ?? 24)),
+          })
+          let elements: UiElement[]
+          let winInfo: Partial<WindowInfo>
+          if (fast) {
+            winInfo = fast
+            elements = fast.elements
+          } else {
+            const fallback = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', {
+              ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes: Math.min(400, Math.max(10, max ?? 120)),
+            }, 20_000)
+            winInfo = fallback
+            const qLow = trimmedQuery.toLowerCase()
+            const rLow = trimmedRole.toLowerCase()
+            elements = fallback.elements.filter(el =>
+              (!rLow || el.role.toLowerCase() === rLow)
+              && (!qLow || el.name.toLowerCase().includes(qLow) || (el.automationId?.toLowerCase().includes(qLow) ?? false)),
+            ).slice(0, Math.min(120, Math.max(5, max ?? 24)))
+          }
+          if (winInfo.exe) computer.assertReadable(call, winInfo as WindowInfo, 'read UI elements of')
+          const lines: string[] = []
+          for (const [index, el] of elements.entries()) {
+            const center = await computer.toModel({ x: el.x + el.width / 2, y: el.y + el.height / 2 })
+            const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.automationId ? `automationId=${JSON.stringify(el.automationId)}` : '', el.editable ? 'editable' : ''].filter(Boolean).join(' ')
+            lines.push(`[${index}] ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}`)
+          }
+          const filterDesc = [trimmedRole ? `role=${trimmedRole}` : '', trimmedQuery ? `query="${trimmedQuery}"` : ''].filter(Boolean).join(', ')
+          const head = `${winInfo.exe ?? 'window'} — "${String(winInfo.title ?? '').slice(0, 80)}": ${elements.length} matching elements (${filterDesc}).`
+          return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} No matching controls found.` }
+        }
+        const maxNodes = Math.min(400, Math.max(10, max ?? 120))
         const result = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', {
-          ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes: Math.min(400, Math.max(10, max ?? 120)),
+          ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes,
         }, 20_000)
         if (result.exe) computer.assertReadable(call, result, 'read UI elements of')
         const formatEl = async (prefix: string, el: UiElement, suffix = ''): Promise<string> => {
@@ -563,8 +619,11 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           return `${prefix} ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}${suffix}`
         }
         const winHwnd = typeof result.hwnd === 'number' ? result.hwnd : targetWin?.hwnd
-        if (diff === true && typeof winHwnd === 'number') {
-          const delta = computer.uiDiff.diff(winHwnd, String(result.title ?? ''), result.elements)
+        const diffScope = typeof winHwnd === 'number'
+          ? { sessionId: call.session, hwnd: winHwnd, pid: result.pid ?? targetWin?.pid, queryProfile: `${includeText === true ? '1' : '0'}:${maxNodes}` }
+          : undefined
+        if (diff === true && diffScope) {
+          const delta = computer.uiDiff.diff(diffScope, String(result.title ?? ''), result.elements)
           if (!delta.isBaseline) {
             const lines: string[] = []
             if (delta.titleChanged) lines.push(`~ Title: "${String(delta.previousTitle ?? '').slice(0, 50)}" -> "${String(result.title ?? '').slice(0, 50)}"`)
@@ -574,8 +633,8 @@ export function createTools(host: ToolHost): ToolDefinition[] {
             const summary = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}": diff +${delta.added.length} added, ~${delta.changed.length} changed, -${delta.removed.length} removed (${delta.unchangedCount} unchanged omitted).`
             return { text: lines.length ? `${summary}\n${lines.join('\n')}` : `${summary} No UI control changes.` }
           }
-        } else if (typeof winHwnd === 'number') {
-          computer.uiDiff.record(winHwnd, String(result.title ?? ''), result.elements)
+        } else if (diffScope) {
+          computer.uiDiff.record(diffScope, String(result.title ?? ''), result.elements)
         }
         const lines: string[] = []
         for (const [index, el] of result.elements.entries()) {
@@ -601,6 +660,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     output,
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
+      if (computer.overlay.isControlStopped?.(call.agent)) throw new Error(CONTROL_STOPPED_MESSAGE)
       const { action, text } = args as { action: 'read' | 'write'; text?: string }
       return computer.lease.withLease(call.session, call.signal, async () => {
         if (action === 'write') {
@@ -626,13 +686,20 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     output,
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
+      if (computer.overlay.isControlStopped?.(call.agent)) throw new Error(CONTROL_STOPPED_MESSAGE)
       const { index } = args as { index?: number }
-      if (index !== undefined) await computer.selectDisplay(index)
-      const rows = await computer.refreshDisplays()
-      const list = rows.map((d, i) => `${i}: ${d.width}x${d.height} at (${d.x}, ${d.y}), ${Math.round(d.dpi / 96 * 100)}% scale${d.primary ? ', primary' : ''}${i === computer.currentIndex ? ' ← current' : ''}`).join('\n')
-      if (index === undefined) return { text: list }
-      const shot = call.vision && computer.settings().autoScreenshot ? await computer.screenshot() : undefined
-      return withShot(host, `Switched to display ${index}.\n${list}`, shot, call)
+      if (index === undefined) {
+        const rows = await computer.refreshDisplays()
+        const list = rows.map((d, i) => `${i}: ${d.width}x${d.height} at (${d.x}, ${d.y}), ${Math.round(d.dpi / 96 * 100)}% scale${d.primary ? ', primary' : ''}${i === computer.currentIndex ? ' ← current' : ''}`).join('\n')
+        return { text: list }
+      }
+      return computer.lease.withLease(call.session, call.signal, async () => {
+        await computer.selectDisplay(index)
+        const rows = await computer.refreshDisplays()
+        const list = rows.map((d, i) => `${i}: ${d.width}x${d.height} at (${d.x}, ${d.y}), ${Math.round(d.dpi / 96 * 100)}% scale${d.primary ? ', primary' : ''}${i === computer.currentIndex ? ' ← current' : ''}`).join('\n')
+        const shot = call.vision && computer.settings().autoScreenshot ? await computer.screenshot() : undefined
+        return withShot(host, `Switched to display ${index}.\n${list}`, shot, call)
+      })
     },
     presentCall: () => card('切换显示器'),
   }))

@@ -221,6 +221,7 @@ namespace DshComputerUse
                 case "clipboard_set": if (Args.Bool(r, "agent", false)) Clip.AgentSet(Args.Str(r, "text", "")); else Clip.Set(Args.Str(r, "text", ""), false); return null;
                 case "clipboard_restore": { var d = new Dictionary<string, object>(); d["restored"] = Clip.RestoreAgent(); return d; }
                 case "ui": return Uia.Elements(r);
+                case "ui_find": return Uia.Find(r);
                 case "text": return Uia.Text(r);
                 case "ocr": return Ocr.Read(r);
                 case "marks": return Uia.Marks(r);
@@ -228,6 +229,7 @@ namespace DshComputerUse
                 case "ui_point_click": return Uia.ClickAtPoint(r);
                 case "overlay_show": Overlay.ExcludeFromCapture = Args.Bool(r, "excludeFromCapture", true); Overlay.Show(r); return null;
                 case "overlay_pause": Overlay.SetPaused(Args.Bool(r, "paused", false)); return null;
+                case "overlay_waiting": Overlay.SetWaiting(Args.Bool(r, "waiting", false)); return null;
                 case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));
                 case "window_uncard": return Windows.Uncard(new IntPtr(Convert.ToInt64(r["hwnd"])));
                 case "overlay_status": Overlay.Status(Args.Str(r, "status", "")); return null;

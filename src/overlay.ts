@@ -134,6 +134,16 @@ export function cardRect(display: DisplayRow): { x: number; y: number; width: nu
   }
 }
 
+export const CONTROL_STOPPED_MESSAGE =
+  'The user stopped computer control and returned to DeepSeek Harness. Do not perform further desktop actions unless the user asks again; summarize your progress and reply in DeepSeek Harness.'
+
+export interface WaitHandle {
+  readonly signal: AbortSignal
+  skipped(): boolean
+  controlStopped(): boolean
+  done(): void
+}
+
 export class OverlayController {
   private agent: CancellableAgent | undefined
   private visible = false
@@ -146,6 +156,9 @@ export class OverlayController {
   private workTab: string | undefined
   private starting: Promise<void> | undefined
   private stopping = false
+  private readonly waitSkippers = new Set<() => void>()
+  private readonly stoppedAgents = new WeakSet<object>()
+  private controlAbort: AbortController | undefined
   /** Progress card lines: host-provided reasoning, brief mid-turn reply, and recent operations. */
   private streamAgent: unknown
   private thinking = ''
@@ -178,7 +191,8 @@ export class OverlayController {
     private readonly iconPath = '',
   ) {
     helper.onEvent(event => {
-      if (event.event === 'stop') this.stop(event.reason ?? 'user')
+      if (event.event === 'stop') this.stopControl(event.reason ?? 'user')
+      else if (event.event === 'skip_wait') this.skipActiveWaits()
       else if (event.event === 'pause') this.paused = true
       else if (event.event === 'resume') this.paused = false
       else if (event.event === 'user_input') { this.lastUserInput = Date.now(); this.lastUserKey = event.reason ?? '' }
@@ -197,6 +211,68 @@ export class OverlayController {
         this.onMessage?.(agent, event.reason)
       }
     })
+  }
+
+  /** Whether the user stopped computer control for this agent's current turn. */
+  isControlStopped(agent: unknown): boolean {
+    return Boolean(agent && typeof agent === 'object' && this.stoppedAgents.has(agent))
+  }
+
+  /** Clear the per-turn control-stopped guard once the agent finishes its turn. */
+  clearControlStopped(agent: unknown): void {
+    if (agent && typeof agent === 'object') this.stoppedAgents.delete(agent)
+  }
+
+  /** Wake any active `wait` action early when the user clicks "跳过等待". */
+  private skipActiveWaits(): void {
+    if (this.waitSkippers.size === 0) return
+    const skippers = [...this.waitSkippers]
+    this.waitSkippers.clear()
+    this.log('computer use wait skipped early by the user')
+    this.step('已跳过等待，立即继续')
+    for (const skip of skippers) {
+      try { skip() } catch { /* ignore */ }
+    }
+  }
+
+  /** Register an active wait so the Pet card / pill exposes the "跳过等待" button. */
+  beginWait(signal: AbortSignal): WaitHandle {
+    const ctrl = new AbortController()
+    let wasSkipped = false
+    let wasStopped = false
+    let closed = false
+    const onParentAbort = () => ctrl.abort(signal.reason)
+    const controlSignal = this.controlAbort?.signal
+    const onControlAbort = () => {
+      wasStopped = true
+      ctrl.abort('control_stopped')
+    }
+    const skip = () => {
+      if (closed || signal.aborted || wasStopped) return
+      wasSkipped = true
+      ctrl.abort('skip_wait')
+    }
+    if (signal.aborted) ctrl.abort(signal.reason)
+    else signal.addEventListener('abort', onParentAbort, { once: true })
+    if (controlSignal?.aborted) onControlAbort()
+    else controlSignal?.addEventListener('abort', onControlAbort, { once: true })
+    this.waitSkippers.add(skip)
+    void this.helper.call('overlay_waiting', { waiting: true }).catch(() => {})
+    return {
+      signal: ctrl.signal,
+      skipped: () => wasSkipped && !signal.aborted && !wasStopped,
+      controlStopped: () => wasStopped,
+      done: () => {
+        if (closed) return
+        closed = true
+        this.waitSkippers.delete(skip)
+        signal.removeEventListener('abort', onParentAbort)
+        controlSignal?.removeEventListener('abort', onControlAbort)
+        if (this.waitSkippers.size === 0) {
+          void this.helper.call('overlay_waiting', { waiting: false }).catch(() => {})
+        }
+      },
+    }
   }
 
   private recordUserAction(action: UserActionEvent): void {
@@ -253,19 +329,34 @@ export class OverlayController {
     const started = Date.now()
     while (this.paused || typing()) {
       if (signal.aborted) throw new Error('Cancelled.')
+      if (this.controlAbort?.signal.aborted || this.isControlStopped(this.agent)) {
+        throw new Error(CONTROL_STOPPED_MESSAGE)
+      }
       if (Date.now() - started > MAX_PAUSE_MS) {
         throw new Error('Computer use has been paused by the user for a long time. Stop here and ask the user whether to continue.')
       }
       await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    if (this.controlAbort?.signal.aborted || this.isControlStopped(this.agent)) {
+      throw new Error(CONTROL_STOPPED_MESSAGE)
     }
     return true
   }
 
   /** Called before every action: shows the overlay once and updates its status line. */
   async begin(agent: CancellableAgent | undefined, status: string): Promise<void> {
+    if (agent && this.stoppedAgents.has(agent)) {
+      throw new Error(CONTROL_STOPPED_MESSAGE)
+    }
     await this.ending
     await this.starting
+    if (agent && this.stoppedAgents.has(agent)) {
+      throw new Error(CONTROL_STOPPED_MESSAGE)
+    }
     if (agent) this.agent = agent
+    if (!this.controlAbort || this.controlAbort.signal.aborted) {
+      this.controlAbort = new AbortController()
+    }
     this.reply = ''
     this.armIdle()
     this.armUnused()
@@ -410,6 +501,10 @@ export class OverlayController {
     this.otherTools = 0
     this.agent = undefined
     this.paused = false
+    if (this.waitSkippers.size > 0) {
+      this.waitSkippers.clear()
+      void this.helper.call('overlay_waiting', { waiting: false }).catch(() => {})
+    }
     if (!this.visible) return this.ending
     this.visible = false
     if (this.pushTimer) { clearTimeout(this.pushTimer); this.pushTimer = undefined }
@@ -482,12 +577,20 @@ export class OverlayController {
       await this.helper.call('browser_tab', { hwnd, pid, select: target.tab }, 2500)
   }
 
-  private stop(reason: string): void {
+  /**
+   * Stop computer control and hand focus back to DeepSeek Harness without
+   * cancelling the whole conversation turn. Any in-flight wait exits at once
+   * and subsequent desktop tool calls in this turn are refused cleanly until
+   * the agent finishes its turn (goes idle).
+   */
+  private stopControl(reason: string): void {
     if (this.stopping) return
     this.stopping = true
     const agent = this.agent
-    this.log(`computer use stopped by the user (${reason})`)
-    try { agent?.cancel({ kind: 'user' }) } catch (error) { this.log(`cancel failed: ${String(error)}`) }
+    if (agent) this.stoppedAgents.add(agent)
+    this.log(`computer use control stopped by the user (${reason}); returning to DeepSeek Harness`)
+    this.waitSkippers.clear()
+    try { this.controlAbort?.abort('control_stopped') } catch { /* ignore */ }
     void this.end().finally(() => { this.stopping = false })
   }
 

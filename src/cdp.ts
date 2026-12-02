@@ -107,9 +107,10 @@ export async function findCdpTarget(options: {
       }
 
       if (hint) {
-        // 1. Exact normalized title match
-        const exact = pages.find(p => normalizeBrowserTitle(p.title) === hint)
-        if (exact) return { port, target: exact }
+        // 1. Exact normalized title match (require uniqueness so duplicate-titled tabs never collide)
+        const exact = pages.filter(p => normalizeBrowserTitle(p.title) === hint)
+        if (exact.length === 1) return { port, target: exact[0]! }
+        if (exact.length > 1) continue
         // 2. Safe substring match (skip empty/1-char titles to avoid accidental matches)
         const contains = pages.filter(p => {
           const t = normalizeBrowserTitle(p.title)

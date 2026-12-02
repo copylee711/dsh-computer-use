@@ -281,11 +281,13 @@ describe('computer tool', () => {
     expect(value.text).toMatch(/Foreground window: chrome.exe/)
   })
 
-  it('cancels the controlling agent when the user clicks stop', async () => {
+  it('stops computer control and returns to DSH without cancelling the agent when the user clicks stop', async () => {
     const t = setup({ mode: 'allow-all' })
     await t.run('computer', { action: 'key', text: 'Return' })
     t.helper.emit({ event: 'stop', reason: 'button' })
-    expect(t.cancelled()).toBe(1)
+    expect(t.cancelled()).toBe(0)
+    await expect(t.run('computer', { action: 'key', text: 'Return' })).rejects.toThrow(/stopped computer control and returned to DeepSeek Harness/i)
+    await expect(t.run('ui_elements', {})).rejects.toThrow(/stopped computer control and returned to DeepSeek Harness/i)
   })
 
   it('holds actions while paused (Esc) and re-checks the screen after resume', async () => {

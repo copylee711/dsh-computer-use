@@ -376,12 +376,22 @@ namespace DshComputerUse
         static int keyBurstCount;
         static volatile bool visible;
         static volatile bool paused;
+        static volatile bool petWaiting;
+        public static volatile bool SkipWaitRequested;
         static volatile bool clickTargetEnabled = true;
         static string cursorBadge = "DeepSeek";
         static LayeredForm markForm;
         static DateTime markExpiresAt = DateTime.MinValue;
         static bool markActive;
         static bool markIsResting;
+        static float cachedMarkScale;
+        static bool cachedMarkFlipX, cachedMarkFlipY, cachedMarkRipple, cachedMarkArrow;
+        static string cachedMarkText = "";
+        static Color cachedMarkColor = Color.Empty;
+        static int cachedMarkCx, cachedMarkCy;
+        static bool hasCachedMarkBitmap;
+        static volatile int latestMouseX, latestMouseY;
+        static int mouseMovePending;
         static int lastTyping = int.MinValue / 2;
         static int lastEmit;
         static readonly object RectLock = new object();
@@ -628,6 +638,13 @@ namespace DshComputerUse
             Ui(delegate { paused = value; RenderPill(); });
         }
 
+        public static void SetWaiting(bool value)
+        {
+            if (thread == null) return;
+            if (value) SkipWaitRequested = false;
+            Ui(delegate { petWaiting = value; if (visible) RenderPill(); });
+        }
+
         public static void Hide()
         {
             if (thread == null) return;
@@ -640,6 +657,8 @@ namespace DshComputerUse
                 HideMark();
                 CloseInput(false);
                 petFinished = false;
+                petWaiting = false;
+                SkipWaitRequested = false;
                 petReply = "";
                 visible = false;
                 paused = false;
@@ -704,11 +723,11 @@ namespace DshComputerUse
          * arrow with white outline, attached rounded name-tag pill (auto-flipping
          * at all 4 screen edges), and a subtle click ripple ring on post-click.
          */
-        static Bitmap DrawMark(string text, Color color, float scale, bool flipX, bool flipY, bool ripple, out int cx, out int cy)
+        static Bitmap DrawMark(string text, Color color, float scale, bool flipX, bool flipY, bool ripple, bool drawArrow, out int cx, out int cy)
         {
             float s = Math.Max(0.75f, Math.Min(3f, scale));
             float px = 1.333f * s;
-            float glowR = (ripple ? 20f : 16f) * s;
+            float glowR = (ripple ? 20f : 17f) * s;
             float pad = 4f * s;
             using (var font = new Font("Microsoft YaHei UI", 8f * px, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var probe = new Bitmap(1, 1))
@@ -722,9 +741,10 @@ namespace DshComputerUse
                 float pillW = textSize.Width > 0 ? (float)Math.Ceiling(textSize.Width + 2f * pillPadX) : 0f;
                 float pillH = textSize.Height > 0 ? Math.Max(19f * s, (float)Math.Ceiling(textSize.Height + 5f * s)) : 0f;
 
-                // Offsets relative to the pointer tip at (0, 0).
-                float tagX = flipX ? (-10f * s - pillW) : (13f * s);
-                float tagY = flipY ? (-10f * s - pillH) : (15f * s);
+                // Offsets relative to the pointer tip at (0, 0). Clear the native Windows pointer
+                // arrow cleanly when attaching to the live OS cursor (drawArrow == false).
+                float tagX = flipX ? (-10f * s - pillW) : (drawArrow ? 13f * s : 14f * s);
+                float tagY = flipY ? (-10f * s - pillH) : (drawArrow ? 15f * s : 18f * s);
 
                 float minX = Math.Min(-glowR, pillW > 0 ? tagX : 0f) - pad;
                 float maxX = Math.Max(glowR, Math.Max(14f * s, pillW > 0 ? tagX + pillW : 0f)) + pad;
@@ -750,7 +770,7 @@ namespace DshComputerUse
                         using (var glow = new PathGradientBrush(spot))
                         {
                             glow.CenterPoint = new PointF(cx, cy);
-                            glow.CenterColor = Color.FromArgb(ripple ? 130 : 95, color);
+                            glow.CenterColor = Color.FromArgb(ripple ? 135 : 115, color);
                             glow.SurroundColors = new Color[] { Color.FromArgb(0, color) };
                             g.FillPath(glow, spot);
                         }
@@ -786,26 +806,31 @@ namespace DshComputerUse
                             g.DrawString(text, font, fg, bx + (pillW - textSize.Width) / 2f, by + (pillH - textSize.Height) / 2f - 0.5f * s, fmt);
                     }
 
-                    // 4. Crisp vector cursor arrow whose tip sits pixel-exact at (cx, cy).
-                    var arrow = new PointF[]
+                    // 4. Vector cursor arrow ONLY for capturable post-click markers (screenshots do not
+                    // capture Windows' hardware cursor). Live resting/gliding states omit the fake arrow
+                    // so Windows' native cursor never double-renders on top of a duplicate arrow.
+                    if (drawArrow)
                     {
-                        new PointF(cx, cy),
-                        new PointF(cx, cy + 16.5f * s),
-                        new PointF(cx + 4.3f * s, cy + 12.8f * s),
-                        new PointF(cx + 7.4f * s, cy + 19.2f * s),
-                        new PointF(cx + 10.0f * s, cy + 17.9f * s),
-                        new PointF(cx + 6.9f * s, cy + 11.7f * s),
-                        new PointF(cx + 12.4f * s, cy + 11.4f * s),
-                    };
-                    var arrowShadow = new PointF[arrow.Length];
-                    for (int i = 0; i < arrow.Length; i++)
-                        arrowShadow[i] = new PointF(arrow[i].X + 0.8f * s, arrow[i].Y + 1.5f * s);
-                    using (var sb = new SolidBrush(Color.FromArgb(72, 0, 0, 0))) g.FillPolygon(sb, arrowShadow);
-                    using (var fill = new SolidBrush(Color.FromArgb(255, color))) g.FillPolygon(fill, arrow);
-                    using (var outline = new Pen(Color.FromArgb(248, 255, 255, 255), Math.Max(1.2f, 1.5f * s)))
-                    {
-                        outline.LineJoin = LineJoin.Round;
-                        g.DrawPolygon(outline, arrow);
+                        var arrow = new PointF[]
+                        {
+                            new PointF(cx, cy),
+                            new PointF(cx, cy + 16.5f * s),
+                            new PointF(cx + 4.3f * s, cy + 12.8f * s),
+                            new PointF(cx + 7.4f * s, cy + 19.2f * s),
+                            new PointF(cx + 10.0f * s, cy + 17.9f * s),
+                            new PointF(cx + 6.9f * s, cy + 11.7f * s),
+                            new PointF(cx + 12.4f * s, cy + 11.4f * s),
+                        };
+                        var arrowShadow = new PointF[arrow.Length];
+                        for (int i = 0; i < arrow.Length; i++)
+                            arrowShadow[i] = new PointF(arrow[i].X + 0.8f * s, arrow[i].Y + 1.5f * s);
+                        using (var sb = new SolidBrush(Color.FromArgb(72, 0, 0, 0))) g.FillPolygon(sb, arrowShadow);
+                        using (var fill = new SolidBrush(Color.FromArgb(255, color))) g.FillPolygon(fill, arrow);
+                        using (var outline = new Pen(Color.FromArgb(248, 255, 255, 255), Math.Max(1.2f, 1.5f * s)))
+                        {
+                            outline.LineJoin = LineJoin.Round;
+                            g.DrawPolygon(outline, arrow);
+                        }
                     }
                 }
                 return bmp;
@@ -820,39 +845,8 @@ namespace DshComputerUse
             GlideMark(x, y, text, Accent, holdMs, false, false);
         }
 
-        /** Smooth single-segment EaseOutCubic glide (~160ms) to (x, y) before holding the Codex cursor. */
-        public static void GlideMark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
-        {
-            int startX, startY;
-            if (hasLastMark)
-            {
-                startX = lastMarkX;
-                startY = lastMarkY;
-            }
-            else
-            {
-                Native.POINT cur;
-                if (Native.GetCursorPos(out cur)) { startX = cur.X; startY = cur.Y; }
-                else { startX = x; startY = y; }
-            }
-            double dist = Math.Sqrt((double)(x - startX) * (x - startX) + (double)(y - startY) * (y - startY));
-            if (dist >= 40.0)
-            {
-                int steps = Math.Max(5, Math.Min(10, (int)(dist / 90.0) + 5));
-                for (int i = 1; i < steps; i++)
-                {
-                    double t = (double)i / steps;
-                    double ease = 1.0 - Math.Pow(1.0 - t, 3.0); // EaseOutCubic
-                    int ix = startX + (int)Math.Round((x - startX) * ease);
-                    int iy = startY + (int)Math.Round((y - startY) * ease);
-                    Mark(ix, iy, text, color, holdMs, capturable, false);
-                    Thread.Sleep(16);
-                }
-            }
-            Mark(x, y, text, color, holdMs, capturable, ripple);
-        }
-
-        static void ShowRestingMarkOnUi(int x, int y)
+        /** Move or render the mark form: uses ultra-fast SetWindowPos when only (x, y) changed. */
+        static void PlaceMarkOnUi(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple, bool resting)
         {
             lastMarkX = x;
             lastMarkY = y;
@@ -861,58 +855,97 @@ namespace DshComputerUse
             {
                 markForm = new LayeredForm(true);
                 markForm.Show();
+                hasCachedMarkBitmap = false;
             }
-            // Resting Codex cursor stays visible to the user during control mode,
-            // while remaining invisible to screenshots so it never obscures target pixels.
-            markForm.SetCapturable(false);
+            markForm.SetCapturable(capturable || !ExcludeFromCapture);
             float scale; Rectangle mon;
             MonitorAt(x, y, out scale, out mon);
             float s = Math.Max(0.75f, Math.Min(3f, scale));
-            int estW = (int)((Math.Max(6, cursorBadge.Length) * 11 + 36) * s);
+            string labelText = text ?? "";
+            int estW = (int)((Math.Max(6, labelText.Length) * 11 + 36) * s);
             bool flipX = !mon.IsEmpty && x + estW > mon.Right;
             bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
-            int cx, cy;
-            using (var bmp = DrawMark(cursorBadge, Accent, scale, flipX, flipY, false, out cx, out cy))
+            bool drawArrow = capturable;
+
+            bool sameVisual = hasCachedMarkBitmap
+                && Math.Abs(scale - cachedMarkScale) < 0.01f
+                && flipX == cachedMarkFlipX && flipY == cachedMarkFlipY
+                && ripple == cachedMarkRipple && drawArrow == cachedMarkArrow
+                && labelText == cachedMarkText && color.ToArgb() == cachedMarkColor.ToArgb();
+
+            if (sameVisual)
             {
-                markForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
+                // Pure DWM sprite move (< 0.05ms, zero GDI+ redraw) for native-smooth cursor tracking.
+                Native.SetWindowPos(markForm.Handle, IntPtr.Zero, x - cachedMarkCx, y - cachedMarkCy, 0, 0, 0x0001 | 0x0004 | 0x0010);
             }
-            markForm.KeepOnTop();
+            else
+            {
+                int cx, cy;
+                using (var bmp = DrawMark(labelText, color, scale, flipX, flipY, ripple, drawArrow, out cx, out cy))
+                {
+                    markForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
+                }
+                cachedMarkScale = scale;
+                cachedMarkFlipX = flipX;
+                cachedMarkFlipY = flipY;
+                cachedMarkRipple = ripple;
+                cachedMarkArrow = drawArrow;
+                cachedMarkText = labelText;
+                cachedMarkColor = color;
+                cachedMarkCx = cx;
+                cachedMarkCy = cy;
+                hasCachedMarkBitmap = true;
+                markForm.KeepOnTop();
+            }
             markActive = true;
-            markIsResting = true;
-            markExpiresAt = DateTime.MaxValue;
+            markIsResting = resting;
+            markExpiresAt = holdMs > 0 ? DateTime.UtcNow.AddMilliseconds(holdMs) : DateTime.MaxValue;
+            if (!timer.Enabled) timer.Start();
+        }
+
+        static void SyncRestingCursorOnUi()
+        {
+            Interlocked.Exchange(ref mouseMovePending, 0);
+            if (!visible || !clickTargetEnabled || petFinished || !markActive || !markIsResting) return;
+            PlaceMarkOnUi(latestMouseX, latestMouseY, cursorBadge, Accent, 0, false, false, true);
+        }
+
+        /** Smooth EaseOutCubic glide (~150ms @ ~60-90Hz) moving both OS cursor and cached badge in lockstep. */
+        public static void GlideMark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
+        {
+            int startX, startY;
+            Native.POINT cur;
+            if (Native.GetCursorPos(out cur)) { startX = cur.X; startY = cur.Y; }
+            else if (hasLastMark) { startX = lastMarkX; startY = lastMarkY; }
+            else { startX = x; startY = y; }
+            double dist = Math.Sqrt((double)(x - startX) * (x - startX) + (double)(y - startY) * (y - startY));
+            if (dist >= 30.0)
+            {
+                int steps = Math.Max(8, Math.Min(16, (int)(dist / 65.0) + 8));
+                for (int i = 1; i < steps; i++)
+                {
+                    double t = (double)i / steps;
+                    double ease = 1.0 - Math.Pow(1.0 - t, 3.0); // EaseOutCubic
+                    int ix = startX + (int)Math.Round((x - startX) * ease);
+                    int iy = startY + (int)Math.Round((y - startY) * ease);
+                    try { Native.SetCursorPos(ix, iy); } catch (Exception) { }
+                    Mark(ix, iy, text, color, holdMs, capturable, false);
+                    Thread.Sleep(10);
+                }
+            }
+            try { Native.SetCursorPos(x, y); } catch (Exception) { }
+            Mark(x, y, text, color, holdMs, capturable, ripple);
+        }
+
+        static void ShowRestingMarkOnUi(int x, int y)
+        {
+            PlaceMarkOnUi(x, y, cursorBadge, Accent, 0, false, false, true);
         }
 
         public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
         {
-            lastMarkX = x;
-            lastMarkY = y;
-            hasLastMark = true;
             Ensure();
-            Ui(delegate
-            {
-                if (markForm == null)
-                {
-                    markForm = new LayeredForm(true);
-                    markForm.Show();
-                }
-                markForm.SetCapturable(capturable || !ExcludeFromCapture);
-                float scale; Rectangle mon;
-                MonitorAt(x, y, out scale, out mon);
-                float s = Math.Max(0.75f, Math.Min(3f, scale));
-                int estW = (int)((Math.Max(6, (text ?? "").Length) * 11 + 36) * s);
-                bool flipX = !mon.IsEmpty && x + estW > mon.Right;
-                bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
-                int cx, cy;
-                using (var bmp = DrawMark(text, color, scale, flipX, flipY, ripple, out cx, out cy))
-                {
-                    markForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
-                }
-                markForm.KeepOnTop();
-                markActive = true;
-                markIsResting = false;
-                markExpiresAt = holdMs > 0 ? DateTime.UtcNow.AddMilliseconds(holdMs) : DateTime.MaxValue;
-                if (!timer.Enabled) timer.Start();
-            });
+            Ui(delegate { PlaceMarkOnUi(x, y, text, color, holdMs, capturable, ripple, false); });
         }
 
         public static void MarkResult(int x, int y, string button, int count, string coordLabel)
@@ -931,6 +964,7 @@ namespace DshComputerUse
         {
             markActive = false;
             markIsResting = false;
+            hasCachedMarkBitmap = false;
             markExpiresAt = DateTime.MinValue;
             if (markForm != null)
             {
@@ -956,7 +990,8 @@ namespace DshComputerUse
         // pause / resume / stop, from Esc or the pill buttons.
         static void Press(string action)
         {
-            if (action == "stop") { paused = false; Program.EmitEvent("stop", "button"); }
+            if (action == "stop") { paused = false; petWaiting = false; SkipWaitRequested = true; Program.EmitEvent("stop", "button"); }
+            else if (action == "skip_wait") { petWaiting = false; SkipWaitRequested = true; Program.EmitEvent("skip_wait", "button"); }
             else if (action == "pause") { paused = true; Program.EmitEvent("pause", "user"); }
             else if (action == "resume") { paused = false; pausedByInput = false; Program.EmitEvent("resume", "user"); }
             else if (action == "expand") petExpanded = !petExpanded;
@@ -1108,19 +1143,24 @@ namespace DshComputerUse
             if (paused)
             {
                 main = "已暂停"; sub = "按 Esc 继续";
-                actions = new[] { "resume", "stop" }; captions = new[] { "继续", "停止" };
+                actions = new[] { "resume", "stop" }; captions = new[] { "继续", "停止控制" };
                 return;
             }
             main = label;
             sub = Typing() ? "你正在操作，已暂停" : status.Length > 0 ? status : "Esc 暂停";
-            actions = new[] { "stop" }; captions = new[] { "停止" };
+            if (petWaiting)
+            {
+                actions = new[] { "skip_wait", "stop" }; captions = new[] { "跳过等待", "停止控制" };
+                return;
+            }
+            actions = new[] { "stop" }; captions = new[] { "停止控制" };
         }
 
         static string Key()
         {
             string main, sub; string[] actions, captions;
             Content(out main, out sub, out actions, out captions);
-            return main + "|" + sub + "|" + string.Join(",", actions) + "|" + pillAtBottom + "|" + Typing();
+            return main + "|" + sub + "|" + string.Join(",", actions) + "|" + pillAtBottom + "|" + Typing() + "|" + petWaiting;
         }
 
         static bool DarkTheme()
@@ -1184,7 +1224,8 @@ namespace DshComputerUse
 
         static string ButtonTip(string act)
         {
-            if (act == "stop") return "停止本轮";
+            if (act == "stop") return "停止控制并回到 DSH";
+            if (act == "skip_wait") return "跳过等待，立即继续";
             if (act == "pause") return "暂停操控";
             if (act == "resume") return "继续操控";
             if (act == "expand") return petExpanded ? "收起详情" : "展开详情";
@@ -1219,8 +1260,10 @@ namespace DshComputerUse
 
             bool isCompact = petSize == "compact";
             bool isDetailed = petSize == "detailed";
-            string title = petFinished ? "已完成" : (isCompact && label.Length > 12 ? label.Substring(0, 11) + "…" : label);
             string hoverTip = ButtonTip(hoveredBtn);
+            string title = hoverTip.Length > 0
+                ? (isCompact ? "" : "DeepSeek")
+                : petFinished ? "已完成" : (isCompact && label.Length > 12 ? label.Substring(0, 11) + "…" : label);
             string state = hoverTip.Length > 0 ? hoverTip
                 : petFinished ? "" : paused ? (input != null ? "输入指令中…" : "已暂停 · Esc 继续")
                 : Typing() ? "你正在操作，已暂停" : (isCompact ? "" : "Esc 暂停");
@@ -1231,6 +1274,7 @@ namespace DshComputerUse
             {
                 actions.Add("stop"); glyphs.Add("\uE71A");
                 if (paused) { actions.Add("resume"); glyphs.Add("\uE768"); } else { actions.Add("pause"); glyphs.Add("\uE769"); }
+                if (petWaiting && !paused) { actions.Add("skip_wait"); glyphs.Add("\uE893"); }
             }
             actions.Add("expand"); glyphs.Add(petExpanded ? "\uE70D" : "\uE70E");
             if (!petFinished) { actions.Add("input"); glyphs.Add("\uE70F"); }
@@ -1316,9 +1360,12 @@ namespace DshComputerUse
                 else if (logo != null) g.DrawImage(logo, iconRect);
                 else using (var brush = new SolidBrush(Accent)) g.FillEllipse(brush, RectangleF.Inflate(iconRect, -3 * s, -3 * s));
                 float tx = iconRect.Right + 8 * s;
-                SizeF headSize = g.MeasureString(title, fHead, 100000, fmt);
-                using (var b = new SolidBrush(ink)) g.DrawString(title, fHead, b, tx, hy + (hh - headSize.Height) / 2f, fmt);
-                tx += headSize.Width + 8 * s;
+                if (title.Length > 0)
+                {
+                    SizeF headSize = g.MeasureString(title, fHead, 100000, fmt);
+                    using (var b = new SolidBrush(ink)) g.DrawString(title, fHead, b, tx, hy + (hh - headSize.Height) / 2f, fmt);
+                    tx += headSize.Width + 8 * s;
+                }
 
                 buttons.Clear();
                 float d = (isCompact ? 24f : 26f) * s, bx = body.Right - pad;
@@ -1328,7 +1375,7 @@ namespace DshComputerUse
                     bx -= d;
                     var hitRect = new RectangleF(bx, hy + (hh - d) / 2f, d, d);
                     bool stop = act == "stop";
-                    bool on = (act == "input" && input != null) || (act == "resume");
+                    bool on = (act == "input" && input != null) || (act == "resume") || (act == "skip_wait");
                     bool hover = hoveredBtn == act;
                     bool press = pressedBtn == act;
                     float inflate = press ? -0.8f * s : hover ? 1.1f * s : 0f;
@@ -1349,7 +1396,7 @@ namespace DshComputerUse
                         using (var ring = new Pen(Color.FromArgb(dark ? 150 : 120, Accent), Math.Max(1f, 1.2f * s)))
                             g.DrawEllipse(ring, circle);
                     }
-                    string glyph = glyphFont.Length > 0 ? glyphs[i] : (stop ? "■" : act == "pause" ? "❚❚" : act == "resume" ? "▶" : act == "expand" ? (petExpanded ? "˅" : "˄") : act == "close" ? "✕" : "✎");
+                    string glyph = glyphFont.Length > 0 ? glyphs[i] : (stop ? "■" : act == "skip_wait" ? "⏭" : act == "pause" ? "❚❚" : act == "resume" ? "▶" : act == "expand" ? (petExpanded ? "˅" : "˄") : act == "close" ? "✕" : "✎");
                     Color glyphColor = stop ? Color.White : (hover || on) ? (dark ? Color.White : Color.FromArgb(168, 72, 42)) : ink;
                     using (var b = new SolidBrush(glyphColor)) g.DrawString(glyph, fGlyph, b, circle, center);
                     buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(hitRect), act));
@@ -1653,7 +1700,23 @@ namespace DshComputerUse
             if (nCode >= 0 && visible)
             {
                 int msg = wParam.ToInt32();
-                // Deliberately ignore WM_MOUSEMOVE (0x0200): nudging the mouse never triggers takeover.
+                // Hardware-rate cursor tracking on WM_MOUSEMOVE: never triggers takeover, only moves
+                // the cached resting badge via SetWindowPos for silky native-grade responsiveness.
+                if (msg == 0x0200)
+                {
+                    if (clickTargetEnabled && !petFinished && markActive && markIsResting && invoker != null)
+                    {
+                        var mm = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                        latestMouseX = mm.pt.X;
+                        latestMouseY = mm.pt.Y;
+                        if (Interlocked.Exchange(ref mouseMovePending, 1) == 0)
+                        {
+                            try { invoker.BeginInvoke((MethodInvoker)SyncRestingCursorOnUi); }
+                            catch (Exception) { Interlocked.Exchange(ref mouseMovePending, 0); }
+                        }
+                    }
+                    return Native.CallNextHookEx(mouseHook, nCode, wParam, lParam);
+                }
                 bool isClick = msg == 0x0201 || msg == 0x0204 || msg == 0x0207;
                 bool isWheel = msg == 0x020A || msg == 0x020E;
                 if (isClick || isWheel)

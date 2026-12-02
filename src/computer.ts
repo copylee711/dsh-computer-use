@@ -10,10 +10,10 @@ import { compactLimits, contains, regionToPhysical, screenshotSize, toPhysical, 
 import type { HelperLike } from './helper-client.js'
 import { parseKeys, parseModifiers } from './keys.js'
 import { DesktopLease } from './lease.js'
-import { matchTarget, type UiElement } from './target.js'
+import { matchTarget, parseTarget, type UiElement } from './target.js'
 import { splitBlocks, typingPieces } from './text.js'
 import { UiDiffTracker } from './ui-diff.js'
-import type { CancellableAgent, HostWindowMode, OverlayController, PetCardSize, UserActionEvent } from './overlay.js'
+import { CONTROL_STOPPED_MESSAGE, type CancellableAgent, type HostWindowMode, type OverlayController, type PetCardSize, type UserActionEvent, type WaitHandle } from './overlay.js'
 
 export type AutoScreenshotDetail = 'standard' | 'compact'
 export type SessionMode = 'off' | 'on' | 'always'
@@ -108,9 +108,10 @@ export interface CallContext {
 export const ACTIONS = [
   'screenshot', 'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click',
   'mouse_move', 'left_click_drag', 'left_mouse_down', 'left_mouse_up', 'scroll',
-  'type', 'key', 'hold_key', 'wait', 'zoom', 'cursor_position',
+  'type', 'key', 'hold_key', 'wait', 'zoom', 'cursor_position', 'ui_action',
 ] as const
 export type Action = typeof ACTIONS[number]
+export type UiSemanticOperation = 'invoke' | 'focus' | 'set_checked' | 'expand' | 'collapse' | 'select' | 'set_value'
 
 export interface ActionInput {
   action: Action
@@ -124,6 +125,12 @@ export interface ActionInput {
   region?: number[]
   /** A control named by what it says, instead of a coordinate. */
   target?: string
+  /** ui_action: deterministic UIA Control Pattern operation on `target`. */
+  operation?: UiSemanticOperation
+  /** ui_action (set_checked): desired idempotent checked state (true/false). */
+  checked?: boolean
+  /** ui_action (set_value): value to set directly via ValuePattern. */
+  value?: string
   /** wait: what to wait for ("window:记事本", "target:保存"). */
   until?: string
   /** wait: wait for it to disappear instead. */
@@ -139,7 +146,7 @@ export interface ActionInput {
 /** Actions that change something on screen and deserve a fresh screenshot. */
 const MUTATING = new Set<Action>([
   'left_click', 'right_click', 'middle_click', 'double_click', 'triple_click', 'left_click_drag',
-  'left_mouse_down', 'left_mouse_up', 'scroll', 'type', 'key', 'hold_key', 'mouse_move',
+  'left_mouse_down', 'left_mouse_up', 'scroll', 'type', 'key', 'hold_key', 'mouse_move', 'ui_action',
 ])
 
 export interface ActionOutcome {
@@ -460,21 +467,53 @@ export class Computer {
     if (result?.focused) await sleep(80)
   }
 
-  /** Wait at most `maxMs`, returning once the screen has been still for ~0.8 s. Returns the time waited. */
-  async waitForQuiet(maxMs: number, signal: AbortSignal): Promise<number> {
+  /** Wait at most `maxMs`, returning once the screen has been still for ~0.8 s or the user clicks "跳过等待". */
+  async waitForQuiet(maxMs: number, signal: AbortSignal, wait?: WaitHandle): Promise<{ ms: number; skipped: boolean }> {
     const started = Date.now()
+    const waitSignal = wait?.signal ?? signal
+    const checkAfter = (): { ms: number; skipped: boolean } | undefined => {
+      if (wait?.controlStopped()) throw new Error(CONTROL_STOPPED_MESSAGE)
+      if (signal.aborted) throw new Error('Cancelled.')
+      if (wait?.skipped()) return { ms: Date.now() - started, skipped: true }
+      return undefined
+    }
     if (maxMs <= 600) {
-      await sleep(maxMs, undefined, { signal })
-      return maxMs
+      try { await sleep(maxMs, undefined, { signal: waitSignal }) } catch (err) {
+        const early = checkAfter()
+        if (early) return early
+        throw err
+      }
+      const early = checkAfter()
+      return early ?? { ms: maxMs, skipped: false }
     }
     const display = await this.display()
-    const result = await this.helper.call<{ ms: number } | null>('settle', {
+    const settlePromise = this.helper.call<{ ms: number; skipped?: boolean } | null>('settle', {
       x: display.x, y: display.y, width: display.width, height: display.height,
       minMs: 300, maxMs, quietMs: 800,
     }, maxMs + 10_000).catch(() => null)
-    if (result === null) await sleep(Math.max(0, maxMs - (Date.now() - started)), undefined, { signal })
-    if (signal.aborted) throw new Error('Cancelled.')
-    return Date.now() - started
+    const abortPromise = new Promise<'aborted'>(resolve => {
+      if (waitSignal.aborted) { resolve('aborted'); return }
+      waitSignal.addEventListener('abort', () => resolve('aborted'), { once: true })
+    })
+    const raced = await Promise.race([settlePromise, abortPromise])
+    const early = checkAfter()
+    if (early) return early
+    if (raced !== 'aborted' && raced?.skipped === true) {
+      return { ms: Date.now() - started, skipped: true }
+    }
+    if (raced === null) {
+      const rem = Math.max(0, maxMs - (Date.now() - started))
+      if (rem > 0) {
+        try { await sleep(rem, undefined, { signal: waitSignal }) } catch (err) {
+          const earlyAfter = checkAfter()
+          if (earlyAfter) return earlyAfter
+          throw err
+        }
+      }
+    }
+    const earlyEnd = checkAfter()
+    if (earlyEnd) return earlyEnd
+    return { ms: Date.now() - started, skipped: false }
   }
 
   /** Wait until the screen stops changing (bounded), instead of a fixed delay. */
@@ -640,6 +679,7 @@ export class Computer {
       case 'hold_key': return `按住 ${input.text ?? ''}`
       case 'wait': return input.until ? `等待 ${input.until.slice(0, 24)}${input.gone ? ' 消失' : ''}` : '等待'
       case 'cursor_position': return '读取光标位置'
+      case 'ui_action': return `语义操作 ${input.operation ?? 'invoke'}${at}`
     }
   }
 
@@ -698,12 +738,40 @@ export class Computer {
     return { window: raw, elements, shot }
   }
 
+  /** Targeted C#-side UIA lookup; returns undefined if helper does not support `ui_find`. */
+  async findElements(options: { hwnd?: number; automationId?: string; role?: string; name?: string; query?: string; maxMatches?: number }): Promise<(Partial<WindowInfo> & { elements: UiElement[] }) | undefined> {
+    const res = await this.helper.call<(Partial<WindowInfo> & { elements?: UiElement[] }) | null>('ui_find', {
+      ...(options.hwnd === undefined ? {} : { hwnd: options.hwnd }),
+      ...(options.automationId ? { automationId: options.automationId } : {}),
+      ...(options.role ? { role: options.role } : {}),
+      ...(options.name ? { name: options.name } : {}),
+      ...(options.query ? { query: options.query } : {}),
+      maxMatches: options.maxMatches ?? 24,
+    }, 6_000).catch(() => null)
+    if (!res || !Array.isArray(res.elements)) return undefined
+    return { ...res, elements: res.elements }
+  }
+
   /**
-   * Look for a named control in the window, then its popups, and when the UIA
-   * tree is empty or sparse (<= 20 controls, e.g. canvas/WebView/game/custom
-   * UIs), fall back to built-in Windows OCR so `target` still finds visible text.
+   * Look for a named control via fast C#-side targeted UIA query when possible,
+   * then full window UIA, then popups, and finally built-in Windows OCR when
+   * the UIA tree is empty or sparse (<= 20 controls).
    */
   private async find(target: string, hwnd?: number): Promise<ReturnType<typeof matchTarget>> {
+    const parsed = parseTarget(target)
+    if (parsed.automationId || parsed.role) {
+      const fast = await this.findElements({
+        ...(hwnd === undefined ? {} : { hwnd }),
+        ...(parsed.automationId ? { automationId: parsed.automationId } : {}),
+        ...(parsed.role ? { role: parsed.role } : {}),
+        ...(parsed.name && !parsed.automationId ? { query: parsed.name } : {}),
+        maxMatches: 24,
+      })
+      if (fast && fast.elements.length > 0) {
+        const fastMatch = matchTarget(fast.elements, target)
+        if (fastMatch.kind !== 'missing') return fastMatch
+      }
+    }
     const inWindow = await this.elements('window', hwnd).catch(() => [])
     const match = matchTarget(inWindow, target)
     if (match.kind !== 'missing') return match
@@ -844,8 +912,9 @@ export class Computer {
     return live.point
   }
 
-  /** wait with `until`: done as soon as the window or control is there (or gone). */
-  private async waitUntil(input: ActionInput, signal: AbortSignal): Promise<string> {
+  /** wait with `until`: done as soon as the window or control is there (or gone), or the user clicks "跳过等待". */
+  private async waitUntil(input: ActionInput, signal: AbortSignal, wait?: WaitHandle): Promise<string> {
+    const waitSignal = wait?.signal ?? signal
     const until = (input.until ?? '').trim()
     const split = until.search(/[:：]/)
     const prefix = split > 0 ? until.slice(0, split).trim().toLowerCase() : ''
@@ -858,6 +927,7 @@ export class Computer {
     let suggestions: string[] = []
     let firstSeen: number | undefined
     const started = Date.now()
+    const skipMsg = (): string => `Wait for "${subject}" skipped early by the user after ${((Date.now() - started) / 1000).toFixed(1)}s — inspect the new screenshot and continue now.`
     const textWindow = kind === 'text' ? await this.foreground() : undefined
     if (kind === 'text' && !textWindow) throw new Error('No foreground window to observe for text.')
     const textTab = textWindow && isBrowser(textWindow) ? (await readBrowserTab(this.helper, textWindow))?.tab : undefined
@@ -894,8 +964,13 @@ export class Computer {
       return match.kind !== 'missing'
     }
     for (;;) {
+      if (wait?.controlStopped()) throw new Error(CONTROL_STOPPED_MESSAGE)
       if (signal.aborted) throw new Error('Cancelled.')
+      if (wait?.skipped()) return skipMsg()
       const found = await present()
+      if (wait?.controlStopped()) throw new Error(CONTROL_STOPPED_MESSAGE)
+      if (signal.aborted) throw new Error('Cancelled.')
+      if (wait?.skipped()) return skipMsg()
       if (found !== undefined && found !== gone) {
         const text = `${kind === 'window' ? 'Window' : kind === 'text' ? 'Text' : 'Control'} "${subject}" ${gone ? 'is gone' : 'is there'} after ${((Date.now() - started) / 1000).toFixed(1)}s.`
         // A window that just appeared is still drawing: the screenshot that follows should show it finished.
@@ -906,7 +981,14 @@ export class Computer {
         const near = !gone && kind === 'target' && suggestions.length ? ` Controls there now: ${suggestions.map(name => `"${name.slice(0, 40)}"`).join(', ')}.` : ''
         throw new Error(`Timed out after ${Math.round(timeout / 1000)}s waiting for ${kind === 'window' ? 'window' : kind === 'text' ? 'text' : 'control'} "${subject}" to ${gone ? 'disappear' : 'appear'}.${near}`)
       }
-      await sleep(POLL_MS, undefined, { signal })
+      try {
+        await sleep(POLL_MS, undefined, { signal: waitSignal })
+      } catch (err) {
+        if (wait?.controlStopped()) throw new Error(CONTROL_STOPPED_MESSAGE)
+        if (wait?.skipped()) return skipMsg()
+        if (signal.aborted) throw new Error('Cancelled.')
+        throw err
+      }
     }
   }
 
@@ -1025,11 +1107,19 @@ export class Computer {
       }
       case 'wait': {
         // Up to `duration`, but done as soon as the screen has been still for a
-        // moment: models ask for "wait 3s" after pages that already loaded.
-        if (input.until) return { text: await this.waitUntil(input, call.signal) }
-        const seconds = Math.min(30, Math.max(0, Number(input.duration ?? 1) || 0))
-        const waited = await this.waitForQuiet(seconds * 1000, call.signal)
-        return { text: waited < seconds * 1000 - 200 ? `Waited ${(waited / 1000).toFixed(1)}s (the screen settled early).` : `Waited ${seconds}s.` }
+        // moment or the user clicks "跳过等待" on the floating card.
+        const wait = this.overlay.beginWait?.(call.signal)
+        try {
+          if (input.until) return { text: await this.waitUntil(input, call.signal, wait) }
+          const seconds = Math.min(30, Math.max(0, Number(input.duration ?? 1) || 0))
+          const res = await this.waitForQuiet(seconds * 1000, call.signal, wait)
+          if (res.skipped) {
+            return { text: `Wait skipped early by the user after ${(res.ms / 1000).toFixed(1)}s — inspect the new screenshot and continue now.` }
+          }
+          return { text: res.ms < seconds * 1000 - 200 ? `Waited ${(res.ms / 1000).toFixed(1)}s (the screen settled early).` : `Waited ${seconds}s.` }
+        } finally {
+          wait?.done()
+        }
       }
       case 'mouse_move': {
         const { point: p, label } = await this.aim(input, call)
@@ -1172,6 +1262,49 @@ export class Computer {
         const seconds = Math.min(10, Math.max(0.05, input.duration ?? 0.5))
         await this.sendKeys(call, combos, Math.round(seconds * 1000))
         return { text: `Held ${input.text} for ${seconds}s.` }
+      }
+      case 'ui_action': {
+        if (typeof input.target !== 'string' || input.target.trim() === '') {
+          throw new Error('ui_action requires target (e.g. "checkbox:自动保存", "id:AutoSave", or "#2").')
+        }
+        const op: UiSemanticOperation = input.operation ?? 'invoke'
+        const named = await this.locate(input.target, call.signal)
+        const { window, element, point } = named
+        await this.checkNamedPoint(call, point, window, element)
+        if (!element.runtimeId) {
+          throw new Error(`Control "${element.name}" has no UIA runtimeId for ui_action "${op}". Use coordinate or left_click instead.`)
+        }
+        if (op === 'set_value' && this.settings().protectPasswords && element.password) {
+          throw new Error(`Refused to set value on password field "${element.name.slice(0, 40)}". Ask the user to enter the password themselves.`)
+        }
+        const desiredChecked = input.checked !== false
+        const desiredValue = input.value ?? input.text ?? ''
+        const res = await this.helper.call<{ performed?: boolean; changed?: boolean; checked?: boolean } | null>('act', {
+          hwnd: window.hwnd,
+          pid: window.pid,
+          ...point,
+          runtimeId: element.runtimeId,
+          action: op,
+          ...(op === 'set_checked' ? { checked: desiredChecked } : {}),
+          ...(op === 'set_value' ? { value: desiredValue } : {}),
+        }, 4000)
+        if (res?.performed !== true) {
+          throw new Error(`UI Automation could not perform "${op}" on ${element.role} "${element.name.slice(0, 50)}" (control may not support this pattern).`)
+        }
+        const desc = `${element.role} "${element.name.slice(0, 50)}"`
+        if (op === 'set_checked') {
+          return { text: `${res.changed === false ? 'Already' : 'Set'} ${desiredChecked ? 'checked' : 'unchecked'} on ${desc}.` }
+        }
+        if (op === 'expand' || op === 'collapse') {
+          return { text: `${res.changed === false ? 'Already ' : ''}${op === 'expand' ? 'Expanded' : 'Collapsed'} ${desc}.` }
+        }
+        if (op === 'select') {
+          return { text: `${res.changed === false ? 'Already selected' : 'Selected'} ${desc}.` }
+        }
+        if (op === 'set_value') {
+          return { text: `Set value (${desiredValue.length} chars) on ${desc} via UIA ValuePattern.` }
+        }
+        return { text: `${op === 'focus' ? 'Focused' : 'Invoked'} ${desc}.` }
       }
       default:
         throw new Error(`Unknown action: ${String(action)}`)

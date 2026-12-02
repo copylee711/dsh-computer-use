@@ -1,13 +1,21 @@
 /**
  * Incremental UI Automation tree diffing: caches the previous element snapshot
- * per window HWND so repeated `ui_elements({ diff: true })` inspections send
- * only added, changed, and removed controls — saving 70-90% tokens on long tasks.
+ * scoped by (sessionId, hwnd, pid, queryProfile) so concurrent sessions or
+ * differing query parameters never cross-contaminate diffs, and prefers UIA
+ * runtimeId for stable element identity — saving 70-94% tokens on long tasks.
  */
 import type { UiElement } from './target.js'
 
 export interface UiElementChange {
   element: UiElement
   changes: string[]
+}
+
+export interface UiDiffScope {
+  sessionId: string
+  hwnd: number
+  pid?: number | undefined
+  queryProfile?: string | undefined
 }
 
 export interface UiDiffResult {
@@ -21,15 +29,25 @@ export interface UiDiffResult {
 }
 
 interface Snapshot {
+  sessionId: string
+  hwnd: number
   at: number
   title: string
   keyed: Map<string, UiElement>
 }
 
-const MAX_WINDOWS = 16
+const MAX_SNAPSHOTS = 32
 const MAX_AGE_MS = 120_000
 
+function scopeKey(scope: UiDiffScope | number): string {
+  if (typeof scope === 'number') return `default\x00${scope}\x000\x00default`
+  return `${scope.sessionId}\x00${scope.hwnd}\x00${scope.pid ?? 0}\x00${scope.queryProfile ?? 'default'}`
+}
+
 function baseKey(el: UiElement): string {
+  if (el.runtimeId && el.runtimeId.trim() !== '') {
+    return `rt:${el.runtimeId.trim()}`
+  }
   if (el.automationId && el.automationId.trim() !== '') {
     return `id:${el.role}:${el.automationId.trim()}`
   }
@@ -63,20 +81,21 @@ function describeChanges(prev: UiElement, next: UiElement): string[] {
 }
 
 export class UiDiffTracker {
-  private readonly snapshots = new Map<number, Snapshot>()
+  private readonly snapshots = new Map<string, Snapshot>()
 
-  /** Record a full snapshot as the latest baseline for `hwnd` without computing a diff. */
-  record(hwnd: number, title: string, elements: readonly UiElement[]): void {
-    this.store(hwnd, title, indexElements(elements))
+  /** Record a full snapshot as the latest baseline for `scope` without computing a diff. */
+  record(scope: UiDiffScope | number, title: string, elements: readonly UiElement[]): void {
+    this.store(scope, title, indexElements(elements))
   }
 
-  /** Compute the incremental delta against the last snapshot of `hwnd`, updating the stored baseline. */
-  diff(hwnd: number, title: string, elements: readonly UiElement[]): UiDiffResult {
+  /** Compute the incremental delta against the last snapshot of `scope`, updating the stored baseline. */
+  diff(scope: UiDiffScope | number, title: string, elements: readonly UiElement[]): UiDiffResult {
     const now = Date.now()
+    const key = scopeKey(scope)
     const nextKeyed = indexElements(elements)
-    const prev = this.snapshots.get(hwnd)
+    const prev = this.snapshots.get(key)
     if (!prev || now - prev.at > MAX_AGE_MS) {
-      this.store(hwnd, title, nextKeyed, now)
+      this.store(scope, title, nextKeyed, now)
       return {
         isBaseline: true,
         titleChanged: false,
@@ -92,8 +111,8 @@ export class UiDiffTracker {
     const removed: UiElement[] = []
     let unchangedCount = 0
 
-    for (const [key, nextEl] of nextKeyed) {
-      const prevEl = prev.keyed.get(key)
+    for (const [elKey, nextEl] of nextKeyed) {
+      const prevEl = prev.keyed.get(elKey)
       if (!prevEl) {
         added.push(nextEl)
         continue
@@ -102,13 +121,13 @@ export class UiDiffTracker {
       if (diffs.length > 0) changed.push({ element: nextEl, changes: diffs })
       else unchangedCount++
     }
-    for (const [key, prevEl] of prev.keyed) {
-      if (!nextKeyed.has(key)) removed.push(prevEl)
+    for (const [elKey, prevEl] of prev.keyed) {
+      if (!nextKeyed.has(elKey)) removed.push(prevEl)
     }
 
     const titleChanged = prev.title !== title
     const previousTitle = titleChanged ? prev.title : undefined
-    this.store(hwnd, title, nextKeyed, now)
+    this.store(scope, title, nextKeyed, now)
 
     return {
       isBaseline: false,
@@ -121,15 +140,27 @@ export class UiDiffTracker {
     }
   }
 
-  clear(hwnd?: number): void {
-    if (hwnd === undefined) this.snapshots.clear()
-    else this.snapshots.delete(hwnd)
+  /** Remove cached snapshots for a disposed session so memory stays bounded. */
+  clearSession(sessionId: string): void {
+    for (const [key, snap] of this.snapshots) {
+      if (snap.sessionId === sessionId) this.snapshots.delete(key)
+    }
   }
 
-  private store(hwnd: number, title: string, keyed: Map<string, UiElement>, now = Date.now()): void {
-    this.snapshots.delete(hwnd)
-    this.snapshots.set(hwnd, { at: now, title, keyed })
-    while (this.snapshots.size > MAX_WINDOWS) {
+  clear(hwnd?: number): void {
+    if (hwnd === undefined) { this.snapshots.clear(); return }
+    for (const [key, snap] of this.snapshots) {
+      if (snap.hwnd === hwnd) this.snapshots.delete(key)
+    }
+  }
+
+  private store(scope: UiDiffScope | number, title: string, keyed: Map<string, UiElement>, now = Date.now()): void {
+    const key = scopeKey(scope)
+    const sessionId = typeof scope === 'number' ? 'default' : scope.sessionId
+    const hwnd = typeof scope === 'number' ? scope : scope.hwnd
+    this.snapshots.delete(key)
+    this.snapshots.set(key, { sessionId, hwnd, at: now, title, keyed })
+    while (this.snapshots.size > MAX_SNAPSHOTS) {
       const oldest = this.snapshots.keys().next().value
       if (oldest !== undefined) this.snapshots.delete(oldest)
       else break

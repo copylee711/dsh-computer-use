@@ -320,10 +320,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   }, 'computer-use: screenshot cleanup')
   const skills = new SkillStore(helperAssetPath('skills'))
   const macros = new MacroStore()
+  const hasOfficePlugin = (): boolean => {
+    const reg = ctx.tools as unknown as { get?(toolName: string): unknown; list?(): readonly { name: string }[] }
+    if (typeof reg.get === 'function') return Boolean(reg.get('office_open') || reg.get('office_edit'))
+    if (typeof reg.list === 'function') return reg.list().some(t => t.name === 'office_open' || t.name === 'office_edit')
+    return false
+  }
   const tools = createTools({
     computer,
     skills,
     macros,
+    hasOfficePlugin,
     async saveImage(shot, fileName) {
       const ref = await attachments().saveImage({ data: shot.data, mediaType: 'image/jpeg', name: fileName })
       screenshots.record(String(ref.attachmentId))
@@ -512,9 +519,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Hide the overlay when the controlling agent stops running.
   ctx.on('agent/status', ({ agent, status }) => {
     const target = agent as unknown as AgentLike
-    if (status === 'running') computer.resetLook()
+    if (status === 'running') {
+      const holder = computer.lease.current()
+      if (!holder || holder.session === target.session.id) computer.resetLook()
+    }
     if (status === 'idle') {
       overlay.forgetResume(agent)
+      overlay.clearControlStopped(agent)
       computer.lease.release(target.session.id)
     }
     if (status === 'idle' && computer.clipboardAgent === (agent as unknown)) {
@@ -531,7 +542,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       try { dispose() } catch { /* already disposed */ }
     }
     overlay.forgetResume(agent)
+    overlay.clearControlStopped(agent)
     computer.lease.release(target.session.id)
+    computer.uiDiff.clearSession(target.session.id)
     access.forget(target.session.id)
     if (overlay.controller === (agent as unknown)) void overlay.end()
   })
@@ -644,7 +657,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         } else if (!s.defaultSessionEnabled) {
           return ''
         }
-        return promptText(s.accessMode)
+        return promptText(s.accessMode, { hasOfficePlugin: hasOfficePlugin() })
       },
     }), 'computer-use: prompt')
   })

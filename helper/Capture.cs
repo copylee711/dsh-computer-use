@@ -121,9 +121,12 @@ namespace DshComputerUse
             byte[] prev = Sample(x, y, w, h);
             long quietSince = -1;
             bool stable = false;
+            bool skipped = false;
             while (true)
             {
+                if (Overlay.SkipWaitRequested) { skipped = true; break; }
                 Thread.Sleep(interval);
+                if (Overlay.SkipWaitRequested) { skipped = true; break; }
                 byte[] cur = Sample(x, y, w, h);
                 long now = watch.ElapsedMilliseconds;
                 if (Changed(prev, cur) < 0.002) { if (quietSince < 0) quietSince = now - interval; }
@@ -135,6 +138,7 @@ namespace DshComputerUse
             var d = new Dictionary<string, object>();
             d["ms"] = (int)watch.ElapsedMilliseconds;
             d["stable"] = stable;
+            if (skipped) d["skipped"] = true;
             return d;
         }
 

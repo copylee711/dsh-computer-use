@@ -112,23 +112,216 @@ namespace DshComputerUse
             if (!target.Current.IsEnabled)
                 throw new Exception("The named target is disabled");
             object pattern = null;
-            if (action == "invoke" && !target.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return result;
-            if (action == "focus" && !target.Current.IsKeyboardFocusable) return result;
-            if (action != "invoke" && action != "focus") return result;
+            if (action == "invoke")
+            {
+                if (!target.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return result;
+            }
+            else if (action == "focus")
+            {
+                if (!target.Current.IsKeyboardFocusable) return result;
+            }
+            else if (action == "set_checked")
+            {
+                if (!target.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)) return result;
+            }
+            else if (action == "expand" || action == "collapse")
+            {
+                if (!target.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern)) return result;
+            }
+            else if (action == "select")
+            {
+                if (!target.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) return result;
+            }
+            else if (action == "set_value")
+            {
+                if (IsPasswordElement(target)) throw new Exception("Refused to set value on a password field");
+                if (!target.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) return result;
+                if (((ValuePattern)pattern).Current.IsReadOnly) throw new Exception("The named target is read-only");
+            }
+            else return result;
+
             if (!IsActionWindow(hwnd, pid, point))
                 throw new Exception("The named target window changed");
 
             // A provider error after dispatch is indeterminate. Let it surface
             // rather than claiming the host can safely click again.
-            if (action == "invoke") ((InvokePattern)pattern).Invoke();
-            else
+            if (action == "invoke")
+            {
+                ((InvokePattern)pattern).Invoke();
+            }
+            else if (action == "focus")
             {
                 target.SetFocus();
                 for (int i = 0; i < 10 && !target.Current.HasKeyboardFocus; i++) Thread.Sleep(25);
                 if (!target.Current.HasKeyboardFocus) throw new Exception("Could not verify focus on the named control");
             }
+            else if (action == "set_checked")
+            {
+                bool want = Args.Bool(r, "checked", true);
+                var tp = (TogglePattern)pattern;
+                bool isOn = tp.Current.ToggleState == ToggleState.On;
+                if (isOn != want) tp.Toggle();
+                result["changed"] = isOn != want;
+                result["checked"] = want;
+            }
+            else if (action == "expand" || action == "collapse")
+            {
+                var ec = (ExpandCollapsePattern)pattern;
+                var cur = ec.Current.ExpandCollapseState;
+                bool wantExpand = action == "expand";
+                bool already = wantExpand ? (cur == ExpandCollapseState.Expanded) : (cur == ExpandCollapseState.Collapsed);
+                if (!already)
+                {
+                    if (wantExpand) ec.Expand();
+                    else ec.Collapse();
+                }
+                result["changed"] = !already;
+            }
+            else if (action == "select")
+            {
+                var sp = (SelectionItemPattern)pattern;
+                bool already = sp.Current.IsSelected;
+                if (!already) sp.Select();
+                result["changed"] = !already;
+            }
+            else if (action == "set_value")
+            {
+                string val = Args.Str(r, "value", "");
+                ((ValuePattern)pattern).SetValue(val);
+                result["changed"] = true;
+            }
             result["performed"] = true;
             return result;
+        }
+
+        static ControlType ControlTypeByName(string role)
+        {
+            if (string.IsNullOrEmpty(role)) return null;
+            string k = role.Trim().ToLowerInvariant();
+            if (k == "button") return ControlType.Button;
+            if (k == "edit" || k == "textbox" || k == "input") return ControlType.Edit;
+            if (k == "hyperlink" || k == "link") return ControlType.Hyperlink;
+            if (k == "menuitem") return ControlType.MenuItem;
+            if (k == "listitem") return ControlType.ListItem;
+            if (k == "tabitem" || k == "tab") return ControlType.TabItem;
+            if (k == "checkbox") return ControlType.CheckBox;
+            if (k == "radiobutton" || k == "radio") return ControlType.RadioButton;
+            if (k == "combobox") return ControlType.ComboBox;
+            if (k == "treeitem") return ControlType.TreeItem;
+            if (k == "text") return ControlType.Text;
+            if (k == "document") return ControlType.Document;
+            if (k == "slider") return ControlType.Slider;
+            if (k == "dataitem") return ControlType.DataItem;
+            return null;
+        }
+
+        /**
+         * Targeted UIA lookup in C#: pushes AutomationId / ControlType / Name
+         * predicates down into UI Automation so matching a control avoids
+         * serializing hundreds of unrelated nodes across stdio.
+         */
+        public static object Find(Dictionary<string, object> r)
+        {
+            IntPtr hwnd = Args.Has(r, "hwnd") ? new IntPtr(Convert.ToInt64(r["hwnd"])) : Native.GetForegroundWindow();
+            string automationId = Args.Str(r, "automationId", "").Trim();
+            string role = Args.Str(r, "role", "").Trim();
+            string exactName = Args.Str(r, "name", "").Trim();
+            string query = Args.Str(r, "query", "").Trim();
+            int maxMatches = Math.Max(1, Math.Min(120, Args.Int(r, "maxMatches", 24)));
+            List<object> result = null;
+            Exception error = null;
+
+            var worker = new Thread(delegate ()
+            {
+                try
+                {
+                    WakeAccessibility(hwnd);
+                    var conds = new List<Condition>();
+                    conds.Add(new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
+                    var ct = ControlTypeByName(role);
+                    if (ct != null) conds.Add(new PropertyCondition(AutomationElement.ControlTypeProperty, ct));
+                    if (automationId.Length > 0) conds.Add(new PropertyCondition(AutomationElement.AutomationIdProperty, automationId));
+                    if (exactName.Length > 0) conds.Add(new PropertyCondition(AutomationElement.NameProperty, exactName));
+                    Condition cond = conds.Count == 1 ? conds[0] : new AndCondition(conds.ToArray());
+
+                    var cache = new CacheRequest();
+                    cache.Add(AutomationElement.NameProperty);
+                    cache.Add(AutomationElement.ControlTypeProperty);
+                    cache.Add(AutomationElement.ClassNameProperty);
+                    cache.Add(AutomationElement.AutomationIdProperty);
+                    cache.Add(AutomationElement.RuntimeIdProperty);
+                    cache.Add(AutomationElement.BoundingRectangleProperty);
+                    cache.Add(AutomationElement.IsEnabledProperty);
+                    cache.Add(AutomationElement.IsKeyboardFocusableProperty);
+                    cache.Add(AutomationElement.IsPasswordProperty);
+                    cache.Add(AutomationElement.NativeWindowHandleProperty);
+                    cache.Add(ValuePattern.ValueProperty);
+                    cache.Add(TogglePattern.ToggleStateProperty);
+                    cache.AutomationElementMode = AutomationElementMode.None;
+                    cache.TreeScope = TreeScope.Element;
+
+                    var root = AutomationElement.FromHandle(hwnd);
+                    AutomationElementCollection found;
+                    using (cache.Activate()) { found = root.FindAll(TreeScope.Descendants, cond); }
+
+                    var list = new List<object>();
+                    string qLower = query.ToLowerInvariant();
+                    foreach (AutomationElement el in found)
+                    {
+                        if (list.Count >= maxMatches) break;
+                        var rect = (System.Windows.Rect)el.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
+                        if (rect.IsEmpty || rect.Width < 2 || rect.Height < 2) continue;
+                        var type = (ControlType)el.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
+                        string elName = (el.GetCachedPropertyValue(AutomationElement.NameProperty) as string) ?? "";
+                        string elAid = (el.GetCachedPropertyValue(AutomationElement.AutomationIdProperty) as string) ?? "";
+                        if (qLower.Length > 0
+                            && elName.ToLowerInvariant().IndexOf(qLower, StringComparison.Ordinal) < 0
+                            && elAid.ToLowerInvariant().IndexOf(qLower, StringComparison.Ordinal) < 0)
+                            continue;
+
+                        bool isPwd = false;
+                        try
+                        {
+                            object pwdProp = el.GetCachedPropertyValue(AutomationElement.IsPasswordProperty, true);
+                            if (pwdProp is bool && (bool)pwdProp) isPwd = true;
+                            if (!isPwd)
+                            {
+                                object nhProp = el.GetCachedPropertyValue(AutomationElement.NativeWindowHandleProperty, true);
+                                if (nhProp is int && (int)nhProp != 0 && IsWin32PasswordHwnd(new IntPtr((int)nhProp))) isPwd = true;
+                            }
+                        }
+                        catch (Exception) { }
+
+                        var d = new Dictionary<string, object>();
+                        d["role"] = type.ProgrammaticName.Replace("ControlType.", "");
+                        if (isPwd) d["password"] = true;
+                        d["name"] = elName.Length > 120 ? elName.Substring(0, 120) + "…" : elName;
+                        if (elAid.Length > 0) d["automationId"] = elAid;
+                        var runtimeId = el.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, true) as int[];
+                        if (runtimeId != null && runtimeId.Length > 0) d["runtimeId"] = String.Join(",", runtimeId);
+                        d["focusable"] = (bool)el.GetCachedPropertyValue(AutomationElement.IsKeyboardFocusableProperty);
+                        object value = el.GetCachedPropertyValue(ValuePattern.ValueProperty, true);
+                        if (isPwd) d["value"] = "[password]";
+                        else if (value is string && ((string)value).Length > 0) { var v = (string)value; d["value"] = v.Length > 120 ? v.Substring(0, 120) + "…" : v; }
+                        object toggle = el.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true);
+                        if (toggle is ToggleState) d["checked"] = (ToggleState)toggle == ToggleState.On;
+                        if (!(bool)el.GetCachedPropertyValue(AutomationElement.IsEnabledProperty)) d["disabled"] = true;
+                        d["x"] = (int)rect.X; d["y"] = (int)rect.Y; d["width"] = (int)rect.Width; d["height"] = (int)rect.Height;
+                        d["windowHwnd"] = hwnd.ToInt64();
+                        list.Add(d);
+                    }
+                    result = list;
+                }
+                catch (Exception ex) { error = ex; }
+            });
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
+            if (!worker.Join(Args.Int(r, "timeoutMs", 4000))) throw new Exception("UI Automation targeted lookup timed out");
+            if (error != null) throw error;
+            var outMap = Windows.Describe(hwnd);
+            outMap["elements"] = result ?? new List<object>();
+            return outMap;
         }
 
         static bool BrowserChrome(AutomationElement element)

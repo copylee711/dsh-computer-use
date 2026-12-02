@@ -504,8 +504,8 @@ export class Computer {
     const waitForChange = maxMs >= 4000
     const settlePromise = this.helper.call<{ ms: number; skipped?: boolean; changed?: boolean; checkpoint?: boolean } | null>('settle', {
       x: display.x, y: display.y, width: display.width, height: display.height,
-      minMs: 300, maxMs, quietMs: waitForChange ? 1100 : 800,
-      ...(waitForChange ? { waitForChange: true, checkpointMs: 5000, noChangeMaxMs: Math.min(maxMs, 8000) } : {}),
+      minMs: 300, maxMs, quietMs: waitForChange ? 800 : 600,
+      ...(waitForChange ? { waitForChange: true, checkpointMs: 3500, noChangeMaxMs: Math.min(maxMs, 4000) } : {}),
     }, maxMs + 10_000).catch(() => null)
     const abortPromise = new Promise<'aborted'>(resolve => {
       if (waitSignal.aborted) { resolve('aborted'); return }
@@ -1133,6 +1133,7 @@ export class Computer {
         // moment or the user clicks "跳过等待" on the floating card.
         const wait = this.overlay.beginWait?.(call.signal)
         try {
+          if (wait?.ready) await wait.ready
           if (input.until) return { text: await this.waitUntil(input, call.signal, wait) }
           const seconds = Math.min(30, Math.max(0, Number(input.duration ?? 1) || 0))
           const res = await this.waitForQuiet(seconds * 1000, call.signal, wait)

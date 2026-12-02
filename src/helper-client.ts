@@ -133,6 +133,7 @@ export class HelperClient implements HelperLike {
   private readonly pending = new Map<number, Pending>()
   private readonly listeners = new Set<(event: HelperEvent) => void>()
   private readonly cardChildren = new WeakSet<ChildProcessWithoutNullStreams>()
+  private readonly overlayChildren = new WeakSet<ChildProcessWithoutNullStreams>()
   private nextId = 0
   private disposed = false
 
@@ -157,7 +158,9 @@ export class HelperClient implements HelperLike {
       }, timeoutMs)
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, child })
       // Also recover card state and system cursor if the helper dies abnormally while active.
-      if (cmd === 'window_card' || cmd === 'overlay_show') this.cardChildren.add(child)
+      if (cmd === 'window_card') this.cardChildren.add(child)
+      else if (cmd === 'overlay_show') this.overlayChildren.add(child)
+      else if (cmd === 'overlay_hide') this.overlayChildren.delete(child)
       child.stdin.write(`${JSON.stringify({ ...args, id, cmd })}\n`)
     })
   }
@@ -245,7 +248,7 @@ export class HelperClient implements HelperLike {
       }
       // Starting a replacement restores orphaned HWND snapshots before ready.
       // No retry loop: a helper that fails at startup has no cardChildren entry.
-      if (this.cardChildren.has(child) && (!this.disposed || code !== 0)) {
+      if ((this.cardChildren.has(child) || this.overlayChildren.has(child)) && (!this.disposed || code !== 0)) {
         const recovery = this.disposed ? new HelperClient(this.log) : this
         void recovery.call('window_recover')
           .catch(error => { if (!recovery.disposed) this.log(`recover host window: ${String(error)}`) })

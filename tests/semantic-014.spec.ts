@@ -312,9 +312,9 @@ describe('0.14.1: Repeat UIA invoke physical-click fallback & waitForChange sett
     const shortRes = await computer.run({ action: 'wait', duration: 2 }, makeCall('s-wait-short'))
     const settles = calls.filter(c => c.cmd === 'settle')
     expect(settles[0]?.args.waitForChange).toBe(true)
-    expect(settles[0]?.args.quietMs).toBe(1100)
-    expect(settles[0]?.args.checkpointMs).toBe(5000)
-    expect(settles[0]?.args.noChangeMaxMs).toBe(8000)
+    expect(settles[0]?.args.quietMs).toBe(800)
+    expect(settles[0]?.args.checkpointMs).toBe(3500)
+    expect(settles[0]?.args.noChangeMaxMs).toBe(4000)
     expect(longRes.text).toMatch(/screen updated and settled/i)
     expect(settles[1]?.args.waitForChange).toBeUndefined()
     expect(shortRes.text).toMatch(/settled early/i)
@@ -325,10 +325,38 @@ describe('0.14.1: Repeat UIA invoke physical-click fallback & waitForChange sett
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground') return WIN
       if (cmd === 'windows') return [WIN]
-      if (cmd === 'settle') return { ms: 5400, stable: false, changed: true, checkpoint: true }
+      if (cmd === 'settle') return { ms: 3800, stable: false, changed: true, checkpoint: true }
       return {}
     })
     const res = await computer.run({ action: 'wait', duration: 25 }, makeCall('s-wait-ckpt'))
     expect(res.text).toMatch(/progress checkpoint while still changing/i)
+  })
+
+  it('awaits overlay_waiting(true) before settle starts and exposes awaitingModel LLM phase', async () => {
+    const order: string[] = []
+    const agent = { cancel() {} }
+    const { computer, overlay, calls } = makeHarness({}, async (cmd, args) => {
+      if (cmd === 'displays') return [DISPLAY]
+      if (cmd === 'foreground') return WIN
+      if (cmd === 'windows') return [WIN]
+      if (cmd === 'overlay_waiting' && args.waiting === true) {
+        await new Promise(r => setTimeout(r, 40))
+        order.push('waiting_true_done')
+        return {}
+      }
+      if (cmd === 'settle') {
+        order.push('settle_started')
+        return { ms: 700, stable: true, changed: true }
+      }
+      return {}
+    })
+    const call: CallContext = { session: 's-order', agent, signal: new AbortController().signal, vision: true, autoApprove: true }
+    await computer.run({ action: 'wait', duration: 6 }, call)
+    expect(order).toEqual(['waiting_true_done', 'settle_started'])
+
+    overlay.awaitingModel(agent)
+    expect(calls.some(c => c.cmd === 'overlay_phase' && c.args.phase === 'llm')).toBe(true)
+    overlay.stream(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'checking screen' } })
+    expect(calls.some(c => c.cmd === 'overlay_phase' && c.args.phase === '')).toBe(true)
   })
 })

@@ -217,6 +217,7 @@ namespace DshComputerUse
     {
         readonly bool clickThrough;
         public Rectangle Physical;
+        int affinityState = -1;
 
         public LayeredForm(bool clickThrough)
         {
@@ -245,6 +246,7 @@ namespace DshComputerUse
         {
             base.OnHandleCreated(e);
             // Keep the overlay out of every screenshot, including our own.
+            affinityState = Overlay.ExcludeFromCapture ? 1 : 0;
             if (Overlay.ExcludeFromCapture) { try { Native.SetWindowDisplayAffinity(Handle, 0x11); } catch (Exception) { } }
         }
 
@@ -291,6 +293,9 @@ namespace DshComputerUse
 
         public void SetCapturable(bool capturable)
         {
+            int want = capturable ? 0 : 1;
+            if (affinityState == want) return;
+            affinityState = want;
             try { Native.SetWindowDisplayAffinity(Handle, capturable ? 0u : 0x11u); } catch (Exception) { }
         }
     }
@@ -377,6 +382,10 @@ namespace DshComputerUse
         static volatile bool visible;
         static volatile bool paused;
         static volatile bool petWaiting;
+        static DateTime petWaitingSince = DateTime.UtcNow;
+        static string petPhase = "";
+        static DateTime petPhaseSince = DateTime.UtcNow;
+        static int lastPhaseSec = -1;
         public static volatile bool SkipWaitRequested;
         static volatile bool clickTargetEnabled = true;
         static volatile bool customCursorActive;
@@ -393,6 +402,7 @@ namespace DshComputerUse
         static bool hasCachedMarkBitmap;
         static volatile int latestMouseX, latestMouseY;
         static int mouseMovePending;
+        static int lastMouseMoveTick = int.MinValue / 2;
         static int lastTyping = int.MinValue / 2;
         static int lastEmit;
         static readonly object RectLock = new object();
@@ -646,33 +656,31 @@ namespace DshComputerUse
                             g.DrawPolygon(outline, arrow);
                         }
                     }
-                    IntPtr hIcon = bmp.GetHicon();
+                    // Build a clean 32-bit ARGB cursor with an all-zero monochrome AND mask
+                    // so Windows DWM composites it purely on the hardware cursor plane without flicker.
+                    IntPtr hbmColor = bmp.GetHbitmap(Color.FromArgb(0));
+                    IntPtr hbmMask = Native.CreateBitmap(size, size, 1, 1, IntPtr.Zero);
                     try
                     {
-                        Native.ICONINFO ii;
-                        if (Native.GetIconInfo(hIcon, out ii))
+                        if (hbmColor != IntPtr.Zero && hbmMask != IntPtr.Zero)
                         {
-                            try
-                            {
-                                ii.fIcon = false;
-                                ii.xHotspot = tipX;
-                                ii.yHotspot = tipY;
-                                hCursor = Native.CreateIconIndirect(ref ii);
-                            }
-                            finally
-                            {
-                                if (ii.hbmMask != IntPtr.Zero) Native.DeleteObject(ii.hbmMask);
-                                if (ii.hbmColor != IntPtr.Zero) Native.DeleteObject(ii.hbmColor);
-                            }
+                            var ii = new Native.ICONINFO();
+                            ii.fIcon = false;
+                            ii.xHotspot = tipX;
+                            ii.yHotspot = tipY;
+                            ii.hbmColor = hbmColor;
+                            ii.hbmMask = hbmMask;
+                            hCursor = Native.CreateIconIndirect(ref ii);
                         }
                     }
                     finally
                     {
-                        Native.DestroyIcon(hIcon);
+                        if (hbmColor != IntPtr.Zero) Native.DeleteObject(hbmColor);
+                        if (hbmMask != IntPtr.Zero) Native.DeleteObject(hbmMask);
                     }
                 }
                 if (hCursor == IntPtr.Zero) return;
-                uint[] ids = new uint[] { Native.OCR_NORMAL, Native.OCR_IBEAM, Native.OCR_HAND };
+                uint[] ids = new uint[] { Native.OCR_NORMAL, Native.OCR_IBEAM, Native.OCR_HAND, Native.OCR_APPSTARTING, Native.OCR_WAIT };
                 bool anyApplied = false;
                 for (int i = 0; i < ids.Length; i++)
                 {
@@ -755,7 +763,28 @@ namespace DshComputerUse
         {
             if (thread == null) return;
             if (value) SkipWaitRequested = false;
-            Ui(delegate { petWaiting = value; if (visible) RenderPill(); });
+            Ui(delegate
+            {
+                petWaiting = value;
+                if (value) { petWaitingSince = DateTime.UtcNow; lastPhaseSec = -1; }
+                if (visible) RenderPill();
+            });
+        }
+
+        public static void SetPhase(string phase)
+        {
+            if (thread == null) return;
+            Ui(delegate
+            {
+                string next = phase ?? "";
+                if (petPhase != next)
+                {
+                    petPhase = next;
+                    petPhaseSince = DateTime.UtcNow;
+                    lastPhaseSec = -1;
+                }
+                if (visible && !petFinished) RenderPill();
+            });
         }
 
         public static void Hide()
@@ -772,6 +801,8 @@ namespace DshComputerUse
                 CloseInput(false);
                 petFinished = false;
                 petWaiting = false;
+                petPhase = "";
+                lastPhaseSec = -1;
                 SkipWaitRequested = false;
                 petReply = "";
                 visible = false;
@@ -857,15 +888,16 @@ namespace DshComputerUse
                 float pillW = textSize.Width > 0 ? (float)Math.Ceiling(textSize.Width + 2f * pillPadX) : 0f;
                 float pillH = textSize.Height > 0 ? Math.Max(19f * s, (float)Math.Ceiling(textSize.Height + 5f * s)) : 0f;
 
-                // Offsets relative to the pointer tip at (0, 0). Clear the native Windows pointer
-                // arrow cleanly when attaching to the live OS cursor (drawArrow == false).
-                float tagX = flipX ? (-10f * s - pillW) : (drawArrow ? 13f * s : 14f * s);
-                float tagY = flipY ? (-10f * s - pillH) : (drawArrow ? 15f * s : 18f * s);
+                // Offsets relative to the pointer tip at (0, 0). When not showing a click ripple,
+                // keep the layered pill strictly outside the hardware cursor's bounding box so
+                // Windows DWM never flickers the hardware cursor plane over WDA_EXCLUDEFROMCAPTURE.
+                float tagX = flipX ? (-10f * s - pillW) : (ripple ? 14f * s : 16f * s);
+                float tagY = flipY ? (-10f * s - pillH) : (ripple ? 16f * s : 21f * s);
 
-                float minX = Math.Min(-glowR, pillW > 0 ? tagX : 0f) - pad;
-                float maxX = Math.Max(glowR, Math.Max(14f * s, pillW > 0 ? tagX + pillW : 0f)) + pad;
-                float minY = Math.Min(-glowR, pillH > 0 ? tagY : 0f) - pad;
-                float maxY = Math.Max(glowR, Math.Max(22f * s, pillH > 0 ? tagY + pillH : 0f)) + pad;
+                float minX = ripple ? Math.Min(-glowR, pillW > 0 ? tagX : 0f) - pad : (pillW > 0 ? tagX - pad : 0f);
+                float maxX = ripple ? Math.Max(glowR, Math.Max(14f * s, pillW > 0 ? tagX + pillW : 0f)) + pad : (pillW > 0 ? tagX + pillW + pad : 1f);
+                float minY = ripple ? Math.Min(-glowR, pillH > 0 ? tagY : 0f) - pad : (pillH > 0 ? tagY - pad : 0f);
+                float maxY = ripple ? Math.Max(glowR, Math.Max(22f * s, pillH > 0 ? tagY + pillH : 0f)) + pad : (pillH > 0 ? tagY + pillH + pad + 2f * s : 1f);
 
                 int W = Math.Max(1, (int)Math.Ceiling(maxX - minX));
                 int H = Math.Max(1, (int)Math.Ceiling(maxY - minY));
@@ -879,16 +911,19 @@ namespace DshComputerUse
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                    // 1. Soft radial spotlight centered right under the tip (cx, cy).
-                    using (var spot = new GraphicsPath())
+                    // 1. Soft radial spotlight ONLY on post-click ripples (avoid overlapping the live hardware cursor).
+                    if (ripple)
                     {
-                        spot.AddEllipse(cx - glowR, cy - glowR, glowR * 2f, glowR * 2f);
-                        using (var glow = new PathGradientBrush(spot))
+                        using (var spot = new GraphicsPath())
                         {
-                            glow.CenterPoint = new PointF(cx, cy);
-                            glow.CenterColor = Color.FromArgb(ripple ? 135 : 115, color);
-                            glow.SurroundColors = new Color[] { Color.FromArgb(0, color) };
-                            g.FillPath(glow, spot);
+                            spot.AddEllipse(cx - glowR, cy - glowR, glowR * 2f, glowR * 2f);
+                            using (var glow = new PathGradientBrush(spot))
+                            {
+                                glow.CenterPoint = new PointF(cx, cy);
+                                glow.CenterColor = Color.FromArgb(135, color);
+                                glow.SurroundColors = new Color[] { Color.FromArgb(0, color) };
+                                g.FillPath(glow, spot);
+                            }
                         }
                     }
 
@@ -1227,12 +1262,16 @@ namespace DshComputerUse
             byte alpha = (byte)Math.Max(0, Math.Min(255, 255 * fadeIn * breathe));
             foreach (var g in glows) g.SetAlpha(alpha);
             if (Key() != rendered) RenderPill(); // typing started or stopped
+            else if (!paused && (petWaiting || petPhase == "llm"))
+            {
+                int sec = (int)Math.Max(0, Math.Floor((DateTime.UtcNow - (petWaiting ? petWaitingSince : petPhaseSince)).TotalSeconds));
+                if (sec != lastPhaseSec) { lastPhaseSec = sec; RenderPill(); }
+            }
             if ((int)(t * 25) % 50 == 0)
             {
                 foreach (var g in glows) g.KeepOnTop();
                 if (pill != null) pill.KeepOnTop();
                 if (pet != null) pet.KeepOnTop();
-                if (markForm != null) markForm.KeepOnTop();
                 if (input != null) Native.SetWindowPos(input.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
             }
         }
@@ -1397,13 +1436,20 @@ namespace DshComputerUse
 
             bool isCompact = petSize == "compact";
             bool isDetailed = petSize == "detailed";
+            int waitSec = petWaiting ? (int)Math.Max(0, Math.Floor((DateTime.UtcNow - petWaitingSince).TotalSeconds)) : 0;
+            int llmSec = petPhase == "llm" ? (int)Math.Max(0, Math.Floor((DateTime.UtcNow - petPhaseSince).TotalSeconds)) : 0;
+            bool hasReply = !petFinished && petReply.Length > 0;
+            bool showLlmWait = !petFinished && !paused && !petWaiting && petPhase == "llm" && !hasReply && petThinking.Length == 0;
             string hoverTip = ButtonTip(hoveredBtn);
             string title = hoverTip.Length > 0
                 ? (isCompact ? "" : "DSH")
                 : petFinished ? "已完成" : (isCompact && label.Length > 12 ? label.Substring(0, 11) + "…" : label);
             string state = hoverTip.Length > 0 ? hoverTip
                 : petFinished ? "" : paused ? (input != null ? "输入指令中…" : "已暂停 · Esc 继续")
-                : Typing() ? "你正在操作，已暂停" : (isCompact ? "" : "Esc 暂停");
+                : Typing() ? "你正在操作，已暂停"
+                : petWaiting ? (isCompact ? ("等待 " + waitSec + "s") : ("等待画面 " + waitSec + "s"))
+                : showLlmWait ? (isCompact ? ("模型响应 " + llmSec + "s") : ("等待模型响应 " + llmSec + "s"))
+                : (isCompact ? "" : "Esc 暂停");
             // Header buttons, right to left.
             var actions = new List<string>(); var glyphs = new List<string>();
             if (petFinished) { actions.Add("close"); glyphs.Add("\uE711"); }
@@ -1422,13 +1468,16 @@ namespace DshComputerUse
             float bodyW = (isCompact ? 320f : isDetailed ? 484f : 420f) * s;
             float pad = (isCompact ? 13f : 16f) * s;
             float headH = (isCompact ? 40f : 44f) * s;
-            bool showThinking = !isCompact || petExpanded || (!petFinished && petReply.Length > 0);
+            bool showThinking = !isCompact || petExpanded || hasReply || petWaiting || showLlmWait;
             bool showTimeline = petExpanded || isDetailed;
             float replyH = showThinking ? (isDetailed && !petExpanded ? 42f * s : 26f * s) : 0f;
-            bool hasReply = !petFinished && petReply.Length > 0;
             string progressPrefix = hasReply ? "说明 · " : "思考 · ";
             string progressBody = hasReply ? petReply : petThinking;
-            string progress = petFinished ? "已交还电脑控制" : progressBody.Length > 0 ? progressPrefix + progressBody : "正在操作，等待下一步…";
+            string progress = petFinished ? "已交还电脑控制"
+                : petWaiting ? ("等待画面变化… " + waitSec + "s（点右上角 ⏭ 可提前继续）")
+                : progressBody.Length > 0 ? progressPrefix + progressBody
+                : showLlmWait ? ("等待模型响应中… " + llmSec + "s")
+                : "正在操作，等待下一步…";
             if (showThinking && (petExpanded || isDetailed))
             {
                 using (var probe = new Bitmap(1, 1))
@@ -1837,17 +1886,19 @@ namespace DshComputerUse
             if (nCode >= 0 && visible)
             {
                 int msg = wParam.ToInt32();
-                // Hardware-rate cursor tracking on WM_MOUSEMOVE: never triggers takeover, only moves
-                // the cached resting badge via SetWindowPos for silky native-grade responsiveness.
+                // Hardware-rate cursor tracking on WM_MOUSEMOVE (throttled to ~60Hz so 1000Hz mice
+                // never flood the UI thread): never triggers takeover, only moves the cached badge.
                 if (msg == 0x0200)
                 {
-                    if (clickTargetEnabled && !petFinished && markActive && markIsResting && invoker != null)
+                    if (clickTargetEnabled && !petFinished && !paused && markActive && markIsResting && invoker != null)
                     {
                         var mm = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
                         latestMouseX = mm.pt.X;
                         latestMouseY = mm.pt.Y;
-                        if (Interlocked.Exchange(ref mouseMovePending, 1) == 0)
+                        int tick = Environment.TickCount;
+                        if (unchecked(tick - lastMouseMoveTick) >= 16 && Interlocked.Exchange(ref mouseMovePending, 1) == 0)
                         {
+                            lastMouseMoveTick = tick;
                             try { invoker.BeginInvoke((MethodInvoker)SyncRestingCursorOnUi); }
                             catch (Exception) { Interlocked.Exchange(ref mouseMovePending, 0); }
                         }

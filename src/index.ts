@@ -500,13 +500,18 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     overlay.stream(agent, frame as unknown as StreamFrame)
   })
-  ctx.on('tools/pre-execute', (exec, next) => {
+  ctx.on('tools/pre-execute', async (exec, next) => {
     if (!OWN_TOOLS.has(exec.name)) {
       const args = (exec.arguments ?? {}) as Record<string, unknown>
       const detail = [args.command, args.description, args.query, args.path, args.url].find(value => typeof value === 'string') as string | undefined
       overlay.toolStarted(exec.agent, exec.name, (detail ?? '').split('\n')[0]!.slice(0, 120))
+      return next()
     }
-    return next()
+    try {
+      return await next()
+    } finally {
+      overlay.awaitingModel(exec.agent)
+    }
   })
 
   // An instruction typed into the progress card steers the running agent, like typing in DeepSeek Harness.

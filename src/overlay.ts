@@ -139,6 +139,7 @@ export const CONTROL_STOPPED_MESSAGE =
 
 export interface WaitHandle {
   readonly signal: AbortSignal
+  readonly ready: Promise<void>
   skipped(): boolean
   controlStopped(): boolean
   done(): void
@@ -257,9 +258,10 @@ export class OverlayController {
     if (controlSignal?.aborted) onControlAbort()
     else controlSignal?.addEventListener('abort', onControlAbort, { once: true })
     this.waitSkippers.add(skip)
-    void this.helper.call('overlay_waiting', { waiting: true }).catch(() => {})
+    const ready = this.helper.call('overlay_waiting', { waiting: true }, 2000).then(() => {}, () => {})
     return {
       signal: ctrl.signal,
+      ready,
       skipped: () => wasSkipped && !signal.aborted && !wasStopped,
       controlStopped: () => wasStopped,
       done: () => {
@@ -273,6 +275,15 @@ export class OverlayController {
         }
       },
     }
+  }
+
+  /** Mark that the computer-use tool finished and we are now waiting for the LLM API response. */
+  awaitingModel(agent: unknown): void {
+    if (!this.visible || this.paused || this.stopping) return
+    if (agent !== undefined && this.agent !== undefined && agent !== this.agent) return
+    this.thinking = ''
+    this.reply = ''
+    void this.helper.call('overlay_phase', { phase: 'llm' }).catch(() => {})
   }
 
   private recordUserAction(action: UserActionEvent): void {
@@ -374,6 +385,7 @@ export class OverlayController {
       this.cardOpacity = settings.cardOpacity
       await this.helper.call('card_opacity', { opacity: settings.cardOpacity }).catch(() => {})
     }
+    void this.helper.call('overlay_phase', { phase: 'tool' }).catch(() => {})
     await this.status(status)
   }
 
@@ -433,12 +445,19 @@ export class OverlayController {
   stream(agent: unknown, frame: StreamFrame): void {
     if (this.visible && agent !== this.agent) return
     if (agent !== this.streamAgent) { this.streamAgent = agent; this.thinking = ''; this.reply = ''; this.steps = [] }
-    if (frame.type === 'start') { this.thinking = ''; this.reply = ''; this.schedulePush(); return }
+    if (frame.type === 'start') {
+      this.thinking = ''
+      this.reply = ''
+      if (this.visible && agent === this.agent) void this.helper.call('overlay_phase', { phase: 'llm' }).catch(() => {})
+      this.schedulePush()
+      return
+    }
     if (this.visible && agent === this.agent) this.armIdle()
     const chunk = frame.type === 'chunk' ? frame.chunk : undefined
     if (!chunk) return
     if (chunk.type === 'text-delta' && chunk.text) {
       if (this.visible && this.agent && agent === this.agent && !this.paused && !this.stopping) {
+        void this.helper.call('overlay_phase', { phase: '' }).catch(() => {})
         if (this.settings().hostWindow === 'pet') {
           // Keep brief 1-2 sentence mid-turn updates inside the Pet card instead of flashing
           // the DSH window back and immediately minimizing it again on the next tool call.
@@ -457,6 +476,9 @@ export class OverlayController {
       return
     }
     if (chunk.type !== 'reasoning-delta' || !chunk.text) return
+    if (this.thinking === '' && this.visible && agent === this.agent) {
+      void this.helper.call('overlay_phase', { phase: '' }).catch(() => {})
+    }
     this.reply = ''
     this.thinking = plainLine(this.thinking + chunk.text).slice(-KEEP_THINKING)
     this.schedulePush()

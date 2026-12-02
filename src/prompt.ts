@@ -4,7 +4,7 @@ import type { AccessMode } from './access.js'
 export function promptText(mode: AccessMode): string {
   const access = mode === 'per-app'
     ? '- Before acting on an app, call request_access once with every app the task needs; the user approves it. Input to apps that are not granted is refused.\n'
-    : ''
+    : '- Access mode is allow-all: you do not need to call list_granted_applications or request_access; open or operate apps directly.\n'
   return `# Computer use (Windows desktop)
 You can see and operate the user's Windows computer with the computer, computer_batch, open_application, windows, ui_elements, clipboard and app_skill tools.
 ${access}- If the task begins with an app, open it right away with open_application (after request_access when the app is not granted yet): it returns the screenshot, so do not take one first. Otherwise start with a screenshot (computer action "screenshot") unless you just received one. All coordinates are pixels of the latest screenshot; the plugin converts them for DPI and scaling.

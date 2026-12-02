@@ -134,4 +134,52 @@ describe('Real-time user takeover sensing & semantic feedback (0.12.0)', () => {
     const showCall = calls.find(c => c.cmd === 'overlay_show')
     expect(showCall?.args.petSize).toBe('detailed')
   })
+
+  it('keeps brief mid-turn reply text inside Pet card without flashing DSH back to front', async () => {
+    const { calls, overlay } = makeHarness({ hostWindow: 'pet', overlay: true })
+    const agent = { cancel() {} }
+    await overlay.begin(agent, '打开 DeepSeek')
+
+    // 1-2 brief sentences before returning to thinking or calling another tool
+    overlay.stream(agent, { type: 'chunk', chunk: { type: 'text-delta', text: '网页已经打开，下面我先发起第一轮问题。' } })
+    await new Promise(r => setTimeout(r, 120))
+    // Must NOT hide overlay / pop DSH back!
+    expect(calls.some(c => c.cmd === 'overlay_hide')).toBe(false)
+    expect(calls.filter(c => c.cmd === 'pet_update').at(-1)?.args).toMatchObject({
+      reply: '网页已经打开，下面我先发起第一轮问题。',
+    })
+
+    // When reasoning resumes, reply clears smoothly with zero window flicker
+    overlay.stream(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: '继续定位输入框' } })
+    await new Promise(r => setTimeout(r, 120))
+    const latest = calls.filter(c => c.cmd === 'pet_update').at(-1)?.args
+    expect(latest?.thinking).toBe('继续定位输入框')
+    expect(latest?.reply).toBeUndefined()
+    expect(calls.some(c => c.cmd === 'overlay_hide')).toBe(false)
+  })
+
+  it('preserves fresh screenshot image when computer_batch stops on a skipped takeover step', async () => {
+    const { emit, overlay, computer, call } = makeHarness({ autoScreenshot: false })
+    await computer.takeScreenshot({ force: true })
+    await overlay.begin(undefined, '处理任务')
+    const tools = createTools({
+      computer,
+      async saveImage(shot, name) {
+        return { attachmentId: 'att-skip', mediaType: 'image/jpeg', bytes: shot.data.length, width: shot.width, height: shot.height, name } as never
+      },
+      async context() { return call },
+    })
+    const batch = tools.find(t => t.name === 'computer_batch')!
+
+    emit({ event: 'user_action', data: { kind: 'click', button: 'left', x: 500, y: 300, exe: 'chrome.exe', title: '工单系统', role: 'Button', name: '刷新' } })
+    overlay.lastUserInput = Date.now() - 5000
+
+    const out = await batch.execute({
+      actions: [{ action: 'left_click', coordinate: [200, 200] }],
+      finish: 'screenshot',
+    }, {} as never) as { text: string; image?: unknown }
+
+    expect(out.text).toContain('Stopped:')
+    expect(out.image).toBeDefined()
+  })
 })

@@ -207,6 +207,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       if (actions.length > 30) throw new Error('At most 30 actions per batch.')
       return computer.lease.withLease(call.session, call.signal, async () => {
       let zoomed: Shot | 'unchanged' | undefined
+      let skippedImage: Shot | 'unchanged' | undefined
       let endedWithZoom = false
       const lines: string[] = []
       let failure: string | undefined
@@ -221,7 +222,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           if (input.action === 'zoom' && index > 0) await computer.settle(call.signal)
           const outcome = await computer.run(input, call)
           if (input.action === 'zoom') { endedWithZoom = true; zoomed = outcome.image }
-          if (outcome.skipped) { failure = `#${index + 1} ${input.action} skipped: ${outcome.text}`; break }
+          if (outcome.skipped) { skippedImage = outcome.image; failure = `#${index + 1} ${input.action} skipped: ${outcome.text}`; break }
           lines.push(`#${index + 1} ${outcome.text}`)
           await sleep(60, undefined, { signal: call.signal })
           if (computer.settings().pauseOnUserInput && (computer.overlay.userTypedSince(stepStart - 1) || computer.overlay.hasUserActions?.())) {
@@ -247,6 +248,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         await computer.settle(call.signal)
         return { text: `${summary}\n${await windowText(computer, call, undefined, undefined).catch(error => `Could not read the window text: ${error instanceof Error ? error.message : String(error)}`)}` }
       }
+      if (skippedImage) return withShot(host, summary, skippedImage, call)
       // A batch that ends with a wait has already waited for the screen: do not wait a second time.
       const waited = failure === undefined && actions[actions.length - 1]?.action === 'wait'
       const shot = call.vision && computer.settings().autoScreenshot
@@ -361,6 +363,15 @@ export function createTools(host: ToolHost): ToolDefinition[] {
             if (now?.exe.toLowerCase() === browser.exe && !existing!.has(now.hwnd)) {
               openedUrlWindow = now
               how = `Opened ${name} in a new browser window.`
+              // Give a brand-new browser window a moment to leave its blank "无标题 / New Tab" placeholder before screenshotting.
+              const blankTitle = (t: string): boolean => /^(?:$|无标题|untitled|new tab|新标签页|about:blank)(?:\s*[-–—].*)?$/i.test(t.trim())
+              if (blankTitle(now.title)) {
+                for (let j = 0; j < 12; j++) {
+                  await sleep(200, undefined, { signal: call.signal })
+                  const cur = await computer.foreground().catch(() => undefined)
+                  if (!cur || cur.hwnd !== now.hwnd || !blankTitle(cur.title)) break
+                }
+              }
               break
             }
             continue

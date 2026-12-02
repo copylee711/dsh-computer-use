@@ -430,6 +430,22 @@ namespace DshComputerUse
 
         const int ReadLimit = 200000;
 
+        static bool IsAddressBar(AutomationElement el)
+        {
+            try
+            {
+                if (el.Current.ControlType != ControlType.Edit) return false;
+                string aid = el.Current.AutomationId ?? "";
+                if (aid.Equals("addressEditBox", StringComparison.OrdinalIgnoreCase)) return true;
+                string name = el.Current.Name ?? "";
+                return name.IndexOf("地址和搜索栏", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("Address and search bar", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("Search or enter web address", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("搜索或输入网址", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch (Exception) { return false; }
+        }
+
         static string Read(IntPtr hwnd, out string source)
         {
             var root = AutomationElement.FromHandle(hwnd);
@@ -444,6 +460,7 @@ namespace DshComputerUse
                 if (++looked > 40) break;
                 try
                 {
+                    if (IsAddressBar(el)) continue;
                     var rect = el.Current.BoundingRectangle;
                     double area = rect.IsEmpty ? 0 : rect.Width * rect.Height;
                     if (area <= bestArea) continue;
@@ -457,7 +474,7 @@ namespace DshComputerUse
             }
             if (best.Length > 0) { source = "text"; return best; }
 
-            // 2. The longest value of an edit or document control.
+            // 2. The longest value of an edit or document control (excluding browser URL address bars).
             var withValue = root.FindAll(TreeScope.Subtree, new AndCondition(visible, new PropertyCondition(AutomationElement.IsValuePatternAvailableProperty, true)));
             looked = 0;
             foreach (AutomationElement el in withValue)
@@ -465,7 +482,7 @@ namespace DshComputerUse
                 if (++looked > 200) break;
                 try
                 {
-                    if (IsPasswordElement(el)) continue;
+                    if (IsPasswordElement(el) || IsAddressBar(el)) continue;
                     object pattern;
                     if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) continue;
                     string got = ((ValuePattern)pattern).Current.Value;

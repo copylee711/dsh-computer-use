@@ -146,9 +146,10 @@ export class OverlayController {
   private workTab: string | undefined
   private starting: Promise<void> | undefined
   private stopping = false
-  /** Progress card lines: host-provided reasoning and recent operations. */
+  /** Progress card lines: host-provided reasoning, brief mid-turn reply, and recent operations. */
   private streamAgent: unknown
   private thinking = ''
+  private reply = ''
   /** Recent steps (tool actions), oldest first. */
   private steps: string[] = []
   private resume: { agent: CancellableAgent; host: WindowRow; target: WindowRow; tab?: string | undefined } | undefined
@@ -265,6 +266,7 @@ export class OverlayController {
     await this.ending
     await this.starting
     if (agent) this.agent = agent
+    this.reply = ''
     this.armIdle()
     this.armUnused()
     const settings = this.settings()
@@ -339,17 +341,32 @@ export class OverlayController {
   /** Live model output (DSH agent/assistant-stream) for the progress card. */
   stream(agent: unknown, frame: StreamFrame): void {
     if (this.visible && agent !== this.agent) return
-    if (agent !== this.streamAgent) { this.streamAgent = agent; this.thinking = ''; this.steps = [] }
-    if (frame.type === 'start') { this.thinking = ''; this.schedulePush(); return }
+    if (agent !== this.streamAgent) { this.streamAgent = agent; this.thinking = ''; this.reply = ''; this.steps = [] }
+    if (frame.type === 'start') { this.thinking = ''; this.reply = ''; this.schedulePush(); return }
     if (this.visible && agent === this.agent) this.armIdle()
     const chunk = frame.type === 'chunk' ? frame.chunk : undefined
     if (!chunk) return
-    if (chunk.type === 'text-delta' && chunk.text?.trim()) {
-      if (this.visible && this.agent && agent === this.agent && !this.paused && !this.stopping)
-        void this.end(this.agent, true).catch(error => this.log(`reply handoff: ${String(error)}`))
+    if (chunk.type === 'text-delta' && chunk.text) {
+      if (this.visible && this.agent && agent === this.agent && !this.paused && !this.stopping) {
+        if (this.settings().hostWindow === 'pet') {
+          // Keep brief 1-2 sentence mid-turn updates inside the Pet card instead of flashing
+          // the DSH window back and immediately minimizing it again on the next tool call.
+          // Only hand focus back mid-turn once a genuinely long final reply is streaming.
+          this.reply = plainLine(this.reply + chunk.text).slice(-KEEP_THINKING)
+          this.schedulePush()
+          if (this.reply.length >= 260) {
+            void this.end(this.agent, true).catch(error => this.log(`reply handoff: ${String(error)}`))
+          }
+          return
+        }
+        if (chunk.text.trim()) {
+          void this.end(this.agent, true).catch(error => this.log(`reply handoff: ${String(error)}`))
+        }
+      }
       return
     }
     if (chunk.type !== 'reasoning-delta' || !chunk.text) return
+    this.reply = ''
     this.thinking = plainLine(this.thinking + chunk.text).slice(-KEEP_THINKING)
     this.schedulePush()
   }
@@ -374,7 +391,9 @@ export class OverlayController {
       this.pushTimer = undefined
       if (!this.visible) return
       void this.helper.call('pet_update', {
-        thinking: this.thinking.trim(), steps: this.steps,
+        thinking: this.thinking.trim(),
+        ...(this.reply.trim() ? { reply: this.reply.trim() } : {}),
+        steps: this.steps,
       }).catch(() => {})
     }, 80)
     this.pushTimer.unref?.()

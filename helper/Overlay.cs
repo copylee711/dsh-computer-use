@@ -363,6 +363,7 @@ namespace DshComputerUse
         static int idleMs = 1500;
         static System.Windows.Forms.Timer timer;
         static DateTime shownAt;
+        static int shownTick = int.MinValue / 2;
         static IntPtr hook = IntPtr.Zero;
         static Native.LowLevelKeyboardProc hookProc;
         static IntPtr mouseHook = IntPtr.Zero;
@@ -376,9 +377,11 @@ namespace DshComputerUse
         static volatile bool visible;
         static volatile bool paused;
         static volatile bool clickTargetEnabled = true;
+        static string cursorBadge = "DeepSeek";
         static LayeredForm markForm;
         static DateTime markExpiresAt = DateTime.MinValue;
         static bool markActive;
+        static bool markIsResting;
         static int lastTyping = int.MinValue / 2;
         static int lastEmit;
         static readonly object RectLock = new object();
@@ -391,6 +394,7 @@ namespace DshComputerUse
         static LayeredForm pet;
         public static volatile IntPtr PetHwnd = IntPtr.Zero;
         static string petThinking = "";
+        static string petReply = "";
         static List<string> petSteps = new List<string>();
         /** Bottom-right corner of the card body; the card grows upward when expanded. */
         static Point petAnchor = Point.Empty;
@@ -468,12 +472,17 @@ namespace DshComputerUse
                 string reqSize = Args.Str(r, "petSize", "");
                 if (reqSize == "compact" || reqSize == "standard" || reqSize == "detailed") petSize = reqSize;
                 clickTargetEnabled = Args.Bool(r, "glow", true);
+                string badgeSrc = label.Replace("正在操控你的电脑", "").Replace("正在操控", "").Trim();
+                if (badgeSrc.StartsWith("DeepSeek", StringComparison.OrdinalIgnoreCase)) cursorBadge = "DeepSeek";
+                else if (badgeSrc.Length > 0) cursorBadge = badgeSrc.Length > 10 ? badgeSrc.Substring(0, 10) : badgeSrc;
+                else cursorBadge = "AI";
                 if (visible && !petFinished) { RenderPill(); return; }
                 if (visible) HideCore(); // the previous run's "done" card is still up
                 petMode = Args.Bool(r, "pet", false);
                 hoveredBtn = "";
                 pressedBtn = "";
                 petThinking = Args.Str(r, "thinking", "");
+                petReply = "";
                 petSteps = new List<string>();
                 if (status.Length > 0) petSteps.Add(status);
                 pillAtBottom = false;
@@ -562,7 +571,13 @@ namespace DshComputerUse
                 RenderPill();
                 InstallHook();
                 shownAt = DateTime.UtcNow;
+                shownTick = Environment.TickCount;
                 visible = true;
+                if (clickTargetEnabled)
+                {
+                    Native.POINT cp;
+                    if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y);
+                }
                 timer.Start();
             });
         }
@@ -573,14 +588,15 @@ namespace DshComputerUse
             Ui(delegate { status = newStatus; RenderPill(); });
         }
 
-        /** Latest host-provided reasoning and recent operations, oldest first. */
-        public static void PetUpdate(string thinking, List<string> steps)
+        /** Latest host-provided reasoning, brief reply text, and recent operations, oldest first. */
+        public static void PetUpdate(string thinking, string reply, List<string> steps)
         {
             if (thread == null || !visible || !petMode || petFinished) return;
             invoker.BeginInvoke((MethodInvoker)delegate
             {
                 if (petFinished) return;
                 petThinking = thinking;
+                petReply = reply ?? "";
                 if (steps.Count > 0) petSteps = steps;
                 RenderPill();
             });
@@ -624,6 +640,7 @@ namespace DshComputerUse
                 HideMark();
                 CloseInput(false);
                 petFinished = false;
+                petReply = "";
                 visible = false;
                 paused = false;
                 timer.Stop();
@@ -835,6 +852,36 @@ namespace DshComputerUse
             Mark(x, y, text, color, holdMs, capturable, ripple);
         }
 
+        static void ShowRestingMarkOnUi(int x, int y)
+        {
+            lastMarkX = x;
+            lastMarkY = y;
+            hasLastMark = true;
+            if (markForm == null)
+            {
+                markForm = new LayeredForm(true);
+                markForm.Show();
+            }
+            // Resting Codex cursor stays visible to the user during control mode,
+            // while remaining invisible to screenshots so it never obscures target pixels.
+            markForm.SetCapturable(false);
+            float scale; Rectangle mon;
+            MonitorAt(x, y, out scale, out mon);
+            float s = Math.Max(0.75f, Math.Min(3f, scale));
+            int estW = (int)((Math.Max(6, cursorBadge.Length) * 11 + 36) * s);
+            bool flipX = !mon.IsEmpty && x + estW > mon.Right;
+            bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
+            int cx, cy;
+            using (var bmp = DrawMark(cursorBadge, Accent, scale, flipX, flipY, false, out cx, out cy))
+            {
+                markForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
+            }
+            markForm.KeepOnTop();
+            markActive = true;
+            markIsResting = true;
+            markExpiresAt = DateTime.MaxValue;
+        }
+
         public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
         {
             lastMarkX = x;
@@ -862,6 +909,7 @@ namespace DshComputerUse
                 }
                 markForm.KeepOnTop();
                 markActive = true;
+                markIsResting = false;
                 markExpiresAt = holdMs > 0 ? DateTime.UtcNow.AddMilliseconds(holdMs) : DateTime.MaxValue;
                 if (!timer.Enabled) timer.Start();
             });
@@ -882,6 +930,7 @@ namespace DshComputerUse
         static void HideMark()
         {
             markActive = false;
+            markIsResting = false;
             markExpiresAt = DateTime.MinValue;
             if (markForm != null)
             {
@@ -969,11 +1018,28 @@ namespace DshComputerUse
 
         static void Tick()
         {
-            if (markActive && DateTime.UtcNow >= markExpiresAt) HideMark();
+            if (markActive && DateTime.UtcNow >= markExpiresAt)
+            {
+                if (visible && clickTargetEnabled && !petFinished && hasLastMark)
+                    ShowRestingMarkOnUi(lastMarkX, lastMarkY);
+                else
+                    HideMark();
+            }
             if (!visible)
             {
                 if (!markActive) timer.Stop();
                 return;
+            }
+            if (visible && clickTargetEnabled && !petFinished && !markActive)
+            {
+                Native.POINT cp;
+                if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y);
+            }
+            else if (visible && clickTargetEnabled && !petFinished && markActive && markIsResting)
+            {
+                Native.POINT cp;
+                if (Native.GetCursorPos(out cp) && (Math.Abs(cp.X - lastMarkX) > 2 || Math.Abs(cp.Y - lastMarkY) > 2))
+                    ShowRestingMarkOnUi(cp.X, cp.Y);
             }
             if (petFinished)
             {
@@ -1175,10 +1241,13 @@ namespace DshComputerUse
             float bodyW = (isCompact ? 320f : isDetailed ? 484f : 420f) * s;
             float pad = (isCompact ? 13f : 16f) * s;
             float headH = (isCompact ? 40f : 44f) * s;
-            bool showThinking = !isCompact || petExpanded;
+            bool showThinking = !isCompact || petExpanded || (!petFinished && petReply.Length > 0);
             bool showTimeline = petExpanded || isDetailed;
             float replyH = showThinking ? (isDetailed && !petExpanded ? 42f * s : 26f * s) : 0f;
-            string progress = petFinished ? "已交还电脑控制" : petThinking.Length > 0 ? "思考 · " + petThinking : "正在操作，等待下一步…";
+            bool hasReply = !petFinished && petReply.Length > 0;
+            string progressPrefix = hasReply ? "说明 · " : "思考 · ";
+            string progressBody = hasReply ? petReply : petThinking;
+            string progress = petFinished ? "已交还电脑控制" : progressBody.Length > 0 ? progressPrefix + progressBody : "正在操作，等待下一步…";
             if (showThinking && (petExpanded || isDetailed))
             {
                 using (var probe = new Bitmap(1, 1))
@@ -1299,14 +1368,14 @@ namespace DshComputerUse
                 float ry = body.Y + headH;
                 if (showThinking)
                 {
-                    using (var b = new SolidBrush(petThinking.Length > 0 && !petFinished ? ink : muted))
+                    using (var b = new SolidBrush(progressBody.Length > 0 && !petFinished ? ink : muted))
                     {
                         if (petExpanded || isDetailed)
                             g.DrawString(TailWrapped(g, progress, fText, lineW, replyH, wrap), fText, b, new RectangleF(body.X + pad, ry, lineW, replyH), wrap);
                         else
                         {
-                            string shown = petThinking.Length > 0 && !petFinished
-                                ? "思考 · " + Tail(g, petThinking, fText, lineW - g.MeasureString("思考 · ", fText, 100000, fmt).Width, fmt)
+                            string shown = progressBody.Length > 0 && !petFinished
+                                ? progressPrefix + Tail(g, progressBody, fText, lineW - g.MeasureString(progressPrefix, fText, 100000, fmt).Width, fmt)
                                 : Tail(g, progress, fText, lineW, fmt);
                             SizeF size = g.MeasureString(shown.Length > 0 ? shown : " ", fText, 100000, fmt);
                             g.DrawString(shown, fText, b, body.X + pad, ry + (replyH - size.Height) / 2f, fmt);
@@ -1590,10 +1659,11 @@ namespace DshComputerUse
                 if (isClick || isWheel)
                 {
                     var ms = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
-                    // Ignore synthetic clicks injected by our own SendInput (LLMHF_INJECTED = 0x01, lower IL = 0x02).
-                    if ((ms.flags & 0x03) == 0 && ms.dwExtraInfo != Native.Marker && !IsOnOwnUi(ms.pt.X, ms.pt.Y))
+                    // Ignore synthetic clicks injected by our own SendInput (LLMHF_INJECTED = 0x01, lower IL = 0x02),
+                    // and ignore trailing clicks during the first 350ms after control mode begins.
+                    int now = Environment.TickCount;
+                    if ((ms.flags & 0x03) == 0 && ms.dwExtraInfo != Native.Marker && unchecked(now - shownTick) >= 350 && !IsOnOwnUi(ms.pt.X, ms.pt.Y))
                     {
-                        int now = Environment.TickCount;
                         lastTyping = now;
                         if (isClick)
                         {

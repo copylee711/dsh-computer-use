@@ -14,11 +14,22 @@ import { createComposerPill } from './composer-pill.js'
 import { registerNavIcon } from './nav-icon.js'
 import { Select, selectCss } from './select.js'
 import { SkillsCard } from './skills-card.js'
+import { registerWindowReferenceSource } from './window-refs.js'
 
 const STATUS_ROUTE = '/api/dsh-computer-use/status'
 const SCREENSHOTS_ROUTE = '/api/dsh-computer-use/screenshots'
 const SCREENSHOTS_CLEAN_ROUTE = '/api/dsh-computer-use/screenshots/clean'
 const DIAGNOSTICS_ROUTE = '/api/dsh-computer-use/diagnostics'
+const UPDATE_ROUTE = '/api/dsh-computer-use/update'
+
+interface UpdateCheckState {
+  ok?: boolean
+  current: string
+  latest?: string
+  hasUpdate: boolean
+  source?: string
+  error?: string
+}
 
 interface CacheStats { ok: boolean; error?: string; count: number; bytes: number; orphans: number; orphanBytes: number; removed?: number }
 
@@ -30,6 +41,7 @@ interface NamespaceView { ns: string; value: unknown; revision: number }
 
 interface ClientContext {
   effect(execute: () => (() => void) | void, label?: string): void
+  inject?(deps: string[], callback: (scope: { effect(fn: () => (() => void) | void, label?: string): void; inputTriggers?: unknown }) => void): void
   slots: {
     inject(name: string, register: () => unknown): void
     register(meta: Record<string, unknown>, render: (props: unknown) => unknown): unknown
@@ -44,6 +56,7 @@ interface ClientContext {
 }
 
 interface Status {
+  version?: string
   helper: 'ready' | 'error'
   error?: string
   platform: string
@@ -70,6 +83,11 @@ interface Draft {
   maxLongEdge: string
   maxMegapixels: string
   jpegQuality: string
+  elementFirstClick: boolean
+  restorePointer: boolean
+  protectPasswords: boolean
+  windowChangeGuard: boolean
+  cdpPort: string
 }
 
 const h = React.createElement
@@ -94,6 +112,11 @@ function draftFrom(value: unknown): Draft {
     maxLongEdge: String(s.maxLongEdge),
     maxMegapixels: String(Math.round(s.maxPixels / 10_000) / 100),
     jpegQuality: String(s.jpegQuality),
+    elementFirstClick: s.elementFirstClick,
+    restorePointer: s.restorePointer,
+    protectPasswords: s.protectPasswords,
+    windowChangeGuard: s.windowChangeGuard,
+    cdpPort: String(s.cdpPort),
   }
 }
 
@@ -109,6 +132,7 @@ function validate(d: Draft): Partial<Record<keyof Draft, string>> {
   check('maxLongEdge', 640, 3840)
   check('maxMegapixels', 0.3, 8)
   check('jpegQuality', 30, 100)
+  check('cdpPort', 0, 65535)
   return errors
 }
 
@@ -132,6 +156,11 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     maxLongEdge: Math.round(Number(d.maxLongEdge)),
     maxPixels: Math.round(Number(d.maxMegapixels) * 1_000_000),
     jpegQuality: Math.round(Number(d.jpegQuality)),
+    elementFirstClick: d.elementFirstClick,
+    restorePointer: d.restorePointer,
+    protectPasswords: d.protectPasswords,
+    windowChangeGuard: d.windowChangeGuard,
+    cdpPort: Math.round(Number(d.cdpPort)),
   }
 }
 
@@ -203,6 +232,8 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
   const [cache, setCache] = React.useState<CacheStats | null>(null)
   const [cacheBusy, setCacheBusy] = React.useState(false)
   const [cacheNote, setCacheNote] = React.useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
+  const [updateBusy, setUpdateBusy] = React.useState(false)
+  const [updateInfo, setUpdateInfo] = React.useState<UpdateCheckState | null>(null)
 
   const load = React.useCallback(async (reset: boolean) => {
     try {
@@ -336,6 +367,18 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     }
   }
 
+  const checkUpdate = async () => {
+    setUpdateBusy(true)
+    try {
+      const response = await fetch(UPDATE_ROUTE, { credentials: 'same-origin', cache: 'no-store' })
+      setUpdateInfo(await response.json() as UpdateCheckState)
+    } catch (error) {
+      setUpdateInfo({ current: status?.version ?? '0.0.0', hasUpdate: false, error: (error as Error).message })
+    } finally {
+      setUpdateBusy(false)
+    }
+  }
+
   if (!loaded) return h('div', { style: S.page }, '加载中…')
 
   const primary = status?.displays.find(d => d.primary) ?? status?.displays[0]
@@ -371,12 +414,22 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
       h('div', { style: S.statusLine },
         h('span', { style: { ...S.dot, background: status === null ? '#999' : helperOk ? '#2a2' : '#d33' } }),
         status === null ? '无法获取状态' : helperOk ? (status.controlling ? '正在操控电脑' : '就绪') : `控制组件不可用：${status.error ?? ''}`,
+        status?.version ? h('span', { style: { ...S.hint, marginLeft: 4 } }, `v${status.version}`) : null,
       ),
       primary ? h('p', { style: S.hint }, `主屏幕 ${primary.width}×${primary.height}（${Math.round(primary.dpi / 96 * 100)}% 缩放），发给模型的截图为 ${primary.shot.width}×${primary.shot.height}。`) : null,
       status && status.displays.length > 1 ? h('p', { style: S.hint }, `共 ${status.displays.length} 块显示器，模型可用 switch_display 切换。`) : null,
+      updateInfo
+        ? h('p', { style: updateInfo.error ? S.error : updateInfo.hasUpdate ? S.ok : S.hint },
+          updateInfo.error
+            ? `检查更新失败：${updateInfo.error}`
+            : updateInfo.hasUpdate
+              ? `发现新版本 v${updateInfo.latest}（当前 v${updateInfo.current}，来源 ${updateInfo.source}），可在「插件」页更新。`
+              : `已是最新版本 v${updateInfo.current}（${updateInfo.source ?? 'npm'}）。`)
+        : null,
       h('div', { style: S.actions },
         h('button', { type: 'button', style: S.secondary, onClick: () => { void preview() } }, '预览效果'),
         h('button', { type: 'button', style: S.secondary, onClick: () => { void refreshStatus() } }, '刷新状态'),
+        h('button', { type: 'button', style: S.secondary, disabled: updateBusy, onClick: () => { void checkUpdate() } }, updateBusy ? '检查中…' : '检查更新'),
         h('button', { type: 'button', style: S.secondary, onClick: () => { void exportDiagnostics() } }, '导出诊断报告'),
         h('span', { style: S.hint }, '预览 4 秒：按已保存的设置显示光晕与提示条/进度卡片；诊断报告已脱敏，不含输入文本与截图。'),
       ),
@@ -422,6 +475,20 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
         }),
         h('span', { style: { ...S.hint, fontWeight: 400 } }, '1Password、Bitwarden、KeePass 等常见密码管理器始终禁止。'),
       ),
+      h(ToggleRow, {
+        title: '密码框硬保护',
+        hint: '检测 UIA IsPassword 与 Win32 ES_PASSWORD 结构位：自动脱敏密码框内容为 [password]，并拒绝向密码框自动输入文本。',
+        checked: draft.protectPasswords,
+        disabled,
+        onChange: value => edit('protectPasswords', value),
+      }),
+      h(ToggleRow, {
+        title: '窗口位移 / 遮挡防误点',
+        hint: '坐标点击前核对前台窗口自上次截图后是否移动/缩放或被新弹窗遮挡，发生变化时阻止盲点并提示模型先重看屏幕。',
+        checked: draft.windowChangeGuard,
+        disabled,
+        onChange: value => edit('windowChangeGuard', value),
+      }),
     ),
 
     // Look
@@ -489,8 +556,11 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     h('section', { style: S.card },
       h('h3', { style: S.cardTitle }, '让出控制'),
       h(ToggleRow, { title: '检测到你在操作时暂停', hint: '你用键盘打字时 AI 等你停手；你切换了窗口时 AI 先重新看屏幕。鼠标移动不会触发。', checked: draft.pauseOnUserInput, disabled, onChange: value => edit('pauseOnUserInput', value) }),
+      h(ToggleRow, { title: '坐标点击优先后台控件触发', hint: '坐标左键点击命中原生按钮、复选框或标签页时，优先走后台 UIA 语义触发，不移动真实鼠标也不抢焦点。', checked: draft.elementFirstClick, disabled, onChange: value => edit('elementFirstClick', value) }),
+      h(ToggleRow, { title: '物理点击后还原鼠标位置', hint: '需要真实物理点击时，点击完成后立即把你的鼠标指针还原到原来的位置。', checked: draft.restorePointer, disabled, onChange: value => edit('restorePointer', value) }),
       h('div', { style: S.grid2 },
         h(NumberField, { label: '停手多久后继续', unit: '毫秒', value: draft.userIdleMs, error: errors.userIdleMs, disabled: disabled || !draft.pauseOnUserInput, onChange: value => edit('userIdleMs', value) }),
+        h(NumberField, { label: '可选 Chromium CDP 端口（0=自动探测 9222/9229）', unit: '端口', value: draft.cdpPort, error: errors.cdpPort, disabled, onChange: value => edit('cdpPort', value) }),
       ),
     ),
 
@@ -578,4 +648,7 @@ export function apply(ctx: ClientContext): void {
     id: ENTRY_ID,
     order: 40,
   }, props => h(ComposerPill, props as { sessionId?: string })))
+  ctx.inject?.(['inputTriggers'], scope => {
+    registerWindowReferenceSource(scope as Parameters<typeof registerWindowReferenceSource>[0])
+  })
 }

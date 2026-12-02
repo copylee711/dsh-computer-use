@@ -18,6 +18,10 @@ export interface UiElement {
   focusable?: boolean
   /** True for web contenteditable composers (ProseMirror/tiptap/CodeMirror...). */
   editable?: boolean
+  /** True when the control is a password field (UIA IsPassword or Win32 ES_PASSWORD). */
+  password?: boolean
+  /** 1-based Set-of-Marks badge number when returned by `ui_elements({ marks: true })`. */
+  mark?: number
   /** Internal UIA identity used to verify a live named target before dispatch. */
   runtimeId?: string
   windowHwnd?: number

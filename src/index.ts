@@ -17,13 +17,14 @@ import { AccessControl, normalizeApp, type AccessMode } from './access.js'
 import { Computer, type AutoScreenshotDetail, type CallContext, type SessionMode, type Settings, type TypingMode } from './computer.js'
 import { DiagnosticsLog, summarizeToolAction } from './diagnostics.js'
 import { HelperClient, helperAssetPath } from './helper-client.js'
+import { MacroStore } from './macros.js'
 import { NativeHelper } from './native/native-helper.js'
 import { OverlayController, type CancellableAgent, type HostWindowMode, type StreamFrame } from './overlay.js'
 import { promptText } from './prompt.js'
 import { SkillStore } from './skills.js'
 import { resolveConfig } from './settings.js'
 import { isOperating, lowestEffort, retryMalformed } from './effort.js'
-import { DIAGNOSTICS_ROUTE, PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, diagnosticsRoute, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute } from './routes.js'
+import { DIAGNOSTICS_ROUTE, PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, UPDATE_ROUTE, WINDOWS_ROUTE, diagnosticsRoute, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute, updateRoute, windowsRoute } from './routes.js'
 import { ScreenshotCache } from './screenshots.js'
 import { SessionGate, parentSessionChain, type AgentLineageLike, type AgentRegistryLike } from './sessions.js'
 import { createTools } from './tools.js'
@@ -40,15 +41,23 @@ function readPluginVersion(): string {
 
 const PLUGIN_VERSION = readPluginVersion()
 
-/** Parse `/cu [on|off|toggle|status|reset]` arguments into an action. */
-export function parseCuCommand(rawInput: string): 'on' | 'off' | 'toggle' | 'status' | 'reset' | 'invalid' {
-  const token = rawInput.trim().toLowerCase()
+/** Parse `/cu [on|off|toggle|status|reset|stop|revoke <app>]` arguments into an action. */
+export function parseCuCommand(rawInput: string): 'on' | 'off' | 'toggle' | 'status' | 'reset' | 'stop' | 'revoke' | 'invalid' {
+  const parts = rawInput.trim().split(/\s+/).filter(Boolean)
+  const token = (parts[0] ?? '').toLowerCase()
   if (token === '' || token === 'status') return 'status'
   if (token === 'on' || token === 'enable' || token === 'enabled' || token === 'true' || token === '1') return 'on'
   if (token === 'off' || token === 'disable' || token === 'disabled' || token === 'false' || token === '0') return 'off'
   if (token === 'toggle') return 'toggle'
   if (token === 'reset' || token === 'default') return 'reset'
+  if (token === 'stop' || token === 'cancel' || token === 'abort') return 'stop'
+  if (token === 'revoke' || token === 'ungrant') return 'revoke'
   return 'invalid'
+}
+
+/** Extract the app name argument after `/cu revoke ...` (empty means all granted apps). */
+export function parseCuRevokeTarget(rawInput: string): string {
+  return rawInput.trim().replace(/^(revoke|ungrant)\s*/i, '').trim()
 }
 
 export { DEFAULTS, ENTRY_ID, resolveConfig } from './settings.js'
@@ -80,6 +89,11 @@ export interface Config {
   typingMode?: TypingMode
   quickSteps?: boolean
   nativeHelper?: boolean
+  elementFirstClick?: boolean
+  restorePointer?: boolean
+  protectPasswords?: boolean
+  windowChangeGuard?: boolean
+  cdpPort?: number
 }
 
 
@@ -179,6 +193,26 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '截图、显示器与窗口查询、无浮层时的输入改由 DeepSeek Harness 自带的 koffi 在进程内完成（更快，也不受智能应用控制拦截）；关闭则全部交给 C# 辅助程序' },
     'en-US': { $description: 'Take screenshots, display and window queries, and input while no overlay is shown in-process through the koffi that DeepSeek Harness ships (faster, and not blocked by Smart App Control); off sends everything to the C# helper' },
   }),
+  elementFirstClick: z.boolean().default(true).volatile().i18n({
+    'zh-CN': { $description: '坐标点击优先走后台 UIA 语义触发（命中原生按钮/复选框/标签页时不移动真实鼠标、不抢焦点）' },
+    'en-US': { $description: 'Try background UIA semantic click at coordinate before moving the physical pointer' },
+  }),
+  restorePointer: z.boolean().default(false).volatile().i18n({
+    'zh-CN': { $description: '物理点击完成后立即将真实鼠标还原到原来的位置' },
+    'en-US': { $description: 'Restore the physical mouse pointer to its previous position right after a physical click' },
+  }),
+  protectPasswords: z.boolean().default(true).volatile().i18n({
+    'zh-CN': { $description: '密码框硬保护：自动脱敏 UIA/Win32 密码框内容并拒绝向密码框自动输入文本' },
+    'en-US': { $description: 'Protect password fields (IsPassword / ES_PASSWORD): mask values and refuse automated typing' },
+  }),
+  windowChangeGuard: z.boolean().default(true).volatile().i18n({
+    'zh-CN': { $description: '窗口位移或被新弹窗遮挡时阻止盲点坐标并提示模型先重新看屏' },
+    'en-US': { $description: 'Guard coordinate clicks when the foreground window moved/resized or is occluded since the last screenshot' },
+  }),
+  cdpPort: z.natural().max(65535).default(0).volatile().i18n({
+    'zh-CN': { $description: '可选 Chromium 远程调试端口（0 为按需自动探测 9222/9229），用于轻量化 CDP 网页元素加速读取' },
+    'en-US': { $description: 'Optional local Chromium CDP debugging port (0 auto-probes 9222/9229 on demand)' },
+  }),
   blockedApps: z.array(z.string()).default([]).volatile().i18n({
     'zh-CN': { $description: '禁止操控的应用（名称或 exe，如 “alipay”）。常见密码管理器默认已禁止。' },
     'en-US': { $description: 'Apps that may never be controlled (names or exe). Common password managers are always blocked.' },
@@ -266,9 +300,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     return () => { clearTimeout(first); clearInterval(every) }
   }, 'computer-use: screenshot cleanup')
   const skills = new SkillStore(helperAssetPath('skills'))
+  const macros = new MacroStore()
   const tools = createTools({
     computer,
     skills,
+    macros,
     async saveImage(shot, fileName) {
       const ref = await attachments().saveImage({ data: shot.data, mediaType: 'image/jpeg', name: fileName })
       screenshots.record(String(ref.attachmentId))
@@ -491,13 +527,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       webCtx.effect(() => webCtx.webServer.register({ kind: 'exact', path, handler: safe }), `computer-use: ${path}`)
     }
-    route(STATUS_ROUTE, statusRoute(helper, settings, overlay))
+    route(STATUS_ROUTE, statusRoute(helper, settings, overlay, PLUGIN_VERSION))
     route(PREVIEW_ROUTE, previewRoute(helper, settings, overlay, iconPath))
     route(SCREENSHOTS_ROUTE, screenshotsRoute(screenshots))
     route(SCREENSHOTS_CLEAN_ROUTE, screenshotsCleanRoute(screenshots))
     route(SKILLS_ROUTE, skillsRoute(skills))
     route(SESSION_ROUTE, sessionRoute(sessionGate, settings, parentIdsFor, syncAllAgents))
     route(DIAGNOSTICS_ROUTE, diagnosticsRoute(helper, settings, diagnostics, PLUGIN_VERSION))
+    route(UPDATE_ROUTE, updateRoute(PLUGIN_VERSION))
+    route(WINDOWS_ROUTE, windowsRoute(helper))
   })
 
   // Optional `/cu` slash command for toggling computer use in the current session via keyboard / CLI.
@@ -513,14 +551,32 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (typeof commands?.register !== 'function') return
     cmdCtx.effect(() => commands.register({
       name: 'cu',
-      description: '切换当前会话的电脑控制开关：/cu [on|off|toggle|status|reset]',
+      description: '控制当前会话的电脑操控：/cu [on|off|toggle|status|reset|stop|revoke <应用>]',
       handler: invocation => {
         const agent = invocation.agent
         const sessionId = agent?.session?.id ?? agent?.session?.header?.id
-        if (!sessionId) return { kind: 'error', text: '无法识别当前会话 ID。' }
         const action = parseCuCommand(invocation.rawInput ?? '')
         if (action === 'invalid') {
-          return { kind: 'error', text: '用法：/cu [on | off | toggle | status | reset]' }
+          return { kind: 'error', text: '用法：/cu [on | off | toggle | status | reset | stop | revoke <应用或all>]' }
+        }
+        if (action === 'stop') {
+          const active = overlay.controller
+          if (active) {
+            try { active.cancel({ kind: 'user' }) } catch { /* ignore */ }
+            void overlay.end(active).catch(() => {})
+            return { kind: 'success', text: '已立即中断当前电脑操控并恢复窗口。' }
+          }
+          void overlay.end().catch(() => {})
+          return { kind: 'success', text: '当前没有正在执行的电脑操控任务。' }
+        }
+        if (!sessionId) return { kind: 'error', text: '无法识别当前会话 ID。' }
+        if (action === 'revoke') {
+          const target = parseCuRevokeTarget(invocation.rawInput ?? '')
+          const removed = access.revoke(sessionId, target || 'all')
+          if (removed.length === 0) {
+            return { kind: 'success', text: target ? `本会话未找到与「${target}」匹配的应用授权。` : '本会话当前没有任何已授权的应用。' }
+          }
+          return { kind: 'success', text: `已撤销本会话的应用授权：${removed.join('、')}。` }
         }
         const parents = parentIdsFor(sessionId)
         const s = settings()

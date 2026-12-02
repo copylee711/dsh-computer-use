@@ -144,6 +144,27 @@ export class AccessControl {
     return names.filter(name => !set.has(normalizeApp(name)) && ![...set].some(granted => sameApp(granted, name)))
   }
 
+  /** Remove matching app grants (or all grants when `name` is "all" / "*"). Returns revoked entries. */
+  revoke(session: string, name: string): string[] {
+    const set = this.grants.get(session)
+    if (!set || set.size === 0) return []
+    const q = normalizeApp(name)
+    if (q === '' || q === 'all' || q === '*') {
+      const all = [...set]
+      this.grants.delete(session)
+      return all
+    }
+    const removed: string[] = []
+    for (const item of [...set]) {
+      if (item === q || sameApp(item, q)) {
+        set.delete(item)
+        removed.push(item)
+      }
+    }
+    if (set.size === 0) this.grants.delete(session)
+    return removed
+  }
+
   forget(session: string): void {
     this.grants.delete(session)
   }

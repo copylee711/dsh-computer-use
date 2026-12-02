@@ -4,17 +4,17 @@
 
 | 工具 | 用途 |
 | --- | --- |
-| `computer` | 截图、点击、移动、拖动、滚动、输入、按键、等待和放大。 |
-| `computer_batch` | 按顺序执行多个动作，遇错即停。默认在末尾回传一张截图。 |
-| `ui_elements` | 读取窗口的 UI Automation 控件，包括打开的菜单。传入 `text: true` 读取窗口文字（无障碍树无文字时自动兜底 Windows OCR）；传入 `ocr: true` 直接使用 Windows 内置 OCR 识别可见文字与可点击中心坐标。 |
-| `open_application` | 按应用名或 exe 路径启动应用，或聚焦已有窗口。可从系统托盘恢复应用。打开 HTTP(S) 地址时，优先在当前已核验且获准的 Chrome 窗口中开新标签。其他浏览器或明确要求 `new_instance: true` 时，使用默认浏览器的新窗口。启用自动截图且模型支持图片时附上截图。 |
+| `computer` | 截图、点击、移动、拖动、滚动、输入（支持 `replace: true` 一键全选替换）、按键、等待和放大。 |
+| `computer_batch` | 按顺序执行多个动作，遇错即停，并支持 `macro` + `params` 一键重放已保存的参数化动作宏。默认在末尾回传一张截图。 |
+| `ui_elements` | 读取窗口的 UI Automation 控件，包括打开的菜单。传入 `marks: true` 输出 **Set-of-Marks 编号标图**（可用 `target: "#12"` 直接定位）；传入 `text: true` 读取窗口文字（自动兜底 CDP / Windows OCR）；传入 `ocr: true` 调用 Windows 内置 OCR；传入 `cdp: true` 读取本机 Chromium 调试端口 DOM 元素。 |
+| `open_application` | 按应用名或 exe 路径启动应用（已索引开始菜单、桌面快捷方式、注册表 `App Paths` 与卸载表），或聚焦已有窗口并从系统托盘恢复应用。打开 HTTP(S) 地址时，优先在当前已核验且获准的 Chrome 窗口中开新标签。 |
 
 要沿用当前 Chrome，先按应用名聚焦它，再将网址传给 `open_application`。如果同一窗口里有本轮记录的 DSH Web 标签，插件只会操作新开的工作标签页面，标签栏、整窗快捷键和原 DSH 标签仍受保护。
 | `windows` | 列出、聚焦、最小化、最大化、还原或关闭窗口。`tidy` 将原本最小化或在托盘的窗口放回原状态，并列出本轮打开的窗口。 |
 | `clipboard` | 读写剪贴板文本。 |
 | `switch_display` | 列出显示器，或切换截图和坐标所用的屏幕。启用自动截图且模型支持图片时，切换后附上新屏幕截图。 |
 | `request_access` / `list_granted_applications` | 申请目标应用的权限及查询授权状态。 |
-| `app_skill` | 通过 `list`、`read`、`append`、`write` 管理应用操作笔记。单份上限 4000 字。 |
+| `app_skill` | 通过 `list`、`read`、`append`、`write` 管理应用操作笔记（上限 4000 字），并通过 `save_macro`、`list_macros`、`delete_macro` 管理可重放的参数化动作宏。 |
 
 ## 按名称或坐标定位
 
@@ -49,4 +49,4 @@
 - `computer` 与 `computer_batch` 支持 `detail: "low" | "high"`，用于按需选择紧凑确认图或标准清晰度图，且后续点击坐标自动与最新全屏截图尺寸对齐。
 - 开启光晕与提示条时，操作期间会以 Codex 风格协作光标（柔和光晕 + 矢量指针 + 贴边防裁切名牌）标识位置；点击前亮起橙色光标（不进入截图），落点后按手势切换颜色（左键蓝、双击紫、右键绿、中键青、三击橙）并附细微涟漪，在约 4 秒内允许进入截图；2 分钟内连续点击同一区域（±24 px）达 3 次及以上时，工具结果会追加重复点击提醒。
 - 当窗口无障碍树为空或较稀疏（≤ 20 个控件，如画布、游戏或自绘界面）时，`target` 定位与 `ui_elements({ text: true })` 会自动调用 Windows 内置 OCR 兜底。
-- 在对话中可通过 `/cu on`、`/cu off`、`/cu toggle`、`/cu status`、`/cu reset` 快捷切换当前会话的电脑控制开关；设置页「运行状态」提供「导出诊断报告」按钮，输出不含输入文本、剪贴板与截图的脱敏排查信息。
+- 在对话中可通过 `/cu on`、`/cu off`、`/cu toggle`、`/cu status`、`/cu reset`、`/cu stop`（立即中止当前操控）与 `/cu revoke <应用或all>`（撤销本会话应用授权）快捷控制；在输入框敲 `@` 也可直接引用当前运行中的 Windows 应用窗口；设置页「运行状态」提供「检查更新」（并发探测 npmjs 与 npmmirror）与「导出诊断报告」按钮。

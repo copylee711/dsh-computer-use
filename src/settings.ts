@@ -29,6 +29,11 @@ export const DEFAULTS: Settings = {
   typingMode: 'stream',
   quickSteps: false,
   nativeHelper: true,
+  elementFirstClick: true,
+  restorePointer: false,
+  protectPasswords: true,
+  windowChangeGuard: true,
+  cdpPort: 0,
 }
 
 /** Unwrap `.volatile()` refs (`{ get() }`) and fall back to defaults for bad values. */
@@ -41,11 +46,11 @@ export function resolveConfig(raw: unknown): Settings {
         : value
     }
   }
-  const num = (key: 'settleMs' | 'maxLongEdge' | 'maxPixels' | 'jpegQuality' | 'userIdleMs' | 'cardOpacity', min: number, max: number): number => {
+  const num = (key: 'settleMs' | 'maxLongEdge' | 'maxPixels' | 'jpegQuality' | 'userIdleMs' | 'cardOpacity' | 'cdpPort', min: number, max: number): number => {
     const value = out[key]
     return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : DEFAULTS[key]
   }
-  const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'quickSteps' | 'nativeHelper'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
+  const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'quickSteps' | 'nativeHelper' | 'elementFirstClick' | 'restorePointer' | 'protectPasswords' | 'windowChangeGuard'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
   const sessionMode: Settings['sessionMode'] = out.sessionMode === 'off' || out.sessionMode === 'on' || out.sessionMode === 'always'
     ? out.sessionMode
     : out.defaultSessionEnabled === true ? 'on' : DEFAULTS.sessionMode
@@ -70,6 +75,11 @@ export function resolveConfig(raw: unknown): Settings {
     userIdleMs: num('userIdleMs', 300, 10_000),
     quickSteps: bool('quickSteps'),
     nativeHelper: bool('nativeHelper'),
+    elementFirstClick: bool('elementFirstClick'),
+    restorePointer: bool('restorePointer'),
+    protectPasswords: bool('protectPasswords'),
+    windowChangeGuard: bool('windowChangeGuard'),
+    cdpPort: num('cdpPort', 0, 65535),
     typingMode: out.typingMode === 'stream' || out.typingMode === 'type' || out.typingMode === 'paste' ? out.typingMode : DEFAULTS.typingMode,
     blockedApps: Array.isArray(out.blockedApps) ? out.blockedApps.filter((item): item is string => typeof item === 'string' && item.trim() !== '') : [],
   }

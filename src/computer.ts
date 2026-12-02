@@ -47,6 +47,16 @@ export interface Settings {
   quickSteps: boolean
   /** Run screenshots, display / window queries and idle input in-process through DSH's koffi instead of the C# helper. */
   nativeHelper: boolean
+  /** Try background UIA semantic click at coordinate before falling back to a physical pointer click. */
+  elementFirstClick: boolean
+  /** Restore the user's physical mouse position right after a physical click. */
+  restorePointer: boolean
+  /** Refuse automated typing into password fields (UIA IsPassword / Win32 ES_PASSWORD) and mask values. */
+  protectPasswords: boolean
+  /** Guard coordinate clicks/drags when the foreground window moved/resized or is occluded since the last screenshot. */
+  windowChangeGuard: boolean
+  /** Optional local Chromium remote debugging port for CDP fast-lane (0 = auto-probe 9222/9229 on demand). */
+  cdpPort: number
 }
 
 export type TypingMode = 'stream' | 'type' | 'paste'
@@ -114,6 +124,8 @@ export interface ActionInput {
   force?: boolean
   /** Screenshot detail: 'high' uses full configured limits; 'low' uses a compact budget for quick checks. */
   detail?: ScreenshotDetail
+  /** type: select all (Ctrl+A) before entering replacement text. */
+  replace?: boolean
 }
 
 /** Actions that change something on screen and deserve a fresh screenshot. */
@@ -315,18 +327,28 @@ export class Computer {
 
   /** The foreground window as of the model's latest look at the screen. */
   private seen: WindowInfo | undefined
+  /** Snapshot of the foreground window geometry captured during the latest screenshot/marks look. */
+  private lastShotWindow: { hwnd: number; pid: number; exe: string; title: string; x: number; y: number; width: number; height: number } | undefined
+  /** Most recent Set-of-Marks element list so `target: "#12"` resolves directly. */
+  private lastMarks: { hwnd: number; at: number; elements: UiElement[] } | undefined
   /** The latest foreground window that was not DeepSeek Harness itself. */
   private lastTarget: WindowInfo | undefined
 
   /** A new turn starts: the user may have rearranged things while chatting. */
   resetLook(): void {
     this.seen = undefined
+    this.lastShotWindow = undefined
   }
 
   private async remember(): Promise<void> {
     const now = await this.foreground().catch(() => undefined)
     // A transient window (IME, the card's instruction box) is not where the agent works.
-    if (!now || !isTransientShell(now)) this.seen = now
+    if (!now || !isTransientShell(now)) {
+      this.seen = now
+      this.lastShotWindow = now && !isHostWindow(now) && now.width > 0 && now.height > 0
+        ? { hwnd: now.hwnd, pid: now.pid, exe: now.exe, title: now.title, x: now.x, y: now.y, width: now.width, height: now.height }
+        : undefined
+    }
   }
 
   /**
@@ -510,9 +532,26 @@ export class Computer {
       throw new Error('Only the work tab’s page content can be operated in the window containing DeepSeek Harness.')
   }
 
-  private async checkPointer(call: CallContext, point: Point | undefined, verb: string): Promise<void> {
+  private async checkPointer(call: CallContext, point: Point | undefined, verb: string): Promise<WindowInfo | undefined> {
     const target = point ?? await this.cursor()
-    this.checkWebContent(await this.assertAllowed(call, await this.windowAt(target), verb), target)
+    const hit = await this.windowAt(target)
+    this.checkWebContent(await this.assertAllowed(call, hit, verb), target)
+    if (point && this.settings().windowChangeGuard && this.lastShotWindow) {
+      const snap = this.lastShotWindow
+      const cur = await this.foreground().catch(() => undefined)
+      if (cur && cur.hwnd === snap.hwnd) {
+        const moved = Math.abs(cur.x - snap.x) > 24 || Math.abs(cur.y - snap.y) > 24
+          || Math.abs(cur.width - snap.width) > 24 || Math.abs(cur.height - snap.height) > 24
+        if (moved) {
+          throw new Error(`WINDOW_CHANGED: ${cur.exe} ("${cur.title.slice(0, 50)}") moved or resized since your last screenshot. Take a fresh screenshot before clicking coordinates.`)
+        }
+        const insideSnap = point.x >= snap.x && point.x < snap.x + snap.width && point.y >= snap.y && point.y < snap.y + snap.height
+        if (insideSnap && hit && hit.hwnd !== snap.hwnd && hit.pid !== snap.pid && !isTransientShell(hit)) {
+          throw new Error(`WINDOW_CHANGED: (${point.x}, ${point.y}) is now covered by ${hit.exe} ("${hit.title.slice(0, 50)}") instead of ${snap.exe}. Take a fresh screenshot before clicking.`)
+        }
+      }
+    }
+    return hit
   }
 
   private async checkKeyboard(call: CallContext, verb: string): Promise<WindowInfo | undefined> {
@@ -589,6 +628,28 @@ export class Computer {
     return this.helper.call<OcrResult>('ocr', hwnd === undefined ? {} : { hwnd }, 20_000)
   }
 
+  /** Capture a Set-of-Marks annotated screenshot and cache indexed elements so `target: "#N"` works directly. */
+  async marks(hwnd?: number, max = 120): Promise<{ window: Partial<WindowInfo>; elements: UiElement[]; shot: Shot }> {
+    await this.refreshDisplays()
+    const display = await this.display()
+    const budget = this.shotBudget('high')
+    const out = screenshotSize(display, budget)
+    const raw = await this.helper.call<Partial<WindowInfo> & { data: string; width: number; height: number; elements?: UiElement[] }>('marks', {
+      ...(hwnd === undefined ? {} : { hwnd }),
+      x: display.x, y: display.y, width: display.width, height: display.height,
+      outWidth: out.width, outHeight: out.height, quality: budget.jpegQuality,
+      maxNodes: Math.min(200, Math.max(10, max)), popups: true,
+    }, 30_000)
+    const elements = Array.isArray(raw.elements) ? raw.elements : []
+    const shot: Shot = { data: Buffer.from(raw.data, 'base64'), width: raw.width, height: raw.height }
+    this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
+    if (typeof raw.hwnd === 'number') {
+      this.lastMarks = { hwnd: raw.hwnd, at: Date.now(), elements }
+    }
+    await this.remember()
+    return { window: raw, elements, shot }
+  }
+
   /**
    * Look for a named control in the window, then its popups, and when the UIA
    * tree is empty or sparse (<= 20 controls, e.g. canvas/WebView/game/custom
@@ -633,10 +694,18 @@ export class Computer {
    */
   async locate(target: string, signal: AbortSignal, waitMs = TARGET_WAIT_MS): Promise<{ point: Point; element: UiElement; window: WindowInfo }> {
     const started = Date.now()
+    const markMatch = /^#(\d+)$/.exec(target.trim())
     for (;;) {
       if (signal.aborted) throw new Error('Cancelled.')
       const window = await this.foreground()
       if (!window) throw new Error('No foreground window for the named target.')
+      if (markMatch && this.lastMarks && this.lastMarks.hwnd === window.hwnd && Date.now() - this.lastMarks.at <= 120_000) {
+        const idx = Number.parseInt(markMatch[1]!, 10)
+        const marked = this.lastMarks.elements.find((el, i) => (el.mark ?? i + 1) === idx)
+        if (marked) {
+          return { point: { x: Math.round(marked.x + marked.width / 2), y: Math.round(marked.y + marked.height / 2) }, element: marked, window }
+        }
+      }
       const match = await this.find(target, window.hwnd)
       if (match.kind === 'found') {
         const el = match.element
@@ -847,7 +916,7 @@ export class Computer {
       case 'left_click': case 'right_click': case 'middle_click': case 'double_click': case 'triple_click': {
         const { point, label, named } = await this.aim(input, call)
         let p = point
-        if (!named) await this.checkPointer(call, p, 'click')
+        const hitWin = !named ? await this.checkPointer(call, p, 'click') : undefined
         const button = action === 'right_click' ? 'right' : action === 'middle_click' ? 'middle' : 'left'
         const count = action === 'double_click' ? 2 : action === 'triple_click' ? 3 : 1
         // Anthropic's schema passes click modifiers in `text`.
@@ -856,11 +925,31 @@ export class Computer {
           const semantic = named.element.role === 'Edit' || named.element.editable ? 'focus' : 'invoke'
           if (await this.semanticAction(call, named, semantic)) return { text: `${semantic === 'focus' ? 'Focused' : 'Invoked'}${label}.` }
         }
+        // Element-first background semantic click for plain coordinate left-clicks:
+        // triggers native buttons/checkboxes/tabs without moving the user's real pointer.
+        if (action === 'left_click' && !named && p && modifiers.length === 0 && s.elementFirstClick) {
+          const hit = await this.helper.call<{ ok?: boolean; mechanism?: string; role?: string; name?: string } | null>('ui_point_click', {
+            x: p.x, y: p.y, ...(hitWin ? { hwnd: hitWin.hwnd } : {}),
+          }, 2000).catch(() => null)
+          if (hit?.ok) {
+            const repeat = this.noteClick(p)
+            const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
+            const desc = hit.name ? `${hit.role || 'control'} "${hit.name.slice(0, 40)}"` : (hit.role || 'control')
+            return { text: `Invoked ${desc}${label} in background (${hit.mechanism || 'uia'}).${repeatHint}` }
+          }
+        }
         if (named) p = await this.namedClickPoint(call, input.target!, named)
         const labelCoord = input.coordinate
           ? { labelX: Math.round(input.coordinate[0]!), labelY: Math.round(input.coordinate[1]!) }
           : p ? await this.toModel(p).then(m => ({ labelX: m.x, labelY: m.y })) : {}
-        const clickRes = await this.helper.call<ClickResult | null>('click', { ...(p ?? {}), ...labelCoord, button, count, modifiers })
+        const clickRes = await this.helper.call<ClickResult | null>('click', {
+          ...(p ?? {}),
+          ...labelCoord,
+          button,
+          count,
+          modifiers,
+          ...(s.restorePointer ? { restorePointer: true } : {}),
+        })
         const clickedAt = p ?? (typeof clickRes?.x === 'number' && typeof clickRes?.y === 'number' ? { x: clickRes.x, y: clickRes.y } : undefined)
         const repeat = this.noteClick(clickedAt, clickRes?.repeat)
         const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
@@ -903,6 +992,9 @@ export class Computer {
         if (input.target || input.coordinate) {
           // Click the field first: that is what gives it the keyboard.
           const { point, label, named } = await this.aim(input, call)
+          if (s.protectPasswords && named?.element.password) {
+            throw new Error(`Refused to type into password field "${named.element.name || 'password'}". Ask the user to enter the password themselves.`)
+          }
           let p = point
           const focused = named && await this.semanticAction(call, named, 'focus')
           if (!focused) {
@@ -915,7 +1007,17 @@ export class Computer {
           into = ` (${focused ? 'focused' : 'clicked'}${label} first)`
         }
         await this.checkKeyboard(call, 'type into')
-        return { text: `${await this.enterText(text, call)}${into}` }
+        if (s.protectPasswords) {
+          const pwd = await this.helper.call<{ password?: boolean; name?: string } | null>('password_focus', {}, 1500).catch(() => null)
+          if (pwd?.password) {
+            throw new Error(`Refused to type into a password input${pwd.name ? ` ("${pwd.name.slice(0, 40)}")` : ''}. Ask the user to enter the password themselves.`)
+          }
+        }
+        if (input.replace === true) {
+          await this.sendKeys(call, parseKeys('ctrl+a'))
+          await sleep(50, undefined, { signal: call.signal })
+        }
+        return { text: `${await this.enterText(text, call)}${input.replace === true ? ' (replaced existing text)' : ''}${into}` }
       }
       case 'key': {
         const combos = parseKeys(input.text ?? '')

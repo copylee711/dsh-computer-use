@@ -3,14 +3,16 @@
  * resulting screenshot size) and a short overlay preview.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isHostWindow } from './access.js'
 import { compactLimits, describeScreenshotSize, type Display, type ScreenshotSizeInfo } from './coords.js'
-import type { Settings } from './computer.js'
+import type { Settings, WindowInfo } from './computer.js'
 import { buildDiagnosticSnapshot, formatDiagnosticText, type DiagnosticsLog } from './diagnostics.js'
 import type { HelperLike } from './helper-client.js'
 import type { OverlayController } from './overlay.js'
 import type { ScreenshotCache } from './screenshots.js'
 import type { SessionGate, SessionToggleStatus } from './sessions.js'
 import type { SkillStore } from './skills.js'
+import { checkForUpdate } from './update-check.js'
 
 export const STATUS_ROUTE = '/api/dsh-computer-use/status'
 export const PREVIEW_ROUTE = '/api/dsh-computer-use/preview'
@@ -19,6 +21,8 @@ export const SCREENSHOTS_CLEAN_ROUTE = '/api/dsh-computer-use/screenshots/clean'
 export const SKILLS_ROUTE = '/api/dsh-computer-use/skills'
 export const SESSION_ROUTE = '/api/dsh-computer-use/session'
 export const DIAGNOSTICS_ROUTE = '/api/dsh-computer-use/diagnostics'
+export const UPDATE_ROUTE = '/api/dsh-computer-use/update'
+export const WINDOWS_ROUTE = '/api/dsh-computer-use/windows'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
@@ -29,6 +33,7 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 
 export interface StatusBody {
   ok: true
+  version: string
   platform: string
   helper: 'ready' | 'error'
   error?: string
@@ -36,7 +41,7 @@ export interface StatusBody {
   controlling: boolean
 }
 
-export function statusRoute(helper: HelperLike, settings: () => Settings, overlay: OverlayController): Handler {
+export function statusRoute(helper: HelperLike, settings: () => Settings, overlay: OverlayController, pluginVersion = '0.0.0'): Handler {
   return async (_req, res) => {
     const s = settings()
     const compact = compactLimits({ maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels, jpegQuality: s.jpegQuality })
@@ -44,6 +49,7 @@ export function statusRoute(helper: HelperLike, settings: () => Settings, overla
       const displays = await helper.call<Display[]>('displays', {}, 30_000)
       json(res, 200, {
         ok: true,
+        version: pluginVersion,
         platform: process.platform,
         helper: 'ready',
         displays: displays.map(d => ({
@@ -54,7 +60,7 @@ export function statusRoute(helper: HelperLike, settings: () => Settings, overla
         controlling: overlay.controller !== undefined,
       } satisfies StatusBody)
     } catch (error) {
-      json(res, 200, { ok: true, platform: process.platform, helper: 'error', error: error instanceof Error ? error.message : String(error), displays: [], controlling: false } satisfies StatusBody)
+      json(res, 200, { ok: true, version: pluginVersion, platform: process.platform, helper: 'error', error: error instanceof Error ? error.message : String(error), displays: [], controlling: false } satisfies StatusBody)
     }
   }
 }
@@ -223,5 +229,39 @@ export function diagnosticsRoute(
       'cache-control': 'no-store',
     })
     res.end(text)
+  }
+}
+
+/** Check npmjs & npmmirror concurrently for a newer plugin version. */
+export function updateRoute(pluginVersion: string): Handler {
+  return async (_req, res) => {
+    const result = await checkForUpdate(pluginVersion)
+    json(res, 200, { ok: !result.error, ...result })
+  }
+}
+
+/** Passive read-only window list for `@窗口` composer references (never triggers overlay or focus). */
+export function windowsRoute(helper: HelperLike): Handler {
+  return async (req, res) => {
+    const url = new URL(req.url ?? WINDOWS_ROUTE, 'http://127.0.0.1')
+    const q = (url.searchParams.get('q') ?? '').trim().toLowerCase()
+    try {
+      const raw = await helper.call<WindowInfo[]>('windows', {}, 8_000)
+      const list = (Array.isArray(raw) ? raw : [])
+        .filter(win => !isHostWindow(win) && win.title.trim() !== '')
+        .filter(win => q === '' || win.title.toLowerCase().includes(q) || win.exe.toLowerCase().includes(q))
+        .slice(0, 20)
+        .map(win => ({
+          hwnd: win.hwnd,
+          pid: win.pid,
+          exe: win.exe,
+          title: win.title,
+          minimized: win.minimized,
+          foreground: win.foreground === true,
+        }))
+      json(res, 200, { ok: true, windows: list })
+    } catch (error) {
+      json(res, 200, { ok: false, windows: [], error: error instanceof Error ? error.message : String(error) })
+    }
   }
 }

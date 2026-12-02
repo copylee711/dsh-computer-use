@@ -6,7 +6,9 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { defineTool, type ToolCallView } from '@deepseek-ai/dsh-tools'
 import { appMatches, isCommandInterpreter, isHostWindow, isTransientShell, normalizeApp } from './access.js'
-import { isHarnessAddress, readBrowserTab } from './browser-host.js'
+import { isBrowser, isHarnessAddress, readBrowserTab } from './browser-host.js'
+import { readCdpElements, readCdpText } from './cdp.js'
+import { renderMacroActions, type MacroStore } from './macros.js'
 import { SKILL_MAX_CHARS, type SkillStore } from './skills.js'
 import type { UiElement } from './target.js'
 import type { ScreenshotDetail } from './coords.js'
@@ -22,6 +24,8 @@ export interface ToolHost {
   context(exec: unknown): Promise<CallContext>
   /** Per-app notes the agent keeps (optional: tests run without). */
   skills?: SkillStore
+  /** Saved replayable action macros (optional: tests run without). */
+  macros?: MacroStore
 }
 
 // ----------------------------------------------------------------- output
@@ -89,6 +93,18 @@ async function windowText(computer: Computer, hwnd: number | undefined, tail: nu
   }, 20_000)
   const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}"`
   if (!result.text || result.source === 'none') {
+    if (isBrowser(result)) {
+      const s = computer.settings()
+      const cdp = await readCdpText({
+        ...(s.cdpPort > 0 ? { ports: [s.cdpPort] } : {}),
+        titleHint: result.title,
+        ...(s.harnessUrl ? { harnessUrl: s.harnessUrl } : {}),
+        tail: maxTail,
+      }).catch(() => undefined)
+      if (cdp && cdp.text.trim() !== '') {
+        return `${head}: ${cdp.text.length} characters (CDP fast-lane port ${cdp.port}).\n${cdp.text}`
+      }
+    }
     const ocr = await computer.ocr(hwnd).catch(() => undefined)
     if (ocr && ocr.text && ocr.text.trim() !== '') {
       const sliced = ocr.text.length > maxTail ? ocr.text.slice(-maxTail) : ocr.text
@@ -110,12 +126,13 @@ const actionProperties = {
   scroll_direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
   scroll_amount: { type: 'integer', description: 'Wheel notches (default 3).' },
   duration: { type: 'number', description: 'Seconds for wait / hold_key (with until: the timeout, default 10).' },
-  target: { type: 'string', description: 'Instead of coordinate: the visible name of a control in the foreground window or its open menu, e.g. "保存" or "按钮:保存". Works for controls that were not in your last screenshot (the item of a menu the previous step opens); waits up to 3 s for it. With type: clicks the field first.' },
+  target: { type: 'string', description: 'Instead of coordinate: the visible name of a control in the foreground window or its open menu, e.g. "保存" or "按钮:保存", or a Set-of-Marks badge like "#12" from ui_elements({ marks: true }). Works for controls that were not in your last screenshot; waits up to 3 s for it. With type: clicks the field first.' },
   until: { type: 'string', description: 'wait: observe "window:<title or exe part>", "target:<control name>", or "text:<window text>" instead of waiting a fixed time.' },
   gone: { type: 'boolean', description: 'wait until: wait for it to disappear instead.' },
   region: { type: 'array', items: { type: 'number' }, description: 'zoom: [x1, y1, x2, y2] in screenshot pixels.' },
   force: { type: 'boolean', description: 'screenshot / zoom: capture and return a fresh image even when the pixels look identical to your previous view.' },
   detail: { type: 'string', enum: ['high', 'low'], description: 'Screenshot detail: "high" uses full configured resolution; "low" uses a smaller, cheaper image for quick visual confirmation.' },
+  replace: { type: 'boolean', description: 'type: select all (Ctrl+A) and replace existing text in the field.' },
 } as const
 
 const BATCH_ACTIONS = ACTIONS.filter(action => action !== 'screenshot')
@@ -154,12 +171,14 @@ export function createTools(host: ToolHost): ToolDefinition[] {
 
   tools.push(defineTool({
     name: 'computer_batch',
-    description: 'Run several computer actions in order in one call, then get one screenshot (taken once the screen settles, so do not end with a wait). Stops at the first failing action and shows you the screen. The screen is not shown to you between actions, so for steps whose target only appears along the way (a menu item, a dialog button) use target instead of coordinate, and wait with until for a window or control to appear. Example: [key "ctrl+s", wait until "window:另存为", type target "文件名" text "C:\\a.txt", left_click target "保存"].',
+    description: 'Run several computer actions in order in one call (or replay a saved macro by name), then get one screenshot (taken once the screen settles, so do not end with a wait). Stops at the first failing action and shows you the screen. The screen is not shown to you between actions, so for steps whose target only appears along the way (a menu item, a dialog button) use target instead of coordinate, and wait with until for a window or control to appear. Example: [key "ctrl+s", wait until "window:另存为", type target "文件名" text "C:\\a.txt", left_click target "保存"].',
     parameters: {
       actions: {
-        type: 'array', required: true, description: 'Ordered actions, same fields as the computer tool. zoom is allowed only as the last action (you get the zoomed region instead of the full screenshot).',
+        type: 'array', description: 'Ordered actions, same fields as the computer tool (required unless macro is given). zoom is allowed only as the last action.',
         items: { type: 'object', additionalProperties: false, properties: { ...actionProperties, action: { ...actionProperties.action, enum: BATCH_ACTIONS } } },
       },
+      macro: { type: 'string', description: 'Name of a saved action macro (created via app_skill save_macro) to replay instead of passing actions.' },
+      params: { type: 'object', additionalProperties: true, properties: {}, description: 'Parameter values for {{placeholder}} variables when replaying a macro.' },
       finish: { type: 'string', enum: ['screenshot', 'text', 'none'], description: 'What to return after the actions: screenshot (default), text (what the foreground window says, read as text: cheaper and exact when you only need the words), or none.' },
       detail: { type: 'string', enum: ['high', 'low'], description: 'Detail for the final screenshot when finish is "screenshot": "low" uses a smaller, cheaper image for quick confirmation.' },
     },
@@ -167,12 +186,19 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     timeoutMs: 30 * 60_000,
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
-      const actions = (args as { actions: ActionInput[] }).actions
-      const finish = (args as { finish?: string }).finish ?? 'screenshot'
-      const detail = (args as { detail?: ScreenshotDetail }).detail
+      const rawArgs = args as { actions?: ActionInput[]; macro?: string; params?: Record<string, string | number | boolean>; finish?: string; detail?: ScreenshotDetail }
+      let actions = rawArgs.actions
+      if (typeof rawArgs.macro === 'string' && rawArgs.macro.trim() !== '') {
+        if (!host.macros) throw new Error('Macro store is not available.')
+        const saved = host.macros.get(rawArgs.macro)
+        if (!saved) throw new Error(`No saved macro named "${rawArgs.macro}". Use app_skill list_macros to see available macros.`)
+        actions = renderMacroActions(saved.actions, rawArgs.params ?? {})
+      }
+      const finish = rawArgs.finish ?? 'screenshot'
+      const detail = rawArgs.detail
       let zoomed: Shot | 'unchanged' | undefined
       let endedWithZoom = false
-      if (!Array.isArray(actions) || actions.length === 0) throw new Error('actions must be a non-empty array.')
+      if (!Array.isArray(actions) || actions.length === 0) throw new Error('actions must be a non-empty array (or pass a saved macro name).')
       if (actions.length > 30) throw new Error('At most 30 actions per batch.')
       const lines: string[] = []
       let failure: string | undefined
@@ -434,11 +460,13 @@ export function createTools(host: ToolHost): ToolDefinition[] {
 
   tools.push(defineTool({
     name: 'ui_elements',
-    description: 'Read the foreground window (or a window by hwnd) through Windows UI Automation or built-in Windows OCR. Default: clickable/editable UIA controls with center coordinates in screenshot pixels. With text: true: plain text of the window (automatically falls back to Windows OCR when UIA exposes none). With ocr: true: recognize visible text lines and clickable center coordinates directly via Windows OCR (works on canvas UIs, games, images, and custom-drawn apps).',
+    description: 'Read the foreground window (or a window by hwnd) through Windows UI Automation, Set-of-Marks annotated screenshot, Windows OCR, or local Chromium CDP. Default: clickable/editable UIA controls with center coordinates. With marks: true: attach a numbered Set-of-Marks screenshot so you can click/type by target "#12". With text: true: plain text (auto-falls back to CDP/OCR). With ocr: true: Windows OCR lines + center coordinates. With cdp: true: inspect visible DOM elements over a local Chromium debug port.',
     parameters: {
       hwnd: { type: 'integer', description: 'Window handle; default foreground window.' },
+      marks: { type: 'boolean', description: 'Return a Set-of-Marks numbered screenshot alongside the element list so you can target controls by "#1", "#2", ...' },
       text: { type: 'boolean', description: 'Return the window\'s text content instead of the element list.' },
       ocr: { type: 'boolean', description: 'Recognize visible text lines and clickable center coordinates via built-in Windows OCR.' },
+      cdp: { type: 'boolean', description: 'Inspect visible DOM controls directly over a local Chrome/Edge CDP port (falls back to UIA if unavailable).' },
       tail: { type: 'integer', description: 'text: how many characters from the end to return (default 4000, max 20000); new content is usually at the end.' },
       include_text: { type: 'boolean', description: 'Also list static text elements.' },
       max: { type: 'integer', description: 'Max elements (default 120).' },
@@ -446,8 +474,39 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     output,
     timeoutMs: 30_000,
     isConcurrencySafe: () => true,
-    async execute(args): Promise<Value> {
-      const { hwnd, include_text: includeText, max, text, ocr, tail } = args as { hwnd?: number; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; tail?: number }
+    async execute(args, exec): Promise<Value> {
+      const { hwnd, marks, include_text: includeText, max, text, ocr, cdp, tail } = args as { hwnd?: number; marks?: boolean; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; cdp?: boolean; tail?: number }
+      if (marks === true) {
+        const call = await host.context(exec)
+        const { window: win, elements, shot } = await computer.marks(hwnd, max ?? 120)
+        const lines: string[] = []
+        for (const [index, el] of elements.entries()) {
+          const num = el.mark ?? index + 1
+          const center = await computer.toModel({ x: el.x + el.width / 2, y: el.y + el.height / 2 })
+          const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.editable ? 'editable' : ''].filter(Boolean).join(' ')
+          lines.push(`[#${num}] ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}`)
+        }
+        const head = `${win.exe ?? 'window'} — "${String(win.title ?? '').slice(0, 80)}": ${elements.length} Set-of-Marks elements (use target "#<number>" to click or type).`
+        return withShot(host, lines.length ? `${head}\n${lines.join('\n')}` : head, shot, call)
+      }
+      if (cdp === true) {
+        const fg = await computer.foreground().catch(() => undefined)
+        const s = computer.settings()
+        const snap = await readCdpElements({
+          ...(s.cdpPort > 0 ? { ports: [s.cdpPort] } : {}),
+          ...(fg?.title ? { titleHint: fg.title } : {}),
+          ...(s.harnessUrl ? { harnessUrl: s.harnessUrl } : {}),
+        }).catch(() => undefined)
+        if (snap) {
+          const limit = Math.min(200, Math.max(10, max ?? 120))
+          const lines = snap.elements.slice(0, limit).map((el, i) => {
+            const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.editable ? 'editable' : '', el.selector ? `selector=${el.selector}` : ''].filter(Boolean).join(' ')
+            return `[${i}] ${el.role} "${el.name}" viewport=(${el.x + Math.round(el.width / 2)}, ${el.y + Math.round(el.height / 2)})${flags ? ` ${flags}` : ''}`
+          })
+          return { text: `CDP (port ${snap.port}) — "${snap.title.slice(0, 80)}" (${snap.url}): ${snap.elements.length} DOM elements.\n${lines.join('\n')}` }
+        }
+        return { text: 'No local Chromium CDP debug port detected (9222/9229). Use ui_elements without cdp, or ui_elements({ marks: true }) / ui_elements({ ocr: true }).' }
+      }
       if (ocr === true) {
         const result = await computer.ocr(hwnd)
         const limit = Math.min(400, Math.max(10, max ?? 120))
@@ -466,13 +525,16 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       const lines: string[] = []
       for (const [index, el] of result.elements.entries()) {
         const center = await computer.toModel({ x: el.x + el.width / 2, y: el.y + el.height / 2 })
-        const flags = [el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.automationId ? `automationId=${JSON.stringify(el.automationId)}` : '', el.focusable !== undefined ? `focusable=${el.focusable}` : '', el.editable ? 'editable' : '', center.offscreen ? 'other display' : ''].filter(Boolean).join(' ')
+        const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.automationId ? `automationId=${JSON.stringify(el.automationId)}` : '', el.focusable !== undefined ? `focusable=${el.focusable}` : '', el.editable ? 'editable' : '', center.offscreen ? 'other display' : ''].filter(Boolean).join(' ')
         lines.push(`[${index}] ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}`)
       }
       const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}": ${result.elements.length} elements.`
       return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} This window exposes no UI Automation elements; use ui_elements with ocr: true or screenshots.` }
     },
-    presentCall: args => card((args as { ocr?: boolean }).ocr ? 'OCR 识别文字' : '读取界面元素'),
+    presentCall: args => {
+      const a = args as { ocr?: boolean; marks?: boolean; cdp?: boolean }
+      return card(a.marks ? '编号标图 (Set-of-Marks)' : a.cdp ? 'CDP 读取网页元素' : a.ocr ? 'OCR 识别文字' : '读取界面元素')
+    },
   }))
 
   tools.push(defineTool({
@@ -542,17 +604,42 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     const skills = host.skills
     tools.push(defineTool({
       name: 'app_skill',
-      description: `Your notes on how to operate specific apps (one skill per app, kept across sessions; the user can edit them). open_application already returns the skill of the app it opens. Use "list" to see which apps have one, "read" for an app you reach another way, and "append" / "write" to record what you worked out about an unfamiliar app: reusable operating knowledge only (where things are, shortcuts, quirks, what failed and what works), never task content, personal data or pixel coordinates (they change with the window). Keep each skill under ${SKILL_MAX_CHARS} characters; rewrite it with "write" when it gets long or wrong.`,
+      description: `Your notes and replayable action macros for operating specific apps (kept across sessions). open_application already returns the skill of the app it opens. Use "list"/"read"/"append"/"write" for reusable operating knowledge (shortcuts, quirks, never pixel coordinates). Use "save_macro"/"list_macros"/"delete_macro" to save parameterized computer_batch sequences (with {{param}} placeholders) that can be replayed via computer_batch({ macro, params }). Keep each skill under ${SKILL_MAX_CHARS} characters.`,
       parameters: {
-        action: { type: 'string', enum: ['list', 'read', 'append', 'write'], required: true },
-        app: { type: 'string', description: 'App name, e.g. "Obsidian" (read / append / write).' },
+        action: { type: 'string', enum: ['list', 'read', 'append', 'write', 'save_macro', 'list_macros', 'delete_macro'], required: true },
+        app: { type: 'string', description: 'App name (read / append / write), or optional app tag for save_macro.' },
         content: { type: 'string', description: 'Markdown bullet points: the lines to add (append) or the whole skill (write).' },
-        summary: { type: 'string', description: 'A few words on what the skill covers, shown in the list (write, or the first append).' },
+        summary: { type: 'string', description: 'A few words on what the skill or macro covers.' },
+        macro: { type: 'string', description: 'Macro name (save_macro / delete_macro).' },
+        actions: {
+          type: 'array', description: 'Ordered computer_batch actions to save as a replayable macro (save_macro); supports {{param}} placeholders in text/target/until.',
+          items: { type: 'object', additionalProperties: false, properties: { ...actionProperties, action: { ...actionProperties.action, enum: BATCH_ACTIONS } } },
+        },
       },
       output,
       isConcurrencySafe: () => false,
       async execute(args): Promise<Value> {
-        const { action, app, content, summary } = args as { action: string; app?: string; content?: string; summary?: string }
+        const { action, app, content, summary, macro, actions } = args as { action: string; app?: string; content?: string; summary?: string; macro?: string; actions?: ActionInput[] }
+        if (action === 'list_macros') {
+          const rows = host.macros?.list() ?? []
+          return { text: rows.length === 0 ? 'No saved action macros yet.' : rows.map(m => `${m.name}${m.app ? ` [${m.app}]` : ''}${m.description ? ` — ${m.description}` : ''} (${m.actions.length} steps${m.params.length ? `, params: ${m.params.join(', ')}` : ''})`).join('\n') }
+        }
+        if (action === 'save_macro') {
+          if (!host.macros) throw new Error('Macro store is not available.')
+          const saved = host.macros.save({
+            name: String(macro ?? ''),
+            ...(app ? { app } : {}),
+            ...(summary ? { description: summary } : {}),
+            actions: actions ?? [],
+          })
+          return { text: `Saved macro "${saved.name}" (${saved.actions.length} steps${saved.params.length ? `, params: ${saved.params.join(', ')}` : ''}). Replay with computer_batch({ macro: ${JSON.stringify(saved.name)} }).` }
+        }
+        if (action === 'delete_macro') {
+          if (!host.macros) throw new Error('Macro store is not available.')
+          const name = String(macro ?? '').trim()
+          if (name === '') throw new Error('macro name is required.')
+          return { text: host.macros.remove(name) ? `Deleted macro "${name}".` : `No macro named "${name}".` }
+        }
         if (action === 'list') {
           const rows = skills.list()
           return { text: rows.length === 0 ? 'No app skills yet.' : rows.map(skill => `${skill.app}${skill.summary ? ` — ${skill.summary}` : ''} (${skill.content.length} chars)`).join('\n') }
@@ -573,7 +660,13 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         const saved = action === 'write' ? skills.save({ app: name, content: text, ...extra }, skills.find(name)?.id) : skills.append(name, text, extra)
         return { text: `Skill for ${saved.app} saved (${saved.content.length} of ${SKILL_MAX_CHARS} characters).` }
       },
-      presentCall: args => card(`应用技能 · ${({ list: '列表', read: '读取', append: '记录', write: '重写' } as Record<string, string>)[(args as { action?: string }).action ?? ''] ?? ''}${(args as { app?: string }).app ? ` · ${(args as { app?: string }).app}` : ''}`),
+      presentCall: args => {
+        const a = args as { action?: string; app?: string; macro?: string }
+        const labels: Record<string, string> = { list: '列表', read: '读取', append: '记录', write: '重写', save_macro: '保存宏', list_macros: '宏列表', delete_macro: '删除宏' }
+        const label = labels[a.action ?? ''] ?? ''
+        const suffix = a.macro ?? a.app ?? ''
+        return card(`应用技能 · ${label}${suffix ? ` · ${suffix}` : ''}`)
+      },
     }))
   }
 

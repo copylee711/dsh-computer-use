@@ -53,6 +53,11 @@ export interface DiagnosticSnapshot {
     pauseOnUserInput: boolean
     userIdleMs: number
     nativeHelper: boolean
+    elementFirstClick: boolean
+    restorePointer: boolean
+    protectPasswords: boolean
+    windowChangeGuard: boolean
+    cdpPort: number
     blockedAppsCount: number
     hasCustomHarnessUrl: boolean
   }
@@ -94,15 +99,16 @@ export function summarizeToolAction(tool: string, rawArgs: unknown): string | un
     const len = act === 'type' && typeof args.text === 'string' ? ` len=${args.text.length}` : ''
     return `${act}${len}${detail}${force}`
   }
-  if (tool === 'computer_batch' && Array.isArray(args.actions)) {
+  if (tool === 'computer_batch') {
     const finish = typeof args.finish === 'string' ? ` finish=${args.finish}` : ''
-    return `batch(${args.actions.length})${finish}`
+    if (typeof args.macro === 'string' && args.macro.trim() !== '') return `macro${finish}`
+    if (Array.isArray(args.actions)) return `batch(${args.actions.length})${finish}`
   }
   if (tool === 'windows' || tool === 'clipboard' || tool === 'app_skill') {
     return typeof args.action === 'string' ? args.action : undefined
   }
   if (tool === 'ui_elements') {
-    return args.ocr === true ? 'ocr' : args.text === true ? 'text' : 'elements'
+    return args.marks === true ? 'marks' : args.cdp === true ? 'cdp' : args.ocr === true ? 'ocr' : args.text === true ? 'text' : 'elements'
   }
   if (tool === 'open_application') {
     return typeof args.name === 'string' && /^https?:\/\//i.test(args.name.trim()) ? 'url' : 'app'
@@ -162,6 +168,11 @@ export function buildDiagnosticSnapshot(options: {
       pauseOnUserInput: s.pauseOnUserInput,
       userIdleMs: s.userIdleMs,
       nativeHelper: s.nativeHelper,
+      elementFirstClick: s.elementFirstClick,
+      restorePointer: s.restorePointer,
+      protectPasswords: s.protectPasswords,
+      windowChangeGuard: s.windowChangeGuard,
+      cdpPort: s.cdpPort,
       blockedAppsCount: s.blockedApps.length,
       hasCustomHarnessUrl: Boolean(s.harnessUrl),
     },

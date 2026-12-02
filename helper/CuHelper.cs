@@ -28,6 +28,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace DshComputerUse
 {
@@ -122,6 +123,9 @@ namespace DshComputerUse
         [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GUITHREADINFO { public int cbSize; public int flags; public IntPtr hwndActive; public IntPtr hwndFocus; public IntPtr hwndCapture; public IntPtr hwndMenuOwner; public IntPtr hwndMoveSize; public IntPtr hwndCaret; public RECT rcCaret; }
+        [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
 
         public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc fn, IntPtr hMod, uint threadId);
@@ -329,6 +333,9 @@ namespace DshComputerUse
                 case "ui": return Uia.Elements(r);
                 case "text": return Uia.Text(r);
                 case "ocr": return Ocr.Read(r);
+                case "marks": return Uia.Marks(r);
+                case "password_focus": return Uia.PasswordFocus();
+                case "ui_point_click": return Uia.ClickAtPoint(r);
                 case "overlay_show": Overlay.ExcludeFromCapture = Args.Bool(r, "excludeFromCapture", true); Overlay.Show(r); return null;
                 case "overlay_pause": Overlay.SetPaused(Args.Bool(r, "paused", false)); return null;
                 case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));
@@ -993,19 +1000,19 @@ namespace DshComputerUse
         public static object Click(Dictionary<string, object> r)
         {
             int x, y;
+            Native.POINT savedCursor;
+            bool hadSavedCursor = Native.GetCursorPos(out savedCursor);
+            bool restorePointer = Args.Bool(r, "restorePointer", false);
             bool moved = Args.Has(r, "x");
             if (moved)
             {
                 x = Args.Int(r, "x", 0);
                 y = Args.Int(r, "y", 0);
-                Overlay.Dodge(x, y);
-                Move(x, y);
             }
             else
             {
-                Native.POINT pos;
-                if (!Native.GetCursorPos(out pos)) { x = 0; y = 0; }
-                else { x = pos.X; y = pos.Y; }
+                if (!hadSavedCursor) { x = 0; y = 0; }
+                else { x = savedCursor.X; y = savedCursor.Y; }
             }
             string button = Args.Str(r, "button", "left");
             if (button != "right" && button != "middle") button = "left";
@@ -1019,8 +1026,16 @@ namespace DshComputerUse
             if (showTarget)
             {
                 string preVerb = count >= 3 ? "三击" : count == 2 ? "双击" : button == "right" ? "右键" : button == "middle" ? "中键" : "点击";
-                Overlay.Mark(x, y, preVerb + " " + coordLabel, Color.FromArgb(217, 119, 87), 2000, false, false);
-                Thread.Sleep(160);
+                Overlay.GlideMark(x, y, preVerb + " " + coordLabel, Color.FromArgb(217, 119, 87), 2000, false, false);
+            }
+            if (moved)
+            {
+                Overlay.Dodge(x, y);
+                Move(x, y);
+            }
+            if (showTarget)
+            {
+                Thread.Sleep(70);
             }
             else if (moved)
             {
@@ -1037,7 +1052,14 @@ namespace DshComputerUse
                     if (i < count - 1) Thread.Sleep(40);
                 }
             }
-            finally { Modifiers(mods, true); }
+            finally
+            {
+                Modifiers(mods, true);
+                if (restorePointer && moved && hadSavedCursor)
+                {
+                    try { Native.SetCursorPos(savedCursor.X, savedCursor.Y); } catch (Exception) { }
+                }
+            }
             if (showTarget)
             {
                 Overlay.MarkResult(x, y, button, count, coordLabel);
@@ -1049,6 +1071,7 @@ namespace DshComputerUse
             result["button"] = button;
             result["count"] = count;
             result["repeat"] = repeat;
+            result["restoredPointer"] = restorePointer && moved && hadSavedCursor;
             return result;
         }
 
@@ -2210,10 +2233,120 @@ namespace DshComputerUse
             lock (Gate) { return Load(); }
         }
 
+        static void AddIfNew(List<KeyValuePair<string, string>> list, HashSet<string> seen, string name, string id)
+        {
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(id)) return;
+            string key = name.Trim().ToLowerInvariant() + "\u0000" + id.Trim().ToLowerInvariant();
+            if (seen.Add(key)) list.Add(new KeyValuePair<string, string>(name.Trim(), id.Trim()));
+        }
+
+        static string ExtractExePath(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string s = raw.Trim();
+            if (s.StartsWith("\""))
+            {
+                int end = s.IndexOf('"', 1);
+                if (end > 1) s = s.Substring(1, end - 1);
+            }
+            else
+            {
+                int comma = s.IndexOf(',');
+                if (comma > 0) s = s.Substring(0, comma);
+            }
+            s = s.Trim();
+            if (!s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return "";
+            return File.Exists(s) ? s : "";
+        }
+
+        static void ScanStartFolder(string dir, int depth, List<KeyValuePair<string, string>> list, HashSet<string> seen)
+        {
+            if (depth > 3 || string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            try
+            {
+                foreach (var f in Directory.GetFiles(dir, "*.lnk"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(f);
+                    if (name.IndexOf("uninstall", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("卸载", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    AddIfNew(list, seen, name, "lnk:" + f);
+                }
+                foreach (var sub in Directory.GetDirectories(dir))
+                    ScanStartFolder(sub, depth + 1, list, seen);
+            }
+            catch (Exception) { }
+        }
+
+        static void ScanRegistryApps(List<KeyValuePair<string, string>> list, HashSet<string> seen)
+        {
+            var roots = new RegistryKey[] { Registry.CurrentUser, Registry.LocalMachine };
+            foreach (var root in roots)
+            {
+                // 1. App Paths (e.g. WeChat.exe, chrome.exe, code.exe)
+                try
+                {
+                    using (var ap = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"))
+                    {
+                        if (ap != null)
+                        {
+                            foreach (var subName in ap.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (var sub = ap.OpenSubKey(subName))
+                                    {
+                                        if (sub == null) continue;
+                                        string exe = ExtractExePath(Convert.ToString(sub.GetValue(null)) ?? "");
+                                        if (exe.Length > 0) AddIfNew(list, seen, Path.GetFileNameWithoutExtension(subName), "exe:" + exe);
+                                    }
+                                }
+                                catch (Exception) { }
+                            }
+                        }
+                    }
+                }
+                catch (Exception) { }
+
+                // 2. Uninstall table DisplayName + DisplayIcon (.exe)
+                var uninstallPaths = new string[] {
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                    @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                };
+                foreach (var upath in uninstallPaths)
+                {
+                    try
+                    {
+                        using (var uk = root.OpenSubKey(upath))
+                        {
+                            if (uk == null) continue;
+                            foreach (var subName in uk.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (var sub = uk.OpenSubKey(subName))
+                                    {
+                                        if (sub == null) continue;
+                                        string displayName = Convert.ToString(sub.GetValue("DisplayName")) ?? "";
+                                        if (displayName.Length == 0) continue;
+                                        string iconExe = ExtractExePath(Convert.ToString(sub.GetValue("DisplayIcon")) ?? "");
+                                        if (iconExe.Length == 0) continue;
+                                        if (iconExe.IndexOf("unins", StringComparison.OrdinalIgnoreCase) >= 0 || iconExe.IndexOf("setup", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                                        AddIfNew(list, seen, displayName, "exe:" + iconExe);
+                                    }
+                                }
+                                catch (Exception) { }
+                            }
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }
+        }
+
         static List<KeyValuePair<string, string>> Load()
         {
             if (cache != null && (DateTime.UtcNow - cachedAt).TotalSeconds < 600) return cache;
             var list = new List<KeyValuePair<string, string>>();
+            var seen = new HashSet<string>();
             Type t = Type.GetTypeFromProgID("Shell.Application");
             dynamic shell = Activator.CreateInstance(t);
             try
@@ -2222,21 +2355,22 @@ namespace DshComputerUse
                 foreach (dynamic item in folder.Items())
                 {
                     string name = item.Name; string path = item.Path;
-                    if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(path)) list.Add(new KeyValuePair<string, string>(name, path));
+                    AddIfNew(list, seen, name, path);
                 }
             }
             finally { Marshal.FinalReleaseComObject(shell); }
-            // Desktop shortcuts too: portable apps often only live there.
-            foreach (var folder in new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory) })
+            // Desktop & Start Menu shortcuts: portable and classic apps often only live there.
+            foreach (var folder in new[] {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+            })
             {
-                try
-                {
-                    if (folder.Length == 0 || !Directory.Exists(folder)) continue;
-                    foreach (var f in Directory.GetFiles(folder, "*.lnk"))
-                        list.Add(new KeyValuePair<string, string>(Path.GetFileNameWithoutExtension(f), "lnk:" + f));
-                }
-                catch (Exception) { }
+                ScanStartFolder(folder, 0, list, seen);
             }
+            // Registry App Paths & Uninstall executable locations.
+            ScanRegistryApps(list, seen);
             cache = list; cachedAt = DateTime.UtcNow;
             return list;
         }
@@ -2270,6 +2404,7 @@ namespace DshComputerUse
             string args = Args.Str(r, "args", "");
             ProcessStartInfo psi;
             if (appId.StartsWith("lnk:")) psi = new ProcessStartInfo(appId.Substring(4));
+            else if (appId.StartsWith("exe:")) psi = new ProcessStartInfo(appId.Substring(4));
             else if (appId.Length > 0) psi = new ProcessStartInfo("explorer.exe", "shell:AppsFolder\\" + appId);
             else { psi = new ProcessStartInfo(target); if (args.Length > 0) psi.Arguments = args; }
             psi.UseShellExecute = true;
@@ -2723,6 +2858,7 @@ namespace DshComputerUse
                 if (++looked > 200) break;
                 try
                 {
+                    if (IsPasswordElement(el)) continue;
                     object pattern;
                     if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) continue;
                     string got = ((ValuePattern)pattern).Current.Value;
@@ -2753,6 +2889,253 @@ namespace DshComputerUse
             return sb.ToString();
         }
 
+        static bool IsWin32PasswordHwnd(IntPtr h)
+        {
+            if (h == IntPtr.Zero || !Native.IsWindow(h)) return false;
+            var cls = new StringBuilder(64);
+            Native.GetClassName(h, cls, cls.Capacity);
+            string c = cls.ToString();
+            if (c.IndexOf("Edit", StringComparison.OrdinalIgnoreCase) < 0 && c.IndexOf("RichEdit", StringComparison.OrdinalIgnoreCase) < 0)
+                return false;
+            int style = Native.GetWindowLong(h, -16); // GWL_STYLE
+            return (style & 0x0020) != 0; // ES_PASSWORD
+        }
+
+        static bool IsPasswordElement(AutomationElement el)
+        {
+            if (el == null) return false;
+            try
+            {
+                if (el.Current.IsPassword) return true;
+                int nh = el.Current.NativeWindowHandle;
+                if (nh != 0 && IsWin32PasswordHwnd(new IntPtr(nh))) return true;
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        /** Check whether keyboard focus is currently inside a password input (UIA IsPassword or Win32 ES_PASSWORD). */
+        public static object PasswordFocus()
+        {
+            bool isPwd = false;
+            string reason = "";
+            string name = "";
+            try
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    uint pid;
+                    uint tid = Native.GetWindowThreadProcessId(fg, out pid);
+                    var gti = new Native.GUITHREADINFO();
+                    gti.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+                    if (Native.GetGUIThreadInfo(tid, ref gti) && gti.hwndFocus != IntPtr.Zero && IsWin32PasswordHwnd(gti.hwndFocus))
+                    {
+                        isPwd = true;
+                        reason = "win32_es_password";
+                    }
+                }
+            }
+            catch (Exception) { }
+            if (!isPwd)
+            {
+                var worker = new Thread(delegate ()
+                {
+                    try
+                    {
+                        var focused = AutomationElement.FocusedElement;
+                        if (focused != null && IsPasswordElement(focused))
+                        {
+                            isPwd = true;
+                            reason = "uia_is_password";
+                            name = focused.Current.Name ?? "";
+                        }
+                    }
+                    catch (Exception) { }
+                });
+                worker.IsBackground = true;
+                worker.SetApartmentState(ApartmentState.MTA);
+                worker.Start();
+                worker.Join(500);
+            }
+            var d = new Dictionary<string, object>();
+            d["password"] = isPwd;
+            d["reason"] = reason;
+            d["name"] = name;
+            return d;
+        }
+
+        /**
+         * Try to invoke/toggle/select an enabled native UIA control directly under
+         * physical point (x, y) without moving the physical cursor or stealing focus.
+         */
+        public static object ClickAtPoint(Dictionary<string, object> r)
+        {
+            int x = Args.Int(r, "x", 0);
+            int y = Args.Int(r, "y", 0);
+            long expectedHwnd = Args.Has(r, "hwnd") ? Convert.ToInt64(r["hwnd"]) : 0;
+            bool ok = false;
+            string mechanism = "";
+            string role = "";
+            string name = "";
+            var worker = new Thread(delegate ()
+            {
+                try
+                {
+                    var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                    if (el == null) return;
+                    if (!el.Current.IsEnabled || IsPasswordElement(el)) return;
+                    var ct = el.Current.ControlType;
+                    // Only intercept clearly semantic, single-click invocable controls;
+                    // never intercept Edit/Document/Pane/Custom/Group where cursor placement matters.
+                    bool allowed = ct == ControlType.Button || ct == ControlType.CheckBox || ct == ControlType.RadioButton
+                        || ct == ControlType.MenuItem || ct == ControlType.TabItem || ct == ControlType.Hyperlink;
+                    if (!allowed) return;
+                    if (expectedHwnd != 0)
+                    {
+                        int nh = el.Current.NativeWindowHandle;
+                        IntPtr root = nh != 0 ? Native.GetAncestor(new IntPtr(nh), 2) : IntPtr.Zero;
+                        if (root != IntPtr.Zero && root.ToInt64() != expectedHwnd) return;
+                    }
+                    role = ct.ProgrammaticName.Replace("ControlType.", "");
+                    name = el.Current.Name ?? "";
+                    object pat;
+                    if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                    {
+                        ((InvokePattern)pat).Invoke();
+                        ok = true;
+                        mechanism = "invoke";
+                        return;
+                    }
+                    if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                    {
+                        ((TogglePattern)pat).Toggle();
+                        ok = true;
+                        mechanism = "toggle";
+                        return;
+                    }
+                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                    {
+                        ((SelectionItemPattern)pat).Select();
+                        ok = true;
+                        mechanism = "select";
+                        return;
+                    }
+                }
+                catch (Exception) { }
+            });
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
+            worker.Join(900);
+            var d = new Dictionary<string, object>();
+            d["ok"] = ok;
+            d["mechanism"] = mechanism;
+            d["role"] = role;
+            d["name"] = name;
+            return d;
+        }
+
+        /**
+         * Set-of-Marks annotated screenshot: capture the display, draw crisp numbered
+         * badges [1..N] over interactive UIA controls of the target window, and return
+         * both the JPEG image and the indexed element list.
+         */
+        public static object Marks(Dictionary<string, object> r)
+        {
+            int sx = Args.Int(r, "x", 0), sy = Args.Int(r, "y", 0);
+            int sw = Args.Int(r, "width", 0), sh = Args.Int(r, "height", 0);
+            int outW = Args.Int(r, "outWidth", sw), outH = Args.Int(r, "outHeight", sh);
+            int quality = Math.Max(30, Math.Min(100, Args.Int(r, "quality", 75)));
+            if (sw <= 0 || sh <= 0) throw new Exception("marks needs display width and height");
+            var ui = Elements(r) as Dictionary<string, object>;
+            var rawElements = ui != null && ui.ContainsKey("elements") ? ui["elements"] as List<object> : new List<object>();
+            if (rawElements == null) rawElements = new List<object>();
+
+            string via;
+            using (var rawBmp = Screen2.Grab(sx, sy, sw, sh, out via))
+            using (var canvas = new Bitmap(outW, outH, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(canvas))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.DrawImage(rawBmp, 0, 0, outW, outH);
+
+                double scaleX = (double)outW / sw;
+                double scaleY = (double)outH / sh;
+                var placed = new List<RectangleF>();
+                using (var font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var fmt = new StringFormat(StringFormat.GenericTypographic))
+                using (var bgBrush = new SolidBrush(Color.FromArgb(228, 217, 119, 87)))
+                using (var borderPen = new Pen(Color.FromArgb(245, 255, 255, 255), 1.3f))
+                using (var boxPen = new Pen(Color.FromArgb(140, 217, 119, 87), 1.1f))
+                {
+                    fmt.FormatFlags |= StringFormatFlags.NoWrap;
+                    int drawn = 0;
+                    for (int i = 0; i < rawElements.Count && drawn < 120; i++)
+                    {
+                        var el = rawElements[i] as Dictionary<string, object>;
+                        if (el == null) continue;
+                        int ex = Convert.ToInt32(el["x"]), ey = Convert.ToInt32(el["y"]);
+                        int ew = Convert.ToInt32(el["width"]), eh = Convert.ToInt32(el["height"]);
+                        float rx = (float)((ex - sx) * scaleX);
+                        float ry = (float)((ey - sy) * scaleY);
+                        float rw = (float)(ew * scaleX);
+                        float rh = (float)(eh * scaleY);
+                        if (rx + rw < 0 || ry + rh < 0 || rx >= outW || ry >= outH) continue;
+                        if (rw < 4 || rh < 4) continue;
+                        el["mark"] = i + 1;
+                        drawn++;
+                        if (rw <= outW * 0.85f && rh <= outH * 0.85f)
+                            g.DrawRectangle(boxPen, rx, ry, rw, rh);
+                        string tag = (i + 1).ToString();
+                        SizeF ts = g.MeasureString(tag, font, 1000, fmt);
+                        float bw = Math.Max(16f, ts.Width + 6f);
+                        float bh = Math.Max(15f, ts.Height + 2f);
+                        float bx = Math.Max(1f, Math.Min(outW - bw - 1f, rx));
+                        float by = Math.Max(1f, Math.Min(outH - bh - 1f, ry - bh * 0.35f));
+                        var badge = new RectangleF(bx, by, bw, bh);
+                        for (int attempt = 0; attempt < 3; attempt++)
+                        {
+                            bool overlap = false;
+                            for (int j = 0; j < placed.Count; j++)
+                                if (placed[j].IntersectsWith(badge)) { overlap = true; break; }
+                            if (!overlap) break;
+                            badge.X = Math.Min(outW - bw - 1f, badge.X + bw + 2f);
+                        }
+                        placed.Add(badge);
+                        g.FillRectangle(bgBrush, badge);
+                        g.DrawRectangle(borderPen, badge.X, badge.Y, badge.Width, badge.Height);
+                        g.DrawString(tag, font, Brushes.White, badge.X + (badge.Width - ts.Width) / 2f, badge.Y + (badge.Height - ts.Height) / 2f - 0.5f, fmt);
+                    }
+                }
+
+                using (var ms = new MemoryStream())
+                {
+                    ImageCodecInfo jpeg = null;
+                    foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") { jpeg = c; break; }
+                    if (jpeg != null)
+                    {
+                        using (var ep = new EncoderParameters(1))
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                            canvas.Save(ms, jpeg, ep);
+                        }
+                    }
+                    else canvas.Save(ms, ImageFormat.Jpeg);
+
+                    var outDict = new Dictionary<string, object>();
+                    if (ui != null) foreach (var kv in ui) outDict[kv.Key] = kv.Value;
+                    outDict["data"] = Convert.ToBase64String(ms.ToArray());
+                    outDict["width"] = outW;
+                    outDict["height"] = outH;
+                    outDict["via"] = via;
+                    return outDict;
+                }
+            }
+        }
+
         static List<object> Collect(IntPtr hwnd, int max, bool includeText)
         {
             var root = AutomationElement.FromHandle(hwnd);
@@ -2769,6 +3152,8 @@ namespace DshComputerUse
             cache.Add(AutomationElement.RuntimeIdProperty);
             cache.Add(AutomationElement.ClassNameProperty);
             cache.Add(AutomationElement.IsKeyboardFocusableProperty);
+            cache.Add(AutomationElement.IsPasswordProperty);
+            cache.Add(AutomationElement.NativeWindowHandleProperty);
             cache.Add(ValuePattern.ValueProperty);
             cache.Add(TogglePattern.ToggleStateProperty);
             cache.AutomationElementMode = AutomationElementMode.None;
@@ -2787,9 +3172,22 @@ namespace DshComputerUse
                 // Web 编辑器的 contenteditable 常是 Group（ProseMirror/tiptap 等），
                 // 不是 Edit；保留这类 Group，其余 Group 跳过，避免淹没按钮。
                 if (type == ControlType.Group && !IsEditorClass(cls)) continue;
+                bool isPwd = false;
+                try
+                {
+                    object pwdProp = el.GetCachedPropertyValue(AutomationElement.IsPasswordProperty, true);
+                    if (pwdProp is bool && (bool)pwdProp) isPwd = true;
+                    if (!isPwd)
+                    {
+                        object nhProp = el.GetCachedPropertyValue(AutomationElement.NativeWindowHandleProperty, true);
+                        if (nhProp is int && (int)nhProp != 0 && IsWin32PasswordHwnd(new IntPtr((int)nhProp))) isPwd = true;
+                    }
+                }
+                catch (Exception) { }
                 var d = new Dictionary<string, object>();
                 d["role"] = type == ControlType.Group ? "Edit" : type.ProgrammaticName.Replace("ControlType.", "");
                 if (type == ControlType.Group) d["editable"] = true;
+                if (isPwd) d["password"] = true;
                 d["name"] = name.Length > 120 ? name.Substring(0, 120) + "…" : name;
                 string aid = (el.GetCachedPropertyValue(AutomationElement.AutomationIdProperty) as string) ?? "";
                 if (aid.Length > 0) d["automationId"] = aid;
@@ -2797,7 +3195,8 @@ namespace DshComputerUse
                 if (runtimeId != null && runtimeId.Length > 0) d["runtimeId"] = String.Join(",", runtimeId);
                 d["focusable"] = (bool)el.GetCachedPropertyValue(AutomationElement.IsKeyboardFocusableProperty);
                 object value = el.GetCachedPropertyValue(ValuePattern.ValueProperty, true);
-                if (value is string && ((string)value).Length > 0) { var v = (string)value; d["value"] = v.Length > 120 ? v.Substring(0, 120) + "…" : v; }
+                if (isPwd) { d["value"] = "[password]"; }
+                else if (value is string && ((string)value).Length > 0) { var v = (string)value; d["value"] = v.Length > 120 ? v.Substring(0, 120) + "…" : v; }
                 object toggle = el.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true);
                 if (toggle is ToggleState) d["checked"] = (ToggleState)toggle == ToggleState.On;
                 if (!(bool)el.GetCachedPropertyValue(AutomationElement.IsEnabledProperty)) d["disabled"] = true;
@@ -3347,13 +3746,51 @@ namespace DshComputerUse
             }
         }
 
+        static int lastMarkX, lastMarkY;
+        static bool hasLastMark;
+
         public static void MarkPointer(int x, int y, string text, int holdMs)
         {
-            Mark(x, y, text, Accent, holdMs, false, false);
+            GlideMark(x, y, text, Accent, holdMs, false, false);
+        }
+
+        /** Smooth single-segment EaseOutCubic glide (~160ms) to (x, y) before holding the Codex cursor. */
+        public static void GlideMark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
+        {
+            int startX, startY;
+            if (hasLastMark)
+            {
+                startX = lastMarkX;
+                startY = lastMarkY;
+            }
+            else
+            {
+                Native.POINT cur;
+                if (Native.GetCursorPos(out cur)) { startX = cur.X; startY = cur.Y; }
+                else { startX = x; startY = y; }
+            }
+            double dist = Math.Sqrt((double)(x - startX) * (x - startX) + (double)(y - startY) * (y - startY));
+            if (dist >= 40.0)
+            {
+                int steps = Math.Max(5, Math.Min(10, (int)(dist / 90.0) + 5));
+                for (int i = 1; i < steps; i++)
+                {
+                    double t = (double)i / steps;
+                    double ease = 1.0 - Math.Pow(1.0 - t, 3.0); // EaseOutCubic
+                    int ix = startX + (int)Math.Round((x - startX) * ease);
+                    int iy = startY + (int)Math.Round((y - startY) * ease);
+                    Mark(ix, iy, text, color, holdMs, capturable, false);
+                    Thread.Sleep(16);
+                }
+            }
+            Mark(x, y, text, color, holdMs, capturable, ripple);
         }
 
         public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
         {
+            lastMarkX = x;
+            lastMarkY = y;
+            hasLastMark = true;
             Ensure();
             Ui(delegate
             {

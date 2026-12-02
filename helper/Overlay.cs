@@ -379,7 +379,8 @@ namespace DshComputerUse
         static volatile bool petWaiting;
         public static volatile bool SkipWaitRequested;
         static volatile bool clickTargetEnabled = true;
-        static string cursorBadge = "DeepSeek";
+        static volatile bool customCursorActive;
+        static string cursorBadge = "DSH";
         static LayeredForm markForm;
         static DateTime markExpiresAt = DateTime.MinValue;
         static bool markActive;
@@ -483,10 +484,14 @@ namespace DshComputerUse
                 if (reqSize == "compact" || reqSize == "standard" || reqSize == "detailed") petSize = reqSize;
                 clickTargetEnabled = Args.Bool(r, "glow", true);
                 string badgeSrc = label.Replace("正在操控你的电脑", "").Replace("正在操控", "").Trim();
-                if (badgeSrc.StartsWith("DeepSeek", StringComparison.OrdinalIgnoreCase)) cursorBadge = "DeepSeek";
-                else if (badgeSrc.Length > 0) cursorBadge = badgeSrc.Length > 10 ? badgeSrc.Substring(0, 10) : badgeSrc;
-                else cursorBadge = "AI";
-                if (visible && !petFinished) { RenderPill(); return; }
+                if (badgeSrc.Length == 0 || badgeSrc.StartsWith("DeepSeek", StringComparison.OrdinalIgnoreCase) || string.Equals(badgeSrc, "DSH", StringComparison.OrdinalIgnoreCase)) cursorBadge = "DSH";
+                else cursorBadge = badgeSrc.Length > 10 ? badgeSrc.Substring(0, 10) : badgeSrc;
+                if (visible && !petFinished)
+                {
+                    if (clickTargetEnabled && !paused) ApplyCustomCursor(); else RestoreSystemCursor(false);
+                    RenderPill();
+                    return;
+                }
                 if (visible) HideCore(); // the previous run's "done" card is still up
                 petMode = Args.Bool(r, "pet", false);
                 hoveredBtn = "";
@@ -585,11 +590,112 @@ namespace DshComputerUse
                 visible = true;
                 if (clickTargetEnabled)
                 {
+                    ApplyCustomCursor();
                     Native.POINT cp;
                     if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y);
                 }
                 timer.Start();
             });
+        }
+
+        /**
+         * Replace Windows' hardware pointer (Normal / IBeam / Hand) with our crisp,
+         * DPI-scaled stylized DSH cursor while controlling. Hardware-composited at
+         * full refresh rate with zero double-arrow overlap, and always restored via
+         * SystemParametersInfo(SPI_SETCURSORS) on pause, hide, exit, or crash recovery.
+         */
+        static void ApplyCustomCursor()
+        {
+            if (customCursorActive) return;
+            IntPtr hCursor = IntPtr.Zero;
+            try
+            {
+                float s = Math.Max(1f, Math.Min(3f, Scale()));
+                int size = Math.Max(32, Math.Min(96, (int)Math.Round(32f * s)));
+                int tipX = Math.Max(1, (int)Math.Round(2f * s));
+                int tipY = Math.Max(1, (int)Math.Round(2f * s));
+                using (var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb))
+                {
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        var arrow = new PointF[]
+                        {
+                            new PointF(tipX, tipY),
+                            new PointF(tipX, tipY + 19.2f * s),
+                            new PointF(tipX + 5.0f * s, tipY + 14.8f * s),
+                            new PointF(tipX + 8.6f * s, tipY + 22.4f * s),
+                            new PointF(tipX + 11.8f * s, tipY + 20.9f * s),
+                            new PointF(tipX + 8.2f * s, tipY + 13.5f * s),
+                            new PointF(tipX + 14.5f * s, tipY + 13.1f * s),
+                        };
+                        var shadow = new PointF[arrow.Length];
+                        for (int i = 0; i < arrow.Length; i++)
+                            shadow[i] = new PointF(arrow[i].X + 1.0f * s, arrow[i].Y + 1.6f * s);
+                        using (var sb = new SolidBrush(Color.FromArgb(88, 0, 0, 0)))
+                            g.FillPolygon(sb, shadow);
+                        using (var grad = new LinearGradientBrush(
+                            new PointF(tipX, tipY),
+                            new PointF(tipX + 15f * s, tipY + 23f * s),
+                            AccentHi, Accent))
+                            g.FillPolygon(grad, arrow);
+                        using (var outline = new Pen(Color.FromArgb(250, 255, 255, 255), Math.Max(1.4f, 1.6f * s)))
+                        {
+                            outline.LineJoin = LineJoin.Round;
+                            g.DrawPolygon(outline, arrow);
+                        }
+                    }
+                    IntPtr hIcon = bmp.GetHicon();
+                    try
+                    {
+                        Native.ICONINFO ii;
+                        if (Native.GetIconInfo(hIcon, out ii))
+                        {
+                            try
+                            {
+                                ii.fIcon = false;
+                                ii.xHotspot = tipX;
+                                ii.yHotspot = tipY;
+                                hCursor = Native.CreateIconIndirect(ref ii);
+                            }
+                            finally
+                            {
+                                if (ii.hbmMask != IntPtr.Zero) Native.DeleteObject(ii.hbmMask);
+                                if (ii.hbmColor != IntPtr.Zero) Native.DeleteObject(ii.hbmColor);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Native.DestroyIcon(hIcon);
+                    }
+                }
+                if (hCursor == IntPtr.Zero) return;
+                uint[] ids = new uint[] { Native.OCR_NORMAL, Native.OCR_IBEAM, Native.OCR_HAND };
+                bool anyApplied = false;
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    IntPtr dup = Native.CopyIcon(hCursor);
+                    if (dup == IntPtr.Zero) continue;
+                    if (Native.SetSystemCursor(dup, ids[i])) anyApplied = true;
+                    else Native.DestroyIcon(dup);
+                }
+                if (anyApplied) customCursorActive = true;
+            }
+            catch (Exception) { }
+            finally
+            {
+                if (hCursor != IntPtr.Zero) Native.DestroyIcon(hCursor);
+            }
+        }
+
+        /** Reload the user's native Windows cursor scheme (idempotent & crash-safe). */
+        public static void RestoreSystemCursor(bool force)
+        {
+            if (!force && !customCursorActive) return;
+            try { Native.SystemParametersInfo(Native.SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch (Exception) { }
+            customCursorActive = false;
         }
 
         public static void Status(string newStatus)
@@ -620,6 +726,7 @@ namespace DshComputerUse
             {
                 if (!visible || !petMode) { HideCore(); return; }
                 HideMark();
+                RestoreSystemCursor(false);
                 CloseInput(false);
                 foreach (var g in glows) g.Close();
                 glows.Clear();
@@ -635,7 +742,13 @@ namespace DshComputerUse
         public static void SetPaused(bool value)
         {
             if (thread == null) return;
-            Ui(delegate { paused = value; RenderPill(); });
+            Ui(delegate
+            {
+                paused = value;
+                if (paused) { HideMark(); RestoreSystemCursor(false); }
+                else if (visible && clickTargetEnabled && !petFinished) { ApplyCustomCursor(); Native.POINT cp; if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y); }
+                RenderPill();
+            });
         }
 
         public static void SetWaiting(bool value)
@@ -655,6 +768,7 @@ namespace DshComputerUse
         {
             {
                 HideMark();
+                RestoreSystemCursor(false);
                 CloseInput(false);
                 petFinished = false;
                 petWaiting = false;
@@ -676,8 +790,10 @@ namespace DshComputerUse
 
         public static void Shutdown()
         {
+            RestoreSystemCursor(false);
             if (thread == null) return;
             try { Hide(); Ui(delegate { Application.ExitThread(); }); } catch (Exception) { }
+            RestoreSystemCursor(false);
         }
 
         public static bool ShowClickTarget { get { return visible && clickTargetEnabled; } }
@@ -776,14 +892,20 @@ namespace DshComputerUse
                         }
                     }
 
-                    // 2. Post-click delicate ripple ring so exact placement reads cleanly in screenshots.
+                    // 2. Post-click delicate ripple ring + crisp center dot so exact placement
+                    // reads cleanly in screenshots without drawing a duplicate frozen arrow.
                     if (ripple)
                     {
                         float rr = 11.5f * s;
-                        using (var ringHalo = new Pen(Color.FromArgb(140, 255, 255, 255), Math.Max(2.5f, 3.2f * s)))
+                        using (var ringHalo = new Pen(Color.FromArgb(145, 255, 255, 255), Math.Max(2.5f, 3.2f * s)))
                             g.DrawEllipse(ringHalo, cx - rr, cy - rr, rr * 2f, rr * 2f);
-                        using (var ring = new Pen(Color.FromArgb(230, color), Math.Max(1.6f, 2f * s)))
+                        using (var ring = new Pen(Color.FromArgb(235, color), Math.Max(1.6f, 2f * s)))
                             g.DrawEllipse(ring, cx - rr, cy - rr, rr * 2f, rr * 2f);
+                        float dr = 3.2f * s;
+                        using (var dotHalo = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
+                            g.FillEllipse(dotHalo, cx - dr - 1.2f * s, cy - dr - 1.2f * s, (dr + 1.2f * s) * 2f, (dr + 1.2f * s) * 2f);
+                        using (var dot = new SolidBrush(Color.FromArgb(255, color)))
+                            g.FillEllipse(dot, cx - dr, cy - dr, dr * 2f, dr * 2f);
                     }
 
                     // 3. Attached collaborative name-tag pill.
@@ -865,7 +987,8 @@ namespace DshComputerUse
             int estW = (int)((Math.Max(6, labelText.Length) * 11 + 36) * s);
             bool flipX = !mon.IsEmpty && x + estW > mon.Right;
             bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
-            bool drawArrow = capturable;
+            // The live hardware pointer itself is styled via SetSystemCursor (no duplicate frozen arrow).
+            bool drawArrow = false;
 
             bool sameVisual = hasCachedMarkBitmap
                 && Math.Abs(scale - cachedMarkScale) < 0.01f
@@ -906,7 +1029,7 @@ namespace DshComputerUse
         static void SyncRestingCursorOnUi()
         {
             Interlocked.Exchange(ref mouseMovePending, 0);
-            if (!visible || !clickTargetEnabled || petFinished || !markActive || !markIsResting) return;
+            if (!visible || !clickTargetEnabled || petFinished || paused || !markActive || !markIsResting) return;
             PlaceMarkOnUi(latestMouseX, latestMouseY, cursorBadge, Accent, 0, false, false, true);
         }
 
@@ -957,7 +1080,7 @@ namespace DshComputerUse
             else if (button == "right") { color = Color.FromArgb(16, 185, 129); verb = "已右键"; }
             else if (button == "middle") { color = Color.FromArgb(6, 182, 212); verb = "已中键"; }
             else { color = Color.FromArgb(59, 130, 246); verb = "已单击"; }
-            Mark(x, y, verb + " " + coordLabel, color, 4000, true, true);
+            Mark(x, y, verb + " " + coordLabel, color, 900, true, true);
         }
 
         static void HideMark()
@@ -990,10 +1113,15 @@ namespace DshComputerUse
         // pause / resume / stop, from Esc or the pill buttons.
         static void Press(string action)
         {
-            if (action == "stop") { paused = false; petWaiting = false; SkipWaitRequested = true; Program.EmitEvent("stop", "button"); }
+            if (action == "stop") { paused = false; petWaiting = false; SkipWaitRequested = true; RestoreSystemCursor(false); Program.EmitEvent("stop", "button"); }
             else if (action == "skip_wait") { petWaiting = false; SkipWaitRequested = true; Program.EmitEvent("skip_wait", "button"); }
-            else if (action == "pause") { paused = true; Program.EmitEvent("pause", "user"); }
-            else if (action == "resume") { paused = false; pausedByInput = false; Program.EmitEvent("resume", "user"); }
+            else if (action == "pause") { paused = true; HideMark(); RestoreSystemCursor(false); Program.EmitEvent("pause", "user"); }
+            else if (action == "resume")
+            {
+                paused = false; pausedByInput = false;
+                if (visible && clickTargetEnabled && !petFinished) { ApplyCustomCursor(); Native.POINT cp; if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y); }
+                Program.EmitEvent("resume", "user");
+            }
             else if (action == "expand") petExpanded = !petExpanded;
             else if (action == "input") { if (input == null) OpenInput(); else CloseInput(true); return; }
             else if (action == "send") { if (input != null) SubmitInput(input.Box.Text); return; }
@@ -1005,12 +1133,12 @@ namespace DshComputerUse
         {
             beforeInput = Native.GetForegroundWindow();
             // Typing an instruction pauses the agent, so its keys cannot land in the box.
-            if (!paused) { paused = true; pausedByInput = true; Program.EmitEvent("pause", "input"); }
+            if (!paused) { paused = true; pausedByInput = true; HideMark(); RestoreSystemCursor(false); Program.EmitEvent("pause", "input"); }
             bool dark = DarkTheme();
             float px = 1.333f * Scale();
             input = new InputBox(new Font("Microsoft YaHei UI", 10f * px, FontStyle.Regular, GraphicsUnit.Pixel),
                 dark ? Color.FromArgb(52, 51, 49) : Color.White, dark ? Color.FromArgb(244, 243, 241) : Color.FromArgb(31, 30, 29),
-                "告诉 DeepSeek 接下来做什么（Enter 发送，Esc 取消）");
+                "告诉 AI 接下来做什么（Enter 发送，Esc 取消）");
             input.Submitted += SubmitInput;
             input.Cancelled += delegate { CloseInput(true); };
             inputBounds = Rectangle.Empty;
@@ -1041,7 +1169,12 @@ namespace DshComputerUse
             InputHwnd = IntPtr.Zero;
             inputBounds = Rectangle.Empty;
             box.Close();
-            if (pausedByInput) { paused = false; pausedByInput = false; Program.EmitEvent("resume", "input"); }
+            if (pausedByInput)
+            {
+                paused = false; pausedByInput = false;
+                if (visible && clickTargetEnabled && !petFinished) { ApplyCustomCursor(); Native.POINT cp; if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y); }
+                Program.EmitEvent("resume", "input");
+            }
             var target = beforeInput;
             beforeInput = IntPtr.Zero;
             if (restoreFocus && target != IntPtr.Zero && Native.IsWindow(target))
@@ -1055,8 +1188,12 @@ namespace DshComputerUse
         {
             if (markActive && DateTime.UtcNow >= markExpiresAt)
             {
-                if (visible && clickTargetEnabled && !petFinished && hasLastMark)
-                    ShowRestingMarkOnUi(lastMarkX, lastMarkY);
+                if (visible && clickTargetEnabled && !petFinished && !paused)
+                {
+                    Native.POINT cp;
+                    if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y);
+                    else if (hasLastMark) ShowRestingMarkOnUi(lastMarkX, lastMarkY);
+                }
                 else
                     HideMark();
             }
@@ -1065,12 +1202,12 @@ namespace DshComputerUse
                 if (!markActive) timer.Stop();
                 return;
             }
-            if (visible && clickTargetEnabled && !petFinished && !markActive)
+            if (visible && clickTargetEnabled && !petFinished && !paused && !markActive)
             {
                 Native.POINT cp;
                 if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y);
             }
-            else if (visible && clickTargetEnabled && !petFinished && markActive && markIsResting)
+            else if (visible && clickTargetEnabled && !petFinished && !paused && markActive && markIsResting)
             {
                 Native.POINT cp;
                 if (Native.GetCursorPos(out cp) && (Math.Abs(cp.X - lastMarkX) > 2 || Math.Abs(cp.Y - lastMarkY) > 2))
@@ -1262,7 +1399,7 @@ namespace DshComputerUse
             bool isDetailed = petSize == "detailed";
             string hoverTip = ButtonTip(hoveredBtn);
             string title = hoverTip.Length > 0
-                ? (isCompact ? "" : "DeepSeek")
+                ? (isCompact ? "" : "DSH")
                 : petFinished ? "已完成" : (isCompact && label.Length > 12 ? label.Substring(0, 11) + "…" : label);
             string state = hoverTip.Length > 0 ? hoverTip
                 : petFinished ? "" : paused ? (input != null ? "输入指令中…" : "已暂停 · Esc 继续")

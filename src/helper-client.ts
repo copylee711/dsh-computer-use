@@ -156,8 +156,8 @@ export class HelperClient implements HelperLike {
         this.kill()
       }, timeoutMs)
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, child })
-      // Also recover when the card request dies before it can reply.
-      if (cmd === 'window_card') this.cardChildren.add(child)
+      // Also recover card state and system cursor if the helper dies abnormally while active.
+      if (cmd === 'window_card' || cmd === 'overlay_show') this.cardChildren.add(child)
       child.stdin.write(`${JSON.stringify({ ...args, id, cmd })}\n`)
     })
   }

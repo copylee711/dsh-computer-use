@@ -275,3 +275,60 @@ describe('0.14.0: Skip-wait early wakeup and stop-control return to DSH', () => 
     expect(nextRes.text).toMatch(/Cursor at/i)
   })
 })
+
+describe('0.14.1: Repeat UIA invoke physical-click fallback & waitForChange settle', () => {
+  it('upgrades a retried left_click at the same spot from silent UIA invoke to a physical click', async () => {
+    const { computer, calls, makeCall } = makeHarness({ elementFirstClick: true }, cmd => {
+      if (cmd === 'displays') return [DISPLAY]
+      if (cmd === 'foreground' || cmd === 'window_at') return WIN
+      if (cmd === 'windows') return [WIN]
+      if (cmd === 'ui_point_click') return { ok: true, mechanism: 'invoke', role: 'Button', name: '通讯录' }
+      if (cmd === 'click') return { x: 160, y: 184, repeat: 2 }
+      return {}
+    })
+    const first = await computer.run({ action: 'left_click', coordinate: [160, 184] }, makeCall('s-wechat'))
+    expect(first.text).toContain('Invoked Button "通讯录"')
+    expect(calls.filter(c => c.cmd === 'ui_point_click')).toHaveLength(1)
+    expect(calls.filter(c => c.cmd === 'click')).toHaveLength(0)
+
+    // Retrying the same spot within 30s bypasses ui_point_click and executes a real physical click.
+    const second = await computer.run({ action: 'left_click', coordinate: [162, 185] }, makeCall('s-wechat'))
+    expect(second.text).toContain('physical click after prior UIA invoke')
+    expect(calls.filter(c => c.cmd === 'ui_point_click')).toHaveLength(1)
+    expect(calls.filter(c => c.cmd === 'click')).toHaveLength(1)
+  })
+
+  it('passes waitForChange: true for long waits (>=4s) and false/omitted for short waits (<4s)', async () => {
+    const { computer, calls, makeCall } = makeHarness({}, (cmd, args) => {
+      if (cmd === 'displays') return [DISPLAY]
+      if (cmd === 'foreground') return WIN
+      if (cmd === 'windows') return [WIN]
+      if (cmd === 'settle') {
+        return args.waitForChange ? { ms: 4200, stable: true, changed: true } : { ms: 900, stable: true, changed: false }
+      }
+      return {}
+    })
+    const longRes = await computer.run({ action: 'wait', duration: 10 }, makeCall('s-wait-long'))
+    const shortRes = await computer.run({ action: 'wait', duration: 2 }, makeCall('s-wait-short'))
+    const settles = calls.filter(c => c.cmd === 'settle')
+    expect(settles[0]?.args.waitForChange).toBe(true)
+    expect(settles[0]?.args.quietMs).toBe(1100)
+    expect(settles[0]?.args.checkpointMs).toBe(5000)
+    expect(settles[0]?.args.noChangeMaxMs).toBe(8000)
+    expect(longRes.text).toMatch(/screen updated and settled/i)
+    expect(settles[1]?.args.waitForChange).toBeUndefined()
+    expect(shortRes.text).toMatch(/settled early/i)
+  })
+
+  it('reports progress checkpoint when the screen keeps updating during a long wait', async () => {
+    const { computer, makeCall } = makeHarness({}, cmd => {
+      if (cmd === 'displays') return [DISPLAY]
+      if (cmd === 'foreground') return WIN
+      if (cmd === 'windows') return [WIN]
+      if (cmd === 'settle') return { ms: 5400, stable: false, changed: true, checkpoint: true }
+      return {}
+    })
+    const res = await computer.run({ action: 'wait', duration: 25 }, makeCall('s-wait-ckpt'))
+    expect(res.text).toMatch(/progress checkpoint while still changing/i)
+  })
+})

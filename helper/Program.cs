@@ -94,6 +94,7 @@ namespace DshComputerUse
             parser.MaxJsonLength = int.MaxValue;
             Apps.Warm();
             Windows.RecoverCards(false);
+            AppDomain.CurrentDomain.ProcessExit += delegate { Overlay.RestoreSystemCursor(false); };
 
             var hello = new Dictionary<string, object>();
             hello["event"] = "ready"; hello["version"] = Version; hello["pid"] = Process.GetCurrentProcess().Id;
@@ -123,7 +124,7 @@ namespace DshComputerUse
                 Emit(reply);
             }
             }
-            finally { Windows.RecoverCards(true); Overlay.Shutdown(); }
+            finally { Windows.RecoverCards(true); Overlay.Shutdown(); Overlay.RestoreSystemCursor(false); }
             return 0;
         }
 
@@ -198,7 +199,7 @@ namespace DshComputerUse
                 case "clipboard_release": Clip.Release(); return null;
                 case "paste": return Input.Paste(Args.Str(r, "text", ""), Args.Bool(r, "restore", true), Args.Int(r, "waitMs", 250));
                 case "windows": return Windows.List();
-                case "window_recover": Windows.RecoverCards(false); return null;
+                case "window_recover": Windows.RecoverCards(false); Overlay.RestoreSystemCursor(true); return null;
                 case "background": return Windows.Background(Args.Bool(r, "tray", true));
                 case "tray_restore": return Tray.Restore(Args.Str(r, "exe", ""));
                 case "card_opacity": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return null;

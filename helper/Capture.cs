@@ -111,17 +111,27 @@ namespace DshComputerUse
          * Wait until the screen stops changing: at least minMs, then until two
          * consecutive samples (quietMs apart in total) differ in under 0.2% of
          * the sampled pixels, or maxMs passes (videos, spinners).
+         * When waitForChange is true (explicit multi-second waits for async replies),
+         * never exit early until the screen actually updates relative to t=0, then
+         * settle cleanly as soon as the burst finishes (or user skips wait).
          */
         public static Dictionary<string, object> Settle(Dictionary<string, object> r)
         {
             int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
             int minMs = Args.Int(r, "minMs", 300), maxMs = Args.Int(r, "maxMs", 2500), interval = Args.Int(r, "intervalMs", 120), quietMs = Args.Int(r, "quietMs", 240);
+            bool waitForChange = Args.Bool(r, "waitForChange", false);
+            int checkpointMs = Args.Int(r, "checkpointMs", 0);
+            int noChangeMaxMs = Args.Int(r, "noChangeMaxMs", 0);
             if (w <= 0 || h <= 0) throw new Exception("invalid settle rect");
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            byte[] prev = Sample(x, y, w, h);
+            byte[] initial = Sample(x, y, w, h);
+            byte[] prev = initial;
             long quietSince = -1;
+            long firstChangeAt = -1;
             bool stable = false;
             bool skipped = false;
+            bool sawChange = false;
+            bool checkpoint = false;
             while (true)
             {
                 if (Overlay.SkipWaitRequested) { skipped = true; break; }
@@ -129,15 +139,36 @@ namespace DshComputerUse
                 if (Overlay.SkipWaitRequested) { skipped = true; break; }
                 byte[] cur = Sample(x, y, w, h);
                 long now = watch.ElapsedMilliseconds;
-                if (Changed(prev, cur) < 0.002) { if (quietSince < 0) quietSince = now - interval; }
+                bool stepDiff = Changed(prev, cur) >= 0.002;
+                if (stepDiff || (!sawChange && Changed(initial, cur) >= 0.002))
+                {
+                    if (!sawChange) { sawChange = true; firstChangeAt = now; }
+                }
+                if (!stepDiff) { if (quietSince < 0) quietSince = now - interval; }
                 else quietSince = -1;
                 prev = cur;
-                if (now >= minMs && quietSince >= 0 && now - quietSince >= quietMs) { stable = true; break; }
+                if (now >= minMs && quietSince >= 0 && now - quietSince >= quietMs && (!waitForChange || sawChange))
+                {
+                    stable = true;
+                    break;
+                }
+                if (sawChange && checkpointMs > 0 && firstChangeAt >= 0 && now - firstChangeAt >= checkpointMs)
+                {
+                    checkpoint = true;
+                    break;
+                }
+                if (waitForChange && !sawChange && noChangeMaxMs > 0 && now >= noChangeMaxMs)
+                {
+                    checkpoint = true;
+                    break;
+                }
                 if (now >= maxMs) break;
             }
             var d = new Dictionary<string, object>();
             d["ms"] = (int)watch.ElapsedMilliseconds;
             d["stable"] = stable;
+            d["changed"] = sawChange;
+            if (checkpoint) d["checkpoint"] = true;
             if (skipped) d["skipped"] = true;
             return d;
         }

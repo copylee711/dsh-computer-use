@@ -221,8 +221,8 @@ export class Computer {
   private heldButton = false
   /** Dimensions of the latest full-display screenshot shown to the model (keeps coordinate conversion exact across detail modes). */
   private lastShot: { displayKey: string; size: Size } | undefined
-  /** Recent click locations (fallback repeat counter when helper does not report repeat). */
-  private readonly clickHistory: Array<{ x: number; y: number; at: number }> = []
+  /** Recent click locations (repeat counter + auto physical-click fallback if a UIA invoke had no effect). */
+  private readonly clickHistory: Array<{ x: number; y: number; at: number; via?: 'uia' | 'physical' }> = []
   /** The agent that last wrote the clipboard; when it goes idle the user's clipboard comes back. */
   clipboardAgent: CancellableAgent | undefined
   /** Single-machine desktop control lease preventing concurrent sessions from colliding. */
@@ -429,20 +429,34 @@ export class Computer {
     return shot ?? 'unchanged'
   }
 
-  /** Record a physical click position and return how many times this spot (±24 px) was clicked in the last 2 minutes. */
-  private noteClick(point: Point | undefined, helperRepeat?: number): number {
+  /** Record a click position and return how many times this spot (±24 px) was clicked in the last 2 minutes. */
+  private noteClick(point: Point | undefined, helperRepeat?: number, via: 'uia' | 'physical' = 'physical'): number {
     const now = Date.now()
     while (this.clickHistory.length > 0 && now - this.clickHistory[0]!.at > REPEAT_WINDOW_MS) {
       this.clickHistory.shift()
     }
     let local = 0
     if (point) {
-      this.clickHistory.push({ x: point.x, y: point.y, at: now })
+      this.clickHistory.push({ x: point.x, y: point.y, at: now, via })
       for (const entry of this.clickHistory) {
         if (Math.abs(entry.x - point.x) <= REPEAT_RADIUS_PX && Math.abs(entry.y - point.y) <= REPEAT_RADIUS_PX) local++
       }
     }
     return typeof helperRepeat === 'number' && Number.isFinite(helperRepeat) && helperRepeat > 0 ? helperRepeat : local
+  }
+
+  /** Whether this spot (±24 px) was already clicked via background UIA invoke recently (so a retry should use a real physical click). */
+  private hadRecentUiaClickAt(point: Point | undefined, windowMs = 30_000): boolean {
+    if (!point) return false
+    const now = Date.now()
+    for (let i = this.clickHistory.length - 1; i >= 0; i--) {
+      const entry = this.clickHistory[i]!
+      if (now - entry.at > windowMs) break
+      if (Math.abs(entry.x - point.x) <= REPEAT_RADIUS_PX && Math.abs(entry.y - point.y) <= REPEAT_RADIUS_PX) {
+        return entry.via === 'uia'
+      }
+    }
+    return false
   }
 
   // ---------------------------------------------------------------- state
@@ -467,8 +481,8 @@ export class Computer {
     if (result?.focused) await sleep(80)
   }
 
-  /** Wait at most `maxMs`, returning once the screen has been still for ~0.8 s or the user clicks "跳过等待". */
-  async waitForQuiet(maxMs: number, signal: AbortSignal, wait?: WaitHandle): Promise<{ ms: number; skipped: boolean }> {
+  /** Wait at most `maxMs`, returning once the screen settles (for waits ≥ 4s, waits for a real visual update first and emits progress checkpoints if still changing so AI can act early or wait again). */
+  async waitForQuiet(maxMs: number, signal: AbortSignal, wait?: WaitHandle): Promise<{ ms: number; skipped: boolean; changed?: boolean; checkpoint?: boolean }> {
     const started = Date.now()
     const waitSignal = wait?.signal ?? signal
     const checkAfter = (): { ms: number; skipped: boolean } | undefined => {
@@ -487,9 +501,11 @@ export class Computer {
       return early ?? { ms: maxMs, skipped: false }
     }
     const display = await this.display()
-    const settlePromise = this.helper.call<{ ms: number; skipped?: boolean } | null>('settle', {
+    const waitForChange = maxMs >= 4000
+    const settlePromise = this.helper.call<{ ms: number; skipped?: boolean; changed?: boolean; checkpoint?: boolean } | null>('settle', {
       x: display.x, y: display.y, width: display.width, height: display.height,
-      minMs: 300, maxMs, quietMs: 800,
+      minMs: 300, maxMs, quietMs: waitForChange ? 1100 : 800,
+      ...(waitForChange ? { waitForChange: true, checkpointMs: 5000, noChangeMaxMs: Math.min(maxMs, 8000) } : {}),
     }, maxMs + 10_000).catch(() => null)
     const abortPromise = new Promise<'aborted'>(resolve => {
       if (waitSignal.aborted) { resolve('aborted'); return }
@@ -513,7 +529,14 @@ export class Computer {
     }
     const earlyEnd = checkAfter()
     if (earlyEnd) return earlyEnd
-    return { ms: Date.now() - started, skipped: false }
+    const changed = raced !== 'aborted' && raced !== null ? raced.changed : undefined
+    const checkpoint = raced !== 'aborted' && raced !== null ? raced.checkpoint : undefined
+    return {
+      ms: Date.now() - started,
+      skipped: false,
+      ...(changed !== undefined ? { changed } : {}),
+      ...(checkpoint !== undefined ? { checkpoint } : {}),
+    }
   }
 
   /** Wait until the screen stops changing (bounded), instead of a fixed delay. */
@@ -1116,6 +1139,18 @@ export class Computer {
           if (res.skipped) {
             return { text: `Wait skipped early by the user after ${(res.ms / 1000).toFixed(1)}s — inspect the new screenshot and continue now.` }
           }
+          if (res.checkpoint === true && res.changed === true) {
+            return { text: `Waited ${(res.ms / 1000).toFixed(1)}s (screen updated — progress checkpoint while still changing; act now if ready, or wait again if still loading).` }
+          }
+          if (res.checkpoint === true && res.changed === false) {
+            return { text: `Waited ${(res.ms / 1000).toFixed(1)}s (no major visual change yet — check the screenshot; act if already ready, or wait again).` }
+          }
+          if (res.changed === true && res.ms < seconds * 1000 - 200) {
+            return { text: `Waited ${(res.ms / 1000).toFixed(1)}s (screen updated and settled).` }
+          }
+          if (res.changed === false && seconds >= 4) {
+            return { text: `Waited ${seconds}s (no major visual change detected).` }
+          }
           return { text: res.ms < seconds * 1000 - 200 ? `Waited ${(res.ms / 1000).toFixed(1)}s (the screen settled early).` : `Waited ${seconds}s.` }
         } finally {
           wait?.done()
@@ -1135,16 +1170,23 @@ export class Computer {
         const count = action === 'double_click' ? 2 : action === 'triple_click' ? 3 : 1
         // Anthropic's schema passes click modifiers in `text`.
         const modifiers = parseModifiers(input.modifiers ?? input.text)
-        if (action === 'left_click' && named && modifiers.length === 0) {
+        const retryAfterUia = action === 'left_click' && modifiers.length === 0 && this.hadRecentUiaClickAt(p)
+        if (action === 'left_click' && named && modifiers.length === 0 && !retryAfterUia) {
           const semantic = named.element.role === 'Edit' || named.element.editable ? 'focus' : 'invoke'
-          if (await this.semanticAction(call, named, semantic)) return { text: `${semantic === 'focus' ? 'Focused' : 'Invoked'}${label}.` }
+          if (await this.semanticAction(call, named, semantic)) {
+            this.noteClick(p, undefined, 'uia')
+            return { text: `${semantic === 'focus' ? 'Focused' : 'Invoked'}${label}.` }
+          }
         }
         // Element-first background semantic click for plain coordinate left-clicks:
         // triggers native buttons/checkboxes/tabs without moving the user's real pointer.
         // Uses strict tri-state semantics (performed / not_performed / uncertain): only
         // explicit `ok: false` without `uncertain` falls back to physical click, so a slow
         // Invoke() that opened a modal dialog never double-clicks a submit button.
-        if (action === 'left_click' && !named && p && modifiers.length === 0 && s.elementFirstClick) {
+        // If the model explicitly retries the exact same spot after a prior UIA invoke
+        // (e.g. Qt/WeChat/Electron controls whose InvokePattern is a no-op), automatically
+        // upgrade to a real physical click instead of repeating the silent UIA invoke.
+        if (action === 'left_click' && !named && p && modifiers.length === 0 && s.elementFirstClick && !retryAfterUia) {
           let hit: { ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null = null
           let uncertainReason: string | undefined
           try {
@@ -1156,7 +1198,7 @@ export class Computer {
           }
           if (hit?.ok === true) {
             this.invalidateMarks()
-            const repeat = this.noteClick(p)
+            const repeat = this.noteClick(p, undefined, 'uia')
             const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
             const desc = hit.name ? `${hit.role || 'control'} "${hit.name.slice(0, 40)}"` : (hit.role || 'control')
             return { text: `Invoked ${desc}${label} in background (${hit.mechanism || 'uia'}).${repeatHint}` }
@@ -1184,9 +1226,10 @@ export class Computer {
           ...(s.restorePointer ? { restorePointer: true } : {}),
         })
         const clickedAt = p ?? (typeof clickRes?.x === 'number' && typeof clickRes?.y === 'number' ? { x: clickRes.x, y: clickRes.y } : undefined)
-        const repeat = this.noteClick(clickedAt, clickRes?.repeat)
+        const repeat = this.noteClick(clickedAt, clickRes?.repeat, 'physical')
         const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
-        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${repeatHint}` }
+        const fallbackNote = retryAfterUia ? ' (physical click after prior UIA invoke at same spot)' : ''
+        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${fallbackNote}${repeatHint}` }
       }
       case 'left_click_drag': {
         const from = await this.point(input.start_coordinate, 'start_coordinate')

@@ -112,6 +112,10 @@ export const ACTIONS = [
 ] as const
 export type Action = typeof ACTIONS[number]
 export type UiSemanticOperation = 'invoke' | 'focus' | 'set_checked' | 'expand' | 'collapse' | 'select' | 'set_value'
+export type ActionFeedback = 'auto' | 'state' | 'diff' | 'screenshot' | 'none'
+
+/** Controls whose labels indicate non-idempotent/destructive actions: never auto-retry via physical click after UIA invoke. */
+const NON_IDEMPOTENT_CONTROL = /\b(submit|delete|remove|pay|checkout|purchase|send|confirm|transfer|order)\b|提交|删除|移除|支付|付款|下单|转账|确认删除|清空|发送/i
 
 export interface ActionInput {
   action: Action
@@ -141,6 +145,8 @@ export interface ActionInput {
   detail?: ScreenshotDetail
   /** type: select all (Ctrl+A) before entering replacement text. */
   replace?: boolean
+  /** Post-action feedback mode: 'auto' skips screenshots for verified deterministic ui_action, 'state'/'none' skips screenshot, 'diff' returns UIA delta, 'screenshot' forces visual capture. */
+  feedback?: ActionFeedback
 }
 
 /** Actions that change something on screen and deserve a fresh screenshot. */
@@ -155,6 +161,8 @@ export interface ActionOutcome {
   image?: Shot | 'unchanged'
   /** The action was not performed because the user took over the keyboard. */
   skipped?: boolean
+  /** True when a deterministic UIA Control Pattern read back and verified the desired post-state. */
+  verified?: boolean
 }
 
 export interface ClickResult {
@@ -221,8 +229,10 @@ export class Computer {
   private heldButton = false
   /** Dimensions of the latest full-display screenshot shown to the model (keeps coordinate conversion exact across detail modes). */
   private lastShot: { displayKey: string; size: Size } | undefined
-  /** Recent click locations (repeat counter + auto physical-click fallback if a UIA invoke had no effect). */
-  private readonly clickHistory: Array<{ x: number; y: number; at: number; via?: 'uia' | 'physical' }> = []
+  /** Recent click locations (repeat counter + scoped auto physical-click fallback if a UIA invoke had no effect). */
+  private readonly clickHistory: Array<{ x: number; y: number; at: number; via?: 'uia' | 'physical'; session?: string; hwnd?: number; name?: string }> = []
+  /** Rolling per-phase timing samples (settle + screenshot) for diagnostics & performance profiling. */
+  private readonly phaseSamples: Array<{ settleMs: number; shotMs: number }> = []
   /** The agent that last wrote the clipboard; when it goes idle the user's clipboard comes back. */
   clipboardAgent: CancellableAgent | undefined
   /** Single-machine desktop control lease preventing concurrent sessions from colliding. */
@@ -430,14 +440,27 @@ export class Computer {
   }
 
   /** Record a click position and return how many times this spot (±24 px) was clicked in the last 2 minutes. */
-  private noteClick(point: Point | undefined, helperRepeat?: number, via: 'uia' | 'physical' = 'physical'): number {
+  private noteClick(
+    point: Point | undefined,
+    helperRepeat?: number,
+    via: 'uia' | 'physical' = 'physical',
+    meta?: { session?: string; hwnd?: number; name?: string },
+  ): number {
     const now = Date.now()
     while (this.clickHistory.length > 0 && now - this.clickHistory[0]!.at > REPEAT_WINDOW_MS) {
       this.clickHistory.shift()
     }
     let local = 0
     if (point) {
-      this.clickHistory.push({ x: point.x, y: point.y, at: now, via })
+      this.clickHistory.push({
+        x: point.x,
+        y: point.y,
+        at: now,
+        via,
+        ...(meta?.session ? { session: meta.session } : {}),
+        ...(meta?.hwnd !== undefined ? { hwnd: meta.hwnd } : {}),
+        ...(meta?.name ? { name: meta.name } : {}),
+      })
       for (const entry of this.clickHistory) {
         if (Math.abs(entry.x - point.x) <= REPEAT_RADIUS_PX && Math.abs(entry.y - point.y) <= REPEAT_RADIUS_PX) local++
       }
@@ -445,18 +468,35 @@ export class Computer {
     return typeof helperRepeat === 'number' && Number.isFinite(helperRepeat) && helperRepeat > 0 ? helperRepeat : local
   }
 
-  /** Whether this spot (±24 px) was already clicked via background UIA invoke recently (so a retry should use a real physical click). */
-  private hadRecentUiaClickAt(point: Point | undefined, windowMs = 30_000): boolean {
+  /**
+   * Whether this spot (±24 px) in the same session & window was recently invoked via UIA
+   * (and is NOT a non-idempotent submit/delete/pay button), so a retry upgrades to physical click.
+   */
+  private hadRecentUiaClickAt(point: Point | undefined, session?: string, hwnd?: number, windowMs = 30_000): boolean {
     if (!point) return false
     const now = Date.now()
     for (let i = this.clickHistory.length - 1; i >= 0; i--) {
       const entry = this.clickHistory[i]!
       if (now - entry.at > windowMs) break
+      if (session && entry.session && entry.session !== session) continue
+      if (hwnd !== undefined && entry.hwnd !== undefined && entry.hwnd !== hwnd) continue
       if (Math.abs(entry.x - point.x) <= REPEAT_RADIUS_PX && Math.abs(entry.y - point.y) <= REPEAT_RADIUS_PX) {
-        return entry.via === 'uia'
+        if (entry.via !== 'uia') return false
+        if (entry.name && NON_IDEMPOTENT_CONTROL.test(entry.name)) return false
+        return true
       }
     }
     return false
+  }
+
+  /** Rolling average settle/screenshot phase timings for diagnostics. */
+  timingSummary(): { samples: number; avgSettleMs: number; avgShotMs: number } {
+    const n = this.phaseSamples.length
+    if (n === 0) return { samples: 0, avgSettleMs: 0, avgShotMs: 0 }
+    let settleSum = 0
+    let shotSum = 0
+    for (const s of this.phaseSamples) { settleSum += s.settleMs; shotSum += s.shotMs }
+    return { samples: n, avgSettleMs: Math.round(settleSum / n), avgShotMs: Math.round(shotSum / n) }
   }
 
   // ---------------------------------------------------------------- state
@@ -481,6 +521,22 @@ export class Computer {
     if (result?.focused) await sleep(80)
   }
 
+  /** Prefer sampling the visible foreground target window (clamped to current display) so taskbar/side-app animations never disrupt settle detection. */
+  private async settleRect(): Promise<{ x: number; y: number; width: number; height: number }> {
+    const display = await this.display()
+    const fg = await this.foreground().catch(() => undefined)
+    if (fg && !isHostWindow(fg) && !isTransientShell(fg) && !fg.minimized && fg.width >= 120 && fg.height >= 80) {
+      const x1 = Math.max(display.x, fg.x)
+      const y1 = Math.max(display.y, fg.y)
+      const x2 = Math.min(display.x + display.width, fg.x + fg.width)
+      const y2 = Math.min(display.y + display.height, fg.y + fg.height)
+      if (x2 - x1 >= 120 && y2 - y1 >= 80) {
+        return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+      }
+    }
+    return { x: display.x, y: display.y, width: display.width, height: display.height }
+  }
+
   /** Wait at most `maxMs`, returning once the screen settles (for waits ≥ 4s, waits for a real visual update first and emits progress checkpoints if still changing so AI can act early or wait again). */
   async waitForQuiet(maxMs: number, signal: AbortSignal, wait?: WaitHandle): Promise<{ ms: number; skipped: boolean; changed?: boolean; checkpoint?: boolean }> {
     const started = Date.now()
@@ -500,10 +556,10 @@ export class Computer {
       const early = checkAfter()
       return early ?? { ms: maxMs, skipped: false }
     }
-    const display = await this.display()
+    const rect = await this.settleRect()
     const waitForChange = maxMs >= 4000
     const settlePromise = this.helper.call<{ ms: number; skipped?: boolean; changed?: boolean; checkpoint?: boolean } | null>('settle', {
-      x: display.x, y: display.y, width: display.width, height: display.height,
+      x: rect.x, y: rect.y, width: rect.width, height: rect.height,
       minMs: 300, maxMs, quietMs: waitForChange ? 800 : 600,
       ...(waitForChange ? { waitForChange: true, checkpointMs: 3500, noChangeMaxMs: Math.min(maxMs, 4000) } : {}),
     }, maxMs + 10_000).catch(() => null)
@@ -542,9 +598,9 @@ export class Computer {
   /** Wait until the screen stops changing (bounded), instead of a fixed delay. */
   async settle(signal: AbortSignal): Promise<void> {
     const s = this.settings()
-    const display = await this.display()
+    const rect = await this.settleRect()
     const result = await this.helper.call<{ ms: number } | null>('settle', {
-      x: display.x, y: display.y, width: display.width, height: display.height,
+      x: rect.x, y: rect.y, width: rect.width, height: rect.height,
       minMs: s.settleMs, maxMs: Math.max(s.settleMs, MAX_SETTLE_MS),
     }, 15_000).catch(() => null)
     if (result === null) await sleep(s.settleMs, undefined, { signal })
@@ -762,8 +818,8 @@ export class Computer {
   }
 
   /** Targeted C#-side UIA lookup; returns undefined if helper does not support `ui_find`. */
-  async findElements(options: { hwnd?: number; automationId?: string; role?: string; name?: string; query?: string; maxMatches?: number }): Promise<(Partial<WindowInfo> & { elements: UiElement[] }) | undefined> {
-    const res = await this.helper.call<(Partial<WindowInfo> & { elements?: UiElement[] }) | null>('ui_find', {
+  async findElements(options: { hwnd?: number; automationId?: string; role?: string; name?: string; query?: string; maxMatches?: number }): Promise<(Partial<WindowInfo> & { elements: UiElement[]; truncated?: boolean }) | undefined> {
+    const res = await this.helper.call<(Partial<WindowInfo> & { elements?: UiElement[]; truncated?: boolean }) | null>('ui_find', {
       ...(options.hwnd === undefined ? {} : { hwnd: options.hwnd }),
       ...(options.automationId ? { automationId: options.automationId } : {}),
       ...(options.role ? { role: options.role } : {}),
@@ -772,27 +828,55 @@ export class Computer {
       maxMatches: options.maxMatches ?? 24,
     }, 6_000).catch(() => null)
     if (!res || !Array.isArray(res.elements)) return undefined
-    return { ...res, elements: res.elements }
+    return { ...res, elements: res.elements, ...(res.truncated !== undefined ? { truncated: res.truncated } : {}) }
   }
 
   /**
-   * Look for a named control via fast C#-side targeted UIA query when possible,
-   * then full window UIA, then popups, and finally built-in Windows OCR when
-   * the UIA tree is empty or sparse (<= 20 controls).
+   * Look for a named control via tiered C#-side targeted UIA lookup:
+   * 1. Exact AutomationId native PropertyCondition
+   * 2. Exact Name (+ optional Role) native PropertyCondition
+   * 3. Role + fuzzy query (accepting unique results only when not truncated)
+   * 4. Full window UIA -> popup UIA -> Windows OCR fallback.
    */
   private async find(target: string, hwnd?: number): Promise<ReturnType<typeof matchTarget>> {
     const parsed = parseTarget(target)
-    if (parsed.automationId || parsed.role) {
+    // Tier 1: Exact AutomationId
+    if (parsed.automationId) {
       const fast = await this.findElements({
         ...(hwnd === undefined ? {} : { hwnd }),
-        ...(parsed.automationId ? { automationId: parsed.automationId } : {}),
+        automationId: parsed.automationId,
         ...(parsed.role ? { role: parsed.role } : {}),
-        ...(parsed.name && !parsed.automationId ? { query: parsed.name } : {}),
         maxMatches: 24,
       })
-      if (fast && fast.elements.length > 0) {
+      if (fast && fast.elements.length > 0 && !fast.truncated) {
         const fastMatch = matchTarget(fast.elements, target)
         if (fastMatch.kind !== 'missing') return fastMatch
+      }
+    }
+    // Tier 2: Exact Name (+ optional Role) via native UIA NameProperty predicate
+    if (parsed.name && !parsed.automationId) {
+      const exact = await this.findElements({
+        ...(hwnd === undefined ? {} : { hwnd }),
+        name: parsed.name,
+        ...(parsed.role ? { role: parsed.role } : {}),
+        maxMatches: 24,
+      })
+      if (exact && exact.elements.length > 0 && !exact.truncated) {
+        const exactMatch = matchTarget(exact.elements, target)
+        if (exactMatch.kind !== 'missing') return exactMatch
+      }
+    }
+    // Tier 3: Role + fuzzy query when exact match did not hit (e.g. shortcut suffix "保存 (Ctrl+S)")
+    if (parsed.role && !parsed.automationId) {
+      const fuzzy = await this.findElements({
+        ...(hwnd === undefined ? {} : { hwnd }),
+        role: parsed.role,
+        ...(parsed.name ? { query: parsed.name } : {}),
+        maxMatches: 24,
+      })
+      if (fuzzy && fuzzy.elements.length > 0 && !fuzzy.truncated) {
+        const fuzzyMatch = matchTarget(fuzzy.elements, target)
+        if (fuzzyMatch.kind !== 'missing') return fuzzyMatch
       }
     }
     const inWindow = await this.elements('window', hwnd).catch(() => [])
@@ -1171,11 +1255,12 @@ export class Computer {
         const count = action === 'double_click' ? 2 : action === 'triple_click' ? 3 : 1
         // Anthropic's schema passes click modifiers in `text`.
         const modifiers = parseModifiers(input.modifiers ?? input.text)
-        const retryAfterUia = action === 'left_click' && modifiers.length === 0 && this.hadRecentUiaClickAt(p)
+        const clickHwnd = named?.window.hwnd ?? hitWin?.hwnd
+        const retryAfterUia = action === 'left_click' && modifiers.length === 0 && this.hadRecentUiaClickAt(p, call.session, clickHwnd)
         if (action === 'left_click' && named && modifiers.length === 0 && !retryAfterUia) {
           const semantic = named.element.role === 'Edit' || named.element.editable ? 'focus' : 'invoke'
           if (await this.semanticAction(call, named, semantic)) {
-            this.noteClick(p, undefined, 'uia')
+            this.noteClick(p, undefined, 'uia', { session: call.session, hwnd: named.window.hwnd, name: named.element.name })
             return { text: `${semantic === 'focus' ? 'Focused' : 'Invoked'}${label}.` }
           }
         }
@@ -1184,9 +1269,9 @@ export class Computer {
         // Uses strict tri-state semantics (performed / not_performed / uncertain): only
         // explicit `ok: false` without `uncertain` falls back to physical click, so a slow
         // Invoke() that opened a modal dialog never double-clicks a submit button.
-        // If the model explicitly retries the exact same spot after a prior UIA invoke
-        // (e.g. Qt/WeChat/Electron controls whose InvokePattern is a no-op), automatically
-        // upgrade to a real physical click instead of repeating the silent UIA invoke.
+        // If the model explicitly retries the exact same spot in the same session/window
+        // after a prior UIA invoke (e.g. Qt/WeChat/Electron controls whose InvokePattern is
+        // a no-op — excluding destructive/submit buttons), upgrade to a real physical click.
         if (action === 'left_click' && !named && p && modifiers.length === 0 && s.elementFirstClick && !retryAfterUia) {
           let hit: { ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null = null
           let uncertainReason: string | undefined
@@ -1199,7 +1284,7 @@ export class Computer {
           }
           if (hit?.ok === true) {
             this.invalidateMarks()
-            const repeat = this.noteClick(p, undefined, 'uia')
+            const repeat = this.noteClick(p, undefined, 'uia', { session: call.session, ...(hitWin ? { hwnd: hitWin.hwnd } : {}), ...(hit.name ? { name: hit.name } : {}) })
             const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
             const desc = hit.name ? `${hit.role || 'control'} "${hit.name.slice(0, 40)}"` : (hit.role || 'control')
             return { text: `Invoked ${desc}${label} in background (${hit.mechanism || 'uia'}).${repeatHint}` }
@@ -1227,7 +1312,7 @@ export class Computer {
           ...(s.restorePointer ? { restorePointer: true } : {}),
         })
         const clickedAt = p ?? (typeof clickRes?.x === 'number' && typeof clickRes?.y === 'number' ? { x: clickRes.x, y: clickRes.y } : undefined)
-        const repeat = this.noteClick(clickedAt, clickRes?.repeat, 'physical')
+        const repeat = this.noteClick(clickedAt, clickRes?.repeat, 'physical', { session: call.session, ...(clickHwnd !== undefined ? { hwnd: clickHwnd } : {}) })
         const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
         const fallbackNote = retryAfterUia ? ' (physical click after prior UIA invoke at same spot)' : ''
         return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${fallbackNote}${repeatHint}` }
@@ -1323,7 +1408,16 @@ export class Computer {
         }
         const desiredChecked = input.checked !== false
         const desiredValue = input.value ?? input.text ?? ''
-        const res = await this.helper.call<{ performed?: boolean; changed?: boolean; checked?: boolean } | null>('act', {
+        const res = await this.helper.call<{
+          performed?: boolean
+          changed?: boolean
+          checked?: boolean
+          toggleState?: string
+          state?: string
+          selected?: boolean
+          verified?: boolean
+          actualLength?: number
+        } | null>('act', {
           hwnd: window.hwnd,
           pid: window.pid,
           ...point,
@@ -1336,19 +1430,25 @@ export class Computer {
           throw new Error(`UI Automation could not perform "${op}" on ${element.role} "${element.name.slice(0, 50)}" (control may not support this pattern).`)
         }
         const desc = `${element.role} "${element.name.slice(0, 50)}"`
+        const verified = res.verified === true
         if (op === 'set_checked') {
-          return { text: `${res.changed === false ? 'Already' : 'Set'} ${desiredChecked ? 'checked' : 'unchecked'} on ${desc}.` }
+          const actualState = res.toggleState ?? (res.checked === true ? 'On' : res.checked === false ? 'Off' : desiredChecked ? 'On' : 'Off')
+          const suffix = res.verified === false ? ` (unverified: actual state is ${actualState})` : ''
+          return { text: `${res.changed === false ? 'Already' : 'Set'} ${desiredChecked ? 'checked' : 'unchecked'} on ${desc}.${suffix}`, verified }
         }
         if (op === 'expand' || op === 'collapse') {
-          return { text: `${res.changed === false ? 'Already ' : ''}${op === 'expand' ? 'Expanded' : 'Collapsed'} ${desc}.` }
+          const suffix = res.verified === false ? ` (unverified: actual state is ${res.state ?? 'unknown'})` : ''
+          return { text: `${res.changed === false ? 'Already ' : ''}${op === 'expand' ? 'Expanded' : 'Collapsed'} ${desc}.${suffix}`, verified }
         }
         if (op === 'select') {
-          return { text: `${res.changed === false ? 'Already selected' : 'Selected'} ${desc}.` }
+          const suffix = res.verified === false ? ' (unverified: control did not report IsSelected=true)' : ''
+          return { text: `${res.changed === false ? 'Already selected' : 'Selected'} ${desc}.${suffix}`, verified }
         }
         if (op === 'set_value') {
-          return { text: `Set value (${desiredValue.length} chars) on ${desc} via UIA ValuePattern.` }
+          const suffix = res.verified === false ? ` (unverified: read back ${res.actualLength ?? 0} chars)` : ''
+          return { text: `Set value (${desiredValue.length} chars) on ${desc} via UIA ValuePattern.${suffix}`, verified }
         }
-        return { text: `${op === 'focus' ? 'Focused' : 'Invoked'} ${desc}.` }
+        return { text: `${op === 'focus' ? 'Focused' : 'Invoked'} ${desc}.`, ...(op === 'focus' ? { verified: true } : {}) }
       }
       default:
         throw new Error(`Unknown action: ${String(action)}`)
@@ -1418,13 +1518,20 @@ export class Computer {
    * (vision models only). A wait already waited, so it is captured at once:
    * "wait, then look" should be one step, not two.
    */
-  async after(inputs: readonly ActionInput[], call: CallContext, detail?: ScreenshotDetail): Promise<Shot | 'unchanged' | undefined> {
+  async after(inputs: readonly ActionInput[], call: CallContext, detail?: ScreenshotDetail, forceScreenshot = false): Promise<Shot | 'unchanged' | undefined> {
     const s = this.settings()
-    if (!s.autoScreenshot || !call.vision) return undefined
+    if ((!s.autoScreenshot && !forceScreenshot) || !call.vision) return undefined
     const mutating = inputs.some(input => MUTATING.has(input.action))
-    if (!mutating && !inputs.some(input => input.action === 'wait')) return undefined
+    if (!forceScreenshot && !mutating && !inputs.some(input => input.action === 'wait')) return undefined
+    const t0 = Date.now()
     if (mutating) await this.settle(call.signal)
-    return this.freshShot(detail ?? inputs.at(-1)?.detail)
+    const settleMs = Date.now() - t0
+    const t1 = Date.now()
+    const shot = await this.freshShot(detail ?? inputs.at(-1)?.detail)
+    const shotMs = Date.now() - t1
+    this.phaseSamples.push({ settleMs, shotMs })
+    if (this.phaseSamples.length > 40) this.phaseSamples.shift()
+    return shot
   }
 
   // ------------------------------------------------------------- windows

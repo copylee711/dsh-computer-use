@@ -389,11 +389,14 @@ namespace DshComputerUse
         public static volatile bool SkipWaitRequested;
         static volatile bool clickTargetEnabled = true;
         static volatile bool customCursorActive;
+        static volatile bool disabledMouseVanish;
         static string cursorBadge = "DSH";
         static LayeredForm markForm;
         static DateTime markExpiresAt = DateTime.MinValue;
         static bool markActive;
         static bool markIsResting;
+        static LayeredForm clickRippleForm;
+        static DateTime clickRippleExpiresAt = DateTime.MinValue;
         static float cachedMarkScale;
         static bool cachedMarkFlipX, cachedMarkFlipY, cachedMarkRipple, cachedMarkArrow;
         static string cachedMarkText = "";
@@ -402,7 +405,6 @@ namespace DshComputerUse
         static bool hasCachedMarkBitmap;
         static volatile int latestMouseX, latestMouseY;
         static int mouseMovePending;
-        static int lastMouseMoveTick = int.MinValue / 2;
         static int lastTyping = int.MinValue / 2;
         static int lastEmit;
         static readonly object RectLock = new object();
@@ -656,14 +658,39 @@ namespace DshComputerUse
                             g.DrawPolygon(outline, arrow);
                         }
                     }
-                    // Build a clean 32-bit ARGB cursor with an all-zero monochrome AND mask
+                    // Build a clean 32-bit premultiplied ARGB DIB cursor + all-zero monochrome AND mask
                     // so Windows DWM composites it purely on the hardware cursor plane without flicker.
-                    IntPtr hbmColor = bmp.GetHbitmap(Color.FromArgb(0));
-                    IntPtr hbmMask = Native.CreateBitmap(size, size, 1, 1, IntPtr.Zero);
+                    IntPtr hbmColor = IntPtr.Zero;
+                    IntPtr hbmMask = IntPtr.Zero;
                     try
                     {
-                        if (hbmColor != IntPtr.Zero && hbmMask != IntPtr.Zero)
+                        var bmi = new Native.BITMAPINFOHEADER();
+                        bmi.biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
+                        bmi.biWidth = size;
+                        bmi.biHeight = -size; // top-down DIB
+                        bmi.biPlanes = 1;
+                        bmi.biBitCount = 32;
+                        bmi.biCompression = 0; // BI_RGB
+                        IntPtr bits = IntPtr.Zero;
+                        IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+                        try { hbmColor = Native.CreateDIBSection(screenDc, ref bmi, 0, out bits, IntPtr.Zero, 0); }
+                        finally { Native.ReleaseDC(IntPtr.Zero, screenDc); }
+                        hbmMask = Native.CreateBitmap(size, size, 1, 1, IntPtr.Zero);
+                        if (hbmColor != IntPtr.Zero && hbmMask != IntPtr.Zero && bits != IntPtr.Zero)
                         {
+                            var rect = new Rectangle(0, 0, size, size);
+                            BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+                            try
+                            {
+                                int totalBytes = size * size * 4;
+                                byte[] buf = new byte[totalBytes];
+                                for (int row = 0; row < size; row++)
+                                {
+                                    Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)row * data.Stride), buf, row * size * 4, size * 4);
+                                }
+                                Marshal.Copy(buf, 0, bits, totalBytes);
+                            }
+                            finally { bmp.UnlockBits(data); }
                             var ii = new Native.ICONINFO();
                             ii.fIcon = false;
                             ii.xHotspot = tipX;
@@ -680,6 +707,17 @@ namespace DshComputerUse
                     }
                 }
                 if (hCursor == IntPtr.Zero) return;
+                // Disable Windows' "Hide pointer while typing" (SPI_SETMOUSEVANISH) temporarily so
+                // synthetic keyboard typing never makes our hardware cursor vanish for 1-2 seconds.
+                if (!disabledMouseVanish)
+                {
+                    bool vanishOn = false;
+                    if (Native.SystemParametersInfo(Native.SPI_GETMOUSEVANISH, 0, out vanishOn, 0) && vanishOn)
+                    {
+                        if (Native.SystemParametersInfo(Native.SPI_SETMOUSEVANISH, 0, IntPtr.Zero, 0))
+                            disabledMouseVanish = true;
+                    }
+                }
                 uint[] ids = new uint[] { Native.OCR_NORMAL, Native.OCR_IBEAM, Native.OCR_HAND, Native.OCR_APPSTARTING, Native.OCR_WAIT };
                 bool anyApplied = false;
                 for (int i = 0; i < ids.Length; i++)
@@ -698,9 +736,14 @@ namespace DshComputerUse
             }
         }
 
-        /** Reload the user's native Windows cursor scheme (idempotent & crash-safe). */
+        /** Reload the user's native Windows cursor scheme and mouse-vanish setting (idempotent & crash-safe). */
         public static void RestoreSystemCursor(bool force)
         {
+            if (disabledMouseVanish)
+            {
+                try { Native.SystemParametersInfo(Native.SPI_SETMOUSEVANISH, 0, new IntPtr(1), 0); } catch (Exception) { }
+                disabledMouseVanish = false;
+            }
             if (!force && !customCursorActive) return;
             try { Native.SystemParametersInfo(Native.SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch (Exception) { }
             customCursorActive = false;
@@ -1068,7 +1111,7 @@ namespace DshComputerUse
             PlaceMarkOnUi(latestMouseX, latestMouseY, cursorBadge, Accent, 0, false, false, true);
         }
 
-        /** Smooth EaseOutCubic glide (~150ms @ ~60-90Hz) moving both OS cursor and cached badge in lockstep. */
+        /** Smooth true-120Hz EaseOutCubic glide (~140ms) moving OS cursor and cached DSH badge in lockstep. */
         public static void GlideMark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
         {
             int startX, startY;
@@ -1077,22 +1120,34 @@ namespace DshComputerUse
             else if (hasLastMark) { startX = lastMarkX; startY = lastMarkY; }
             else { startX = x; startY = y; }
             double dist = Math.Sqrt((double)(x - startX) * (x - startX) + (double)(y - startY) * (y - startY));
-            if (dist >= 30.0)
+            if (dist >= 24.0)
             {
-                int steps = Math.Max(8, Math.Min(16, (int)(dist / 65.0) + 8));
-                for (int i = 1; i < steps; i++)
+                double durationMs = Math.Max(95.0, Math.Min(190.0, 85.0 + dist * 0.085));
+                bool highRes = false;
+                try
                 {
-                    double t = (double)i / steps;
-                    double ease = 1.0 - Math.Pow(1.0 - t, 3.0); // EaseOutCubic
-                    int ix = startX + (int)Math.Round((x - startX) * ease);
-                    int iy = startY + (int)Math.Round((y - startY) * ease);
-                    try { Native.SetCursorPos(ix, iy); } catch (Exception) { }
-                    Mark(ix, iy, text, color, holdMs, capturable, false);
-                    Thread.Sleep(10);
+                    highRes = Native.timeBeginPeriod(1) == 0;
+                    var sw = Stopwatch.StartNew();
+                    while (true)
+                    {
+                        double elapsed = sw.Elapsed.TotalMilliseconds;
+                        if (elapsed >= durationMs) break;
+                        double t = elapsed / durationMs;
+                        double ease = 1.0 - Math.Pow(1.0 - t, 3.0); // EaseOutCubic
+                        int ix = startX + (int)Math.Round((x - startX) * ease);
+                        int iy = startY + (int)Math.Round((y - startY) * ease);
+                        try { Native.SetCursorPos(ix, iy); } catch (Exception) { }
+                        Mark(ix, iy, text, color, holdMs, false, false);
+                        Thread.Sleep(7);
+                    }
+                }
+                finally
+                {
+                    if (highRes) { try { Native.timeEndPeriod(1); } catch (Exception) { } }
                 }
             }
             try { Native.SetCursorPos(x, y); } catch (Exception) { }
-            Mark(x, y, text, color, holdMs, capturable, ripple);
+            Mark(x, y, text, color, holdMs, false, false);
         }
 
         static void ShowRestingMarkOnUi(int x, int y)
@@ -1106,6 +1161,42 @@ namespace DshComputerUse
             Ui(delegate { PlaceMarkOnUi(x, y, text, color, holdMs, capturable, ripple, false); });
         }
 
+        /** Render post-click ripple on a separate capturable form so the live DSH badge never toggles affinity or blinks. */
+        static void ShowClickRippleOnUi(int x, int y, string text, Color color, int holdMs)
+        {
+            if (clickRippleForm == null)
+            {
+                clickRippleForm = new LayeredForm(true);
+                clickRippleForm.SetCapturable(true);
+                clickRippleForm.Show();
+            }
+            float scale; Rectangle mon;
+            MonitorAt(x, y, out scale, out mon);
+            float s = Math.Max(0.75f, Math.Min(3f, scale));
+            string labelText = text ?? "";
+            int estW = (int)((Math.Max(6, labelText.Length) * 11 + 36) * s);
+            bool flipX = !mon.IsEmpty && x + estW > mon.Right;
+            bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
+            int cx, cy;
+            using (var bmp = DrawMark(labelText, color, scale, flipX, flipY, true, false, out cx, out cy))
+            {
+                clickRippleForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
+            }
+            clickRippleForm.KeepOnTop();
+            clickRippleExpiresAt = DateTime.UtcNow.AddMilliseconds(holdMs);
+            if (!timer.Enabled) timer.Start();
+        }
+
+        static void HideClickRipple()
+        {
+            clickRippleExpiresAt = DateTime.MinValue;
+            if (clickRippleForm != null)
+            {
+                clickRippleForm.Close();
+                clickRippleForm = null;
+            }
+        }
+
         public static void MarkResult(int x, int y, string button, int count, string coordLabel)
         {
             Color color;
@@ -1115,11 +1206,23 @@ namespace DshComputerUse
             else if (button == "right") { color = Color.FromArgb(16, 185, 129); verb = "已右键"; }
             else if (button == "middle") { color = Color.FromArgb(6, 182, 212); verb = "已中键"; }
             else { color = Color.FromArgb(59, 130, 246); verb = "已单击"; }
-            Mark(x, y, verb + " " + coordLabel, color, 900, true, true);
+            Ensure();
+            Ui(delegate
+            {
+                ShowClickRippleOnUi(x, y, verb + " " + coordLabel, color, 750);
+                // Keep the live DSH badge immediately tracking the pointer without freezing at the click spot.
+                if (visible && clickTargetEnabled && !petFinished && !paused)
+                {
+                    Native.POINT cp;
+                    if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y);
+                    else ShowRestingMarkOnUi(x, y);
+                }
+            });
         }
 
         static void HideMark()
         {
+            HideClickRipple();
             markActive = false;
             markIsResting = false;
             hasCachedMarkBitmap = false;
@@ -1221,6 +1324,10 @@ namespace DshComputerUse
 
         static void Tick()
         {
+            if (clickRippleForm != null && DateTime.UtcNow >= clickRippleExpiresAt)
+            {
+                HideClickRipple();
+            }
             if (markActive && DateTime.UtcNow >= markExpiresAt)
             {
                 if (visible && clickTargetEnabled && !petFinished && !paused)
@@ -1234,7 +1341,7 @@ namespace DshComputerUse
             }
             if (!visible)
             {
-                if (!markActive) timer.Stop();
+                if (!markActive && clickRippleForm == null) timer.Stop();
                 return;
             }
             if (visible && clickTargetEnabled && !petFinished && !paused && !markActive)
@@ -1886,8 +1993,8 @@ namespace DshComputerUse
             if (nCode >= 0 && visible)
             {
                 int msg = wParam.ToInt32();
-                // Hardware-rate cursor tracking on WM_MOUSEMOVE (throttled to ~60Hz so 1000Hz mice
-                // never flood the UI thread): never triggers takeover, only moves the cached badge.
+                // Native-rate cursor tracking on WM_MOUSEMOVE: Interlocked.Exchange coalesces bursts
+                // directly to the UI message loop rate (60Hz/120Hz/144Hz+) with zero 15.6ms TickCount lag.
                 if (msg == 0x0200)
                 {
                     if (clickTargetEnabled && !petFinished && !paused && markActive && markIsResting && invoker != null)
@@ -1895,10 +2002,8 @@ namespace DshComputerUse
                         var mm = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
                         latestMouseX = mm.pt.X;
                         latestMouseY = mm.pt.Y;
-                        int tick = Environment.TickCount;
-                        if (unchecked(tick - lastMouseMoveTick) >= 16 && Interlocked.Exchange(ref mouseMovePending, 1) == 0)
+                        if (Interlocked.Exchange(ref mouseMovePending, 1) == 0)
                         {
-                            lastMouseMoveTick = tick;
                             try { invoker.BeginInvoke((MethodInvoker)SyncRestingCursorOnUi); }
                             catch (Exception) { Interlocked.Exchange(ref mouseMovePending, 0); }
                         }

@@ -195,6 +195,7 @@ export function diagnosticsRoute(
   settings: () => Settings,
   diagnostics: DiagnosticsLog,
   pluginVersion: string,
+  phaseTiming?: () => { samples: number; avgSettleMs: number; avgShotMs: number },
 ): Handler {
   return async (req, res) => {
     const s = settings()
@@ -215,6 +216,7 @@ export function diagnosticsRoute(
       ...(helperError ? { helperError } : {}),
       nativeAvailable: helper.available === true,
       recentCalls: diagnostics.recent(),
+      ...(phaseTiming ? { phaseTiming: phaseTiming() } : {}),
     })
     const url = new URL(req.url ?? DIAGNOSTICS_ROUTE, 'http://127.0.0.1')
     if (url.searchParams.get('format') === 'json') {

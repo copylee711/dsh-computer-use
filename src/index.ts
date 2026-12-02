@@ -575,7 +575,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     route(SCREENSHOTS_CLEAN_ROUTE, screenshotsCleanRoute(screenshots))
     route(SKILLS_ROUTE, skillsRoute(skills))
     route(SESSION_ROUTE, sessionRoute(sessionGate, settings, parentIdsFor, syncAllAgents))
-    route(DIAGNOSTICS_ROUTE, diagnosticsRoute(helper, settings, diagnostics, PLUGIN_VERSION))
+    route(DIAGNOSTICS_ROUTE, diagnosticsRoute(helper, settings, diagnostics, PLUGIN_VERSION, () => computer.timingSummary()))
     route(UPDATE_ROUTE, updateRoute(PLUGIN_VERSION))
     route(WINDOWS_ROUTE, windowsRoute(helper))
   })

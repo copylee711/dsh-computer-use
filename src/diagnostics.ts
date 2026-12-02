@@ -65,6 +65,7 @@ export interface DiagnosticSnapshot {
     hasCustomHarnessUrl: boolean
   }
   recentCalls: readonly DiagnosticCall[]
+  phaseTiming?: { samples: number; avgSettleMs: number; avgShotMs: number }
 }
 
 const MAX_CALLS = 30
@@ -131,6 +132,7 @@ export function buildDiagnosticSnapshot(options: {
   helperError?: string
   nativeAvailable: boolean
   recentCalls: readonly DiagnosticCall[]
+  phaseTiming?: { samples: number; avgSettleMs: number; avgShotMs: number }
 }): DiagnosticSnapshot {
   const s = options.settings
   const compact = compactLimits({ maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels, jpegQuality: s.jpegQuality })
@@ -183,6 +185,7 @@ export function buildDiagnosticSnapshot(options: {
       hasCustomHarnessUrl: Boolean(s.harnessUrl),
     },
     recentCalls: options.recentCalls,
+    ...(options.phaseTiming ? { phaseTiming: options.phaseTiming } : {}),
   }
 }
 
@@ -192,6 +195,9 @@ export function formatDiagnosticText(snap: DiagnosticSnapshot): string {
     `Generated: ${snap.generatedAt}`,
     `Plugin: ${snap.pluginVersion} | Node: ${snap.nodeVersion} | OS: ${snap.os}`,
     `Helper: ${snap.helper.status} | Native koffi available: ${snap.helper.nativeAvailable}${snap.helper.error ? ` | Error: ${snap.helper.error}` : ''}`,
+    ...(snap.phaseTiming && snap.phaseTiming.samples > 0
+      ? [`Phase timing (${snap.phaseTiming.samples} samples): avg settle=${snap.phaseTiming.avgSettleMs}ms | avg screenshot=${snap.phaseTiming.avgShotMs}ms`]
+      : []),
     '',
     '--- Displays ---',
     ...(snap.displays.length === 0

@@ -143,7 +143,8 @@ const actionProperties = {
   region: { type: 'array', items: { type: 'number' }, description: 'zoom: [x1, y1, x2, y2] in screenshot pixels.' },
   force: { type: 'boolean', description: 'screenshot / zoom: capture and return a fresh image even when the pixels look identical to your previous view.' },
   detail: { type: 'string', enum: ['high', 'low'], description: 'Screenshot detail: "high" uses full configured resolution; "low" uses a smaller, cheaper image for quick visual confirmation.' },
-  replace: { type: 'boolean', description: 'type: select all (Ctrl+A) and replace existing text in the field.' },
+  replace: { type: 'boolean', description: 'type: select all (Ctrl+A) before entering replacement text.' },
+  feedback: { type: 'string', enum: ['auto', 'state', 'diff', 'screenshot', 'none'], description: 'Post-action feedback: "auto" (default: skips settle/screenshot for verified ui_action, returns screenshot otherwise), "state"/"none" (skip screenshot), "diff" (UIA delta instead of screenshot), "screenshot" (force visual screenshot).' },
 } as const
 
 const BATCH_ACTIONS = ACTIONS.filter(action => action !== 'screenshot')
@@ -168,7 +169,27 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           const outcome = await computer.run(input, call)
           if (outcome.image) return withShot(host, outcome.text, outcome.image, call)
           if (input.action === 'screenshot' || input.action === 'zoom') return { text: outcome.text }
-          const shot = await computer.after([input], call)
+          const fb = input.feedback ?? 'auto'
+          if (fb === 'none' || fb === 'state') {
+            return { text: outcome.text }
+          }
+          if (fb === 'auto' && input.action === 'ui_action' && outcome.verified === true) {
+            return { text: `${outcome.text} (verified via UIA; skipped screenshot)` }
+          }
+          if (fb === 'diff') {
+            const uiRes = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', { includeText: false, popups: true, maxNodes: 120 }, 10_000).catch(() => undefined)
+            if (uiRes && typeof uiRes.hwnd === 'number' && Array.isArray(uiRes.elements)) {
+              const delta = computer.uiDiff.diff({ sessionId: call.session, hwnd: uiRes.hwnd, pid: uiRes.pid, queryProfile: '0:120' }, String(uiRes.title ?? ''), uiRes.elements)
+              const summary = delta.isBaseline
+                ? `${uiRes.elements.length} UI elements`
+                : delta.added.length === 0 && delta.changed.length === 0 && delta.removed.length === 0
+                  ? 'UI tree unchanged'
+                  : `+${delta.added.length} added, ~${delta.changed.length} changed, -${delta.removed.length} removed`
+              return { text: `${outcome.text} [${uiRes.exe}: ${summary}]` }
+            }
+            return { text: outcome.text }
+          }
+          const shot = await computer.after([input], call, input.detail, fb === 'screenshot')
           const text = shot === undefined && input.action !== 'wait' && input.action !== 'cursor_position'
             ? `${outcome.text} ${await computer.describeForeground()}`
             : outcome.text

@@ -158,11 +158,22 @@ namespace DshComputerUse
             else if (action == "set_checked")
             {
                 bool want = Args.Bool(r, "checked", true);
+                ToggleState desired = want ? ToggleState.On : ToggleState.Off;
                 var tp = (TogglePattern)pattern;
-                bool isOn = tp.Current.ToggleState == ToggleState.On;
-                if (isOn != want) tp.Toggle();
-                result["changed"] = isOn != want;
-                result["checked"] = want;
+                ToggleState initial = tp.Current.ToggleState;
+                bool changed = false;
+                // Handle tri-state checkboxes (Indeterminate -> On -> Off) with up to 2 toggles.
+                for (int attempt = 0; attempt < 2 && tp.Current.ToggleState != desired; attempt++)
+                {
+                    tp.Toggle();
+                    changed = true;
+                    Thread.Sleep(20);
+                }
+                ToggleState actual = tp.Current.ToggleState;
+                result["changed"] = changed || actual != initial;
+                result["checked"] = actual == ToggleState.On;
+                result["toggleState"] = actual.ToString();
+                result["verified"] = actual == desired;
             }
             else if (action == "expand" || action == "collapse")
             {
@@ -174,21 +185,41 @@ namespace DshComputerUse
                 {
                     if (wantExpand) ec.Expand();
                     else ec.Collapse();
+                    Thread.Sleep(25);
                 }
+                var actual = ec.Current.ExpandCollapseState;
+                bool verified = wantExpand
+                    ? (actual == ExpandCollapseState.Expanded || actual == ExpandCollapseState.PartiallyExpanded)
+                    : (actual == ExpandCollapseState.Collapsed);
                 result["changed"] = !already;
+                result["state"] = actual.ToString();
+                result["verified"] = verified;
             }
             else if (action == "select")
             {
                 var sp = (SelectionItemPattern)pattern;
                 bool already = sp.Current.IsSelected;
-                if (!already) sp.Select();
+                if (!already)
+                {
+                    sp.Select();
+                    Thread.Sleep(20);
+                }
+                bool actual = sp.Current.IsSelected;
                 result["changed"] = !already;
+                result["selected"] = actual;
+                result["verified"] = actual;
             }
             else if (action == "set_value")
             {
                 string val = Args.Str(r, "value", "");
-                ((ValuePattern)pattern).SetValue(val);
+                var vp = (ValuePattern)pattern;
+                vp.SetValue(val);
+                Thread.Sleep(20);
+                string actual = "";
+                try { actual = vp.Current.Value ?? ""; } catch (Exception) { actual = ""; }
                 result["changed"] = true;
+                result["verified"] = actual == val;
+                result["actualLength"] = actual.Length;
             }
             result["performed"] = true;
             return result;
@@ -229,6 +260,7 @@ namespace DshComputerUse
             string query = Args.Str(r, "query", "").Trim();
             int maxMatches = Math.Max(1, Math.Min(120, Args.Int(r, "maxMatches", 24)));
             List<object> result = null;
+            bool truncated = false;
             Exception error = null;
 
             var worker = new Thread(delegate ()
@@ -268,7 +300,6 @@ namespace DshComputerUse
                     string qLower = query.ToLowerInvariant();
                     foreach (AutomationElement el in found)
                     {
-                        if (list.Count >= maxMatches) break;
                         var rect = (System.Windows.Rect)el.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
                         if (rect.IsEmpty || rect.Width < 2 || rect.Height < 2) continue;
                         var type = (ControlType)el.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
@@ -278,6 +309,7 @@ namespace DshComputerUse
                             && elName.ToLowerInvariant().IndexOf(qLower, StringComparison.Ordinal) < 0
                             && elAid.ToLowerInvariant().IndexOf(qLower, StringComparison.Ordinal) < 0)
                             continue;
+                        if (list.Count >= maxMatches) { truncated = true; break; }
 
                         bool isPwd = false;
                         try
@@ -321,6 +353,7 @@ namespace DshComputerUse
             if (error != null) throw error;
             var outMap = Windows.Describe(hwnd);
             outMap["elements"] = result ?? new List<object>();
+            outMap["truncated"] = truncated;
             return outMap;
         }
 

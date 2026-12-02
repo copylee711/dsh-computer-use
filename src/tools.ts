@@ -5,7 +5,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { defineTool, type ToolCallView } from '@deepseek-ai/dsh-tools'
-import { appMatches, isHostWindow, isTransientShell, normalizeApp } from './access.js'
+import { appMatches, isCommandInterpreter, isHostWindow, isTransientShell, normalizeApp } from './access.js'
 import { isHarnessAddress, readBrowserTab } from './browser-host.js'
 import { SKILL_MAX_CHARS, type SkillStore } from './skills.js'
 import type { UiElement } from './target.js'
@@ -81,13 +81,22 @@ function card(title: string): ToolCallView {
 
 const coordinate = { type: 'array', items: { type: 'number' }, description: '[x, y] in pixels of the latest screenshot.' } as const
 
-/** Reads what a window says through UI Automation: exact text, no image. */
+/** Reads what a window says through UI Automation (falling back to Windows OCR when UIA exposes no text). */
 async function windowText(computer: Computer, hwnd: number | undefined, tail: number | undefined): Promise<string> {
+  const maxTail = Math.min(20_000, Math.max(200, Math.round(tail ?? 4000)))
   const result = await computer.helper.call<WindowInfo & { text: string; length: number; truncated: boolean; source: string }>('text', {
-    ...(hwnd === undefined ? {} : { hwnd }), tail: Math.min(20_000, Math.max(200, Math.round(tail ?? 4000))),
+    ...(hwnd === undefined ? {} : { hwnd }), tail: maxTail,
   }, 20_000)
   const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}"`
-  if (!result.text || result.source === 'none') return `${head}: this window exposes no readable text; use a screenshot.`
+  if (!result.text || result.source === 'none') {
+    const ocr = await computer.ocr(hwnd).catch(() => undefined)
+    if (ocr && ocr.text && ocr.text.trim() !== '') {
+      const sliced = ocr.text.length > maxTail ? ocr.text.slice(-maxTail) : ocr.text
+      const part = ocr.text.length > maxTail ? `last ${sliced.length} of ${ocr.text.length} characters` : `${ocr.text.length} characters`
+      return `${head}: ${part} (Windows OCR, ${ocr.language || 'auto'}).\n${sliced}`
+    }
+    return `${head}: this window exposes no readable text; use a screenshot.`
+  }
   const part = result.truncated ? `last ${result.text.length} of ${result.length} characters` : `${result.length} characters`
   return `${head}: ${part}${result.source === 'labels' ? ' (visible labels, top to bottom)' : ''}.\n${result.text}`
 }
@@ -236,6 +245,9 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     {
       const name = rawName.trim()
       if (name === '') throw new Error('name is required.')
+      if (isCommandInterpreter(name)) {
+        throw new Error(`Refused to launch command interpreter or script host "${name}" via open_application. Use the dedicated shell tool instead.`)
+      }
       const settings = computer.settings()
       const isUrl = /^https?:\/\//i.test(name)
       // ms-settings:display and friends open the Settings app.
@@ -422,10 +434,11 @@ export function createTools(host: ToolHost): ToolDefinition[] {
 
   tools.push(defineTool({
     name: 'ui_elements',
-    description: 'Read the foreground window (or a window by hwnd) through Windows UI Automation. Default: its clickable/editable elements with center coordinates in screenshot pixels (to click precisely, read values, or work without vision). With text: true: what the window says as plain text (a document, a web page, a chat reply, a log) — exact and far cheaper than scrolling and zooming screenshots. Some apps (games, canvas UIs) expose little.',
+    description: 'Read the foreground window (or a window by hwnd) through Windows UI Automation or built-in Windows OCR. Default: clickable/editable UIA controls with center coordinates in screenshot pixels. With text: true: plain text of the window (automatically falls back to Windows OCR when UIA exposes none). With ocr: true: recognize visible text lines and clickable center coordinates directly via Windows OCR (works on canvas UIs, games, images, and custom-drawn apps).',
     parameters: {
       hwnd: { type: 'integer', description: 'Window handle; default foreground window.' },
       text: { type: 'boolean', description: 'Return the window\'s text content instead of the element list.' },
+      ocr: { type: 'boolean', description: 'Recognize visible text lines and clickable center coordinates via built-in Windows OCR.' },
       tail: { type: 'integer', description: 'text: how many characters from the end to return (default 4000, max 20000); new content is usually at the end.' },
       include_text: { type: 'boolean', description: 'Also list static text elements.' },
       max: { type: 'integer', description: 'Max elements (default 120).' },
@@ -434,7 +447,18 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     timeoutMs: 30_000,
     isConcurrencySafe: () => true,
     async execute(args): Promise<Value> {
-      const { hwnd, include_text: includeText, max, text, tail } = args as { hwnd?: number; include_text?: boolean; max?: number; text?: boolean; tail?: number }
+      const { hwnd, include_text: includeText, max, text, ocr, tail } = args as { hwnd?: number; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; tail?: number }
+      if (ocr === true) {
+        const result = await computer.ocr(hwnd)
+        const limit = Math.min(400, Math.max(10, max ?? 120))
+        const lines: string[] = []
+        for (const [index, line] of (result.lines ?? []).slice(0, limit).entries()) {
+          const center = await computer.toModel({ x: line.x + line.width / 2, y: line.y + line.height / 2 })
+          lines.push(`[${index}] "${line.text}" @ (${center.x}, ${center.y})${center.offscreen ? ' other display' : ''}`)
+        }
+        const head = `${result.exe ?? 'screen'} — "${String(result.title ?? '').slice(0, 80)}": ${result.lines?.length ?? 0} OCR lines (${result.language || 'auto'}).`
+        return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} No readable text found by Windows OCR.` }
+      }
       if (text === true) return { text: await windowText(computer, hwnd, tail) }
       const result = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', {
         ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes: Math.min(400, Math.max(10, max ?? 120)),
@@ -446,9 +470,9 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         lines.push(`[${index}] ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}`)
       }
       const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}": ${result.elements.length} elements.`
-      return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} This window exposes no UI Automation elements; rely on screenshots.` }
+      return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} This window exposes no UI Automation elements; use ui_elements with ocr: true or screenshots.` }
     },
-    presentCall: () => card('读取界面元素'),
+    presentCall: args => card((args as { ocr?: boolean }).ocr ? 'OCR 识别文字' : '读取界面元素'),
   }))
 
   tools.push(defineTool({

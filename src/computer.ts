@@ -14,12 +14,15 @@ import { splitBlocks, typingPieces } from './text.js'
 import type { CancellableAgent, HostWindowMode, OverlayController } from './overlay.js'
 
 export type AutoScreenshotDetail = 'standard' | 'compact'
+export type SessionMode = 'off' | 'on' | 'always'
 
 export interface Settings {
   /** Web GUI origin, inferred from the local web server unless configured. */
   harnessUrl?: string | undefined
   accessMode: AccessMode
-  /** Whether new sessions start with computer-use tools enabled (default false; toggle per session in composer). */
+  /** Per-session activation mode: off (per-session pill, default off), on (default on with pill), always (always on, hide composer pill). */
+  sessionMode: SessionMode
+  /** Derived convenience flag (`sessionMode !== 'off'`); kept for backwards compatibility. */
   defaultSessionEnabled: boolean
   blockedApps: string[]
   overlay: boolean
@@ -133,6 +136,28 @@ export interface ClickResult {
   button?: string
   count?: number
   repeat?: number
+}
+
+export interface OcrBox {
+  text: string
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface OcrLine extends OcrBox {
+  words: OcrBox[]
+}
+
+export interface OcrResult extends Partial<WindowInfo> {
+  language: string
+  text: string
+  x: number
+  y: number
+  width: number
+  height: number
+  lines: OcrLine[]
 }
 
 /** Actions that wait for the user to stop typing before they run. */
@@ -559,15 +584,46 @@ export class Computer {
     return Array.isArray(result.elements) ? result.elements : []
   }
 
-  /** Look for a named control in the window, and only if it is not there in its popups. */
+  /** Read visible text and physical bounding boxes via built-in Windows OCR. */
+  async ocr(hwnd?: number): Promise<OcrResult> {
+    return this.helper.call<OcrResult>('ocr', hwnd === undefined ? {} : { hwnd }, 20_000)
+  }
+
+  /**
+   * Look for a named control in the window, then its popups, and when the UIA
+   * tree is empty or sparse (<= 20 controls, e.g. canvas/WebView/game/custom
+   * UIs), fall back to built-in Windows OCR so `target` still finds visible text.
+   */
   private async find(target: string, hwnd?: number): Promise<ReturnType<typeof matchTarget>> {
     const inWindow = await this.elements('window', hwnd).catch(() => [])
     const match = matchTarget(inWindow, target)
     if (match.kind !== 'missing') return match
     const inPopups = await this.elements('popups', hwnd).catch(() => [])
-    if (inPopups.length === 0) return match
-    const second = matchTarget(inPopups, target)
-    return second.kind === 'missing' ? matchTarget([...inWindow, ...inPopups], target) : second
+    if (inPopups.length > 0) {
+      const second = matchTarget(inPopups, target)
+      if (second.kind !== 'missing') return second
+      const combined = matchTarget([...inWindow, ...inPopups], target)
+      if (combined.kind !== 'missing') return combined
+    }
+    const trimmed = target.trim()
+    const isIdQuery = /^(id[:：]|#)/i.test(trimmed)
+    if (!isIdQuery && inWindow.length + inPopups.length <= 20) {
+      const ocr = await this.ocr(hwnd).catch(() => undefined)
+      if (ocr && Array.isArray(ocr.lines) && ocr.lines.length > 0) {
+        const ocrElements: UiElement[] = []
+        for (const line of ocr.lines) {
+          ocrElements.push({ role: 'Text', name: line.text, x: line.x, y: line.y, width: line.width, height: line.height })
+          for (const word of line.words ?? []) {
+            if (word.text.trim() !== '' && word.text !== line.text) {
+              ocrElements.push({ role: 'Text', name: word.text, x: word.x, y: word.y, width: word.width, height: word.height })
+            }
+          }
+        }
+        const ocrMatch = matchTarget(ocrElements, target)
+        if (ocrMatch.kind !== 'missing') return ocrMatch
+      }
+    }
+    return inPopups.length === 0 ? match : matchTarget([...inWindow, ...inPopups], target)
   }
 
   /**

@@ -5,6 +5,7 @@
  * overlay that a physical Esc dismisses.
  */
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import z from '@deepseek-ai/schemastery'
@@ -13,7 +14,8 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from './system-prompt-service.js'
 import { AccessControl, normalizeApp, type AccessMode } from './access.js'
-import { Computer, type AutoScreenshotDetail, type CallContext, type Settings, type TypingMode } from './computer.js'
+import { Computer, type AutoScreenshotDetail, type CallContext, type SessionMode, type Settings, type TypingMode } from './computer.js'
+import { DiagnosticsLog, summarizeToolAction } from './diagnostics.js'
 import { HelperClient, helperAssetPath } from './helper-client.js'
 import { NativeHelper } from './native/native-helper.js'
 import { OverlayController, type CancellableAgent, type HostWindowMode, type StreamFrame } from './overlay.js'
@@ -21,10 +23,33 @@ import { promptText } from './prompt.js'
 import { SkillStore } from './skills.js'
 import { resolveConfig } from './settings.js'
 import { isOperating, lowestEffort, retryMalformed } from './effort.js'
-import { PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute } from './routes.js'
+import { DIAGNOSTICS_ROUTE, PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, diagnosticsRoute, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute } from './routes.js'
 import { ScreenshotCache } from './screenshots.js'
 import { SessionGate, parentSessionChain, type AgentLineageLike, type AgentRegistryLike } from './sessions.js'
 import { createTools } from './tools.js'
+
+function readPluginVersion(): string {
+  for (const rel of ['../package.json', '../../package.json']) {
+    try {
+      const parsed = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8')) as { version?: unknown }
+      if (typeof parsed.version === 'string' && parsed.version.trim() !== '') return parsed.version
+    } catch { /* try next */ }
+  }
+  return '0.0.0'
+}
+
+const PLUGIN_VERSION = readPluginVersion()
+
+/** Parse `/cu [on|off|toggle|status|reset]` arguments into an action. */
+export function parseCuCommand(rawInput: string): 'on' | 'off' | 'toggle' | 'status' | 'reset' | 'invalid' {
+  const token = rawInput.trim().toLowerCase()
+  if (token === '' || token === 'status') return 'status'
+  if (token === 'on' || token === 'enable' || token === 'enabled' || token === 'true' || token === '1') return 'on'
+  if (token === 'off' || token === 'disable' || token === 'disabled' || token === 'false' || token === '0') return 'off'
+  if (token === 'toggle') return 'toggle'
+  if (token === 'reset' || token === 'default') return 'reset'
+  return 'invalid'
+}
 
 export { DEFAULTS, ENTRY_ID, resolveConfig } from './settings.js'
 
@@ -34,6 +59,8 @@ export const inject = ['tools', 'attachments']
 export interface Config {
   harnessUrl?: string
   accessMode?: AccessMode
+  sessionMode?: SessionMode
+  /** @deprecated replaced by sessionMode: 'on' */
   defaultSessionEnabled?: boolean
   overlay?: boolean
   overlayLabel?: string
@@ -68,9 +95,17 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '授权方式。无论哪种，DeepSeek Harness 自身窗口和下方“禁止操控的应用”都不会被操作。' },
     'en-US': { $description: 'Access mode. DeepSeek Harness itself and blocked apps are never controlled.' },
   }),
+  sessionMode: z.union([
+    z.const('off').i18n({ 'zh-CN': { $description: '按会话开启（默认关闭，推荐）：在输入框左下角显示「电脑控制」开关' }, 'en-US': { $description: 'Per session (default off, recommended): show the composer pill toggle' } }),
+    z.const('on').i18n({ 'zh-CN': { $description: '新会话默认开启（保留输入框开关，可按会话关闭）' }, 'en-US': { $description: 'Default on for new sessions (keep the composer pill toggle)' } }),
+    z.const('always').i18n({ 'zh-CN': { $description: '总是开启（所有会话启用，隐藏输入框左下角开关）' }, 'en-US': { $description: 'Always on for all sessions (hide the composer pill)' } }),
+  ]).default('off').volatile().i18n({
+    'zh-CN': { $description: '会话启用方式：控制新会话是否默认开启电脑控制，以及是否在输入框左下角显示「电脑控制」胶囊开关。' },
+    'en-US': { $description: 'Session activation mode: whether computer use defaults on and whether the composer pill is shown.' },
+  }),
   defaultSessionEnabled: z.boolean().default(false).volatile().i18n({
-    'zh-CN': { $description: '新会话默认开启电脑控制。关闭时（推荐），新会话隐藏桌面工具和提示词，需要在输入框点击「电脑控制」胶囊按需开启。' },
-    'en-US': { $description: 'Enable computer use by default for new sessions. Off (recommended) hides desktop tools and prompt guidance until turned on from the composer pill.' },
+    'zh-CN': { $description: '（兼容旧配置）已被「会话启用方式」取代。' },
+    'en-US': { $description: '(Legacy) Superseded by sessionMode.' },
   }),
   overlay: z.boolean().default(true).volatile().i18n({
     'zh-CN': { $description: '控制时显示橙色光晕边框和顶部提示条（不会出现在截图里，按 Esc 可停止）' },
@@ -253,16 +288,37 @@ export function apply(ctx: Context, config: Config = {}): void {
   for (const tool of tools) ctx.effect(() => ctx.tools.register(tool), `computer-use: tool ${tool.name}`)
   const OWN_TOOLS = new Set(tools.map(tool => tool.name))
   const ownToolNames = [...OWN_TOOLS]
+  const diagnostics = new DiagnosticsLog()
+
+  // Record sanitized summary of our own tool calls for diagnostic export.
+  ctx.on('tools/execute', async (exec, next) => {
+    if (!OWN_TOOLS.has(exec.name)) return next()
+    const started = Date.now()
+    const action = summarizeToolAction(exec.name, exec.arguments)
+    const result = await next()
+    diagnostics.record({
+      tool: exec.name,
+      ...(action ? { action } : {}),
+      durationMs: Date.now() - started,
+      ok: !result.isError,
+      ...(result.isError ? { error: result.error?.message ?? 'tool error' } : {}),
+    })
+    return result
+  })
 
   // Per-session on/off toggle: hide schemas with tools.restrict({ deny }), block
   // stale history calls with tools.guard(), and skip the system-prompt guide when off.
   const sessionGate = new SessionGate(undefined, log)
   const agentsRegistry = (): AgentRegistryLike | undefined => (ctx as unknown as { get(name: string): unknown }).get('agents') as AgentRegistryLike | undefined
   const restricted = new Map<AgentLike, () => void>()
-  const isSessionEnabled = (agent: AgentLike): boolean => sessionGate.isEnabled(agent.session.id, {
-    defaultEnabled: settings().defaultSessionEnabled,
-    parentIds: parentSessionChain(agent, agentsRegistry()),
-  })
+  const isSessionEnabled = (agent: AgentLike): boolean => {
+    const s = settings()
+    return sessionGate.isEnabled(agent.session.id, {
+      defaultEnabled: s.defaultSessionEnabled,
+      alwaysOn: s.sessionMode === 'always',
+      parentIds: parentSessionChain(agent, agentsRegistry()),
+    })
+  }
   const syncAgent = (agent: AgentLike): void => {
     const enabled = isSessionEnabled(agent)
     const active = restricted.get(agent)
@@ -441,6 +497,58 @@ export function apply(ctx: Context, config: Config = {}): void {
     route(SCREENSHOTS_CLEAN_ROUTE, screenshotsCleanRoute(screenshots))
     route(SKILLS_ROUTE, skillsRoute(skills))
     route(SESSION_ROUTE, sessionRoute(sessionGate, settings, parentIdsFor, syncAllAgents))
+    route(DIAGNOSTICS_ROUTE, diagnosticsRoute(helper, settings, diagnostics, PLUGIN_VERSION))
+  })
+
+  // Optional `/cu` slash command for toggling computer use in the current session via keyboard / CLI.
+  ctx.inject(['commands'] as never, (cmdCtx: Context) => {
+    interface CommandsServiceLike {
+      register(command: {
+        name: string
+        description: string
+        handler: (invocation: { rawInput: string; agent?: AgentLike & { session?: { id?: string; header?: { id?: string } } } }) => { kind: 'success' | 'error'; text: string }
+      }): () => void
+    }
+    const commands = (cmdCtx as unknown as { commands?: CommandsServiceLike }).commands
+    if (typeof commands?.register !== 'function') return
+    cmdCtx.effect(() => commands.register({
+      name: 'cu',
+      description: '切换当前会话的电脑控制开关：/cu [on|off|toggle|status|reset]',
+      handler: invocation => {
+        const agent = invocation.agent
+        const sessionId = agent?.session?.id ?? agent?.session?.header?.id
+        if (!sessionId) return { kind: 'error', text: '无法识别当前会话 ID。' }
+        const action = parseCuCommand(invocation.rawInput ?? '')
+        if (action === 'invalid') {
+          return { kind: 'error', text: '用法：/cu [on | off | toggle | status | reset]' }
+        }
+        const parents = parentIdsFor(sessionId)
+        const s = settings()
+        const alwaysOn = s.sessionMode === 'always'
+        if (action === 'status') {
+          if (alwaysOn) {
+            return { kind: 'success', text: '电脑控制当前状态：总是开启（在设置页已设为「总是开启」，所有会话均自动启用且隐藏输入框开关）。' }
+          }
+          const st = sessionGate.status(sessionId, { defaultEnabled: s.defaultSessionEnabled, alwaysOn: false, parentIds: parents })
+          const source = st.explicit ? '本会话已单独设置' : st.inherited ? '继承自父会话' : '沿用默认设置'
+          return { kind: 'success', text: `电脑控制当前状态：${st.enabled ? '已开启' : '已关闭'}（${source}）。使用 /cu on 或 /cu off 切换。` }
+        }
+        if (alwaysOn) {
+          return { kind: 'success', text: '当前在设置页已设为「总是开启」，所有会话均保持开启。如需按会话开关，请在「设置 → 电脑控制 → 会话启用方式」里切换为按会话模式。' }
+        }
+        if (action === 'reset') {
+          sessionGate.clear(sessionId)
+          syncAllAgents()
+          const st = sessionGate.status(sessionId, { defaultEnabled: s.defaultSessionEnabled, alwaysOn: false, parentIds: parents })
+          return { kind: 'success', text: `已恢复当前会话的默认状态：${st.enabled ? '已开启' : '已关闭'}。` }
+        }
+        const current = sessionGate.isEnabled(sessionId, { defaultEnabled: s.defaultSessionEnabled, alwaysOn: false, parentIds: parents })
+        const nextEnabled = action === 'toggle' ? !current : action === 'on'
+        sessionGate.set(sessionId, nextEnabled)
+        syncAllAgents()
+        return { kind: 'success', text: `当前会话已${nextEnabled ? '开启' : '关闭'}电脑控制（立即生效，子代理将自动继承）。` }
+      },
+    }), 'computer-use: /cu command')
   })
 
   ctx.inject(['systemPrompt'], (promptCtx: Context) => {

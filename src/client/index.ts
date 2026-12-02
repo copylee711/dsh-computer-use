@@ -18,6 +18,7 @@ import { SkillsCard } from './skills-card.js'
 const STATUS_ROUTE = '/api/dsh-computer-use/status'
 const SCREENSHOTS_ROUTE = '/api/dsh-computer-use/screenshots'
 const SCREENSHOTS_CLEAN_ROUTE = '/api/dsh-computer-use/screenshots/clean'
+const DIAGNOSTICS_ROUTE = '/api/dsh-computer-use/diagnostics'
 
 interface CacheStats { ok: boolean; error?: string; count: number; bytes: number; orphans: number; orphanBytes: number; removed?: number }
 
@@ -53,7 +54,7 @@ interface Status {
 /** Form state: numbers and lists as text so half-typed values do not jump. */
 interface Draft {
   accessMode: Settings['accessMode']
-  defaultSessionEnabled: boolean
+  sessionMode: Settings['sessionMode']
   blockedApps: string
   overlay: boolean
   overlayLabel: string
@@ -77,7 +78,7 @@ function draftFrom(value: unknown): Draft {
   const s = resolveConfig(value)
   return {
     accessMode: s.accessMode,
-    defaultSessionEnabled: s.defaultSessionEnabled,
+    sessionMode: s.sessionMode,
     blockedApps: s.blockedApps.join('\n'),
     overlay: s.overlay,
     overlayLabel: s.overlayLabel,
@@ -114,7 +115,8 @@ function validate(d: Draft): Partial<Record<keyof Draft, string>> {
 function valuesFrom(d: Draft): Record<string, unknown> {
   return {
     accessMode: d.accessMode,
-    defaultSessionEnabled: d.defaultSessionEnabled,
+    sessionMode: d.sessionMode,
+    defaultSessionEnabled: d.sessionMode !== 'off',
     blockedApps: d.blockedApps.split(/[\n,，]/).map(item => item.trim()).filter(Boolean),
     overlay: d.overlay,
     overlayLabel: d.overlayLabel.trim() || DEFAULTS.overlayLabel,
@@ -314,6 +316,26 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     }
   }
 
+  const exportDiagnostics = async () => {
+    try {
+      const response = await fetch(DIAGNOSTICS_ROUTE, { credentials: 'same-origin', cache: 'no-store' })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const text = await response.text()
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `dsh-computer-use-diagnostics-${new Date().toISOString().slice(0, 10)}.txt`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      setMessage({ kind: 'ok', text: '已导出脱敏诊断报告（不含输入文本、剪贴板和截图）' })
+    } catch (error) {
+      setMessage({ kind: 'error', text: `导出诊断失败：${(error as Error).message}` })
+    }
+  }
+
   if (!loaded) return h('div', { style: S.page }, '加载中…')
 
   const primary = status?.displays.find(d => d.primary) ?? status?.displays[0]
@@ -355,20 +377,33 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
       h('div', { style: S.actions },
         h('button', { type: 'button', style: S.secondary, onClick: () => { void preview() } }, '预览效果'),
         h('button', { type: 'button', style: S.secondary, onClick: () => { void refreshStatus() } }, '刷新状态'),
-        h('span', { style: S.hint }, '预览 4 秒：按已保存的设置显示光晕，以及迷你进度卡片或提示条。'),
+        h('button', { type: 'button', style: S.secondary, onClick: () => { void exportDiagnostics() } }, '导出诊断报告'),
+        h('span', { style: S.hint }, '预览 4 秒：按已保存的设置显示光晕与提示条/进度卡片；诊断报告已脱敏，不含输入文本与截图。'),
       ),
     ),
 
     // Access
     h('section', { style: S.card },
       h('h3', { style: S.cardTitle }, '授权'),
-      h(ToggleRow, {
-        title: '新会话默认开启电脑控制',
-        hint: '关闭时（推荐），普通对话不会加载桌面工具与系统提示；需要在输入框左下角点击「电脑控制」胶囊为当前会话按需开启，子代理自动继承。',
-        checked: draft.defaultSessionEnabled,
-        disabled,
-        onChange: value => edit('defaultSessionEnabled', value),
-      }),
+      h('div', { style: S.label },
+        '会话启用方式',
+        h(Select, {
+          label: '会话启用方式', disabled, value: draft.sessionMode,
+          options: [
+            { value: 'off', label: '按会话开启（默认关闭，推荐）' },
+            { value: 'on', label: '新会话默认开启（保留输入框开关）' },
+            { value: 'always', label: '总是开启（所有会话启用，隐藏输入框开关）' },
+          ],
+          onChange: (value: string) => edit('sessionMode', value as Settings['sessionMode']),
+        }),
+        h('span', { style: { ...S.hint, fontWeight: 400 } },
+          draft.sessionMode === 'always'
+            ? '所有会话始终开启电脑控制，不再在输入框左下角显示「电脑控制」胶囊按钮，界面更简洁。'
+            : draft.sessionMode === 'on'
+              ? '新会话默认开启电脑控制；仍会在输入框左下角显示「电脑控制」胶囊，可针对单个会话关闭或用 /cu 切换。'
+              : '普通对话默认不加载桌面工具与系统提示；需要在输入框左下角点击「电脑控制」胶囊或输入 /cu on 为当前会话按需开启，子代理自动继承。',
+        ),
+      ),
       h('div', { style: S.label },
         '授权方式',
         h(Select, {

@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { apply } from '../src/index.js'
+import { apply, parseCuCommand } from '../src/index.js'
 import { sessionRoute, SESSION_ROUTE } from '../src/routes.js'
 import { SessionGate, parentSessionChain, type AgentLineageLike, type AgentRegistryLike } from '../src/sessions.js'
-import { DEFAULTS } from '../src/settings.js'
+import { DEFAULTS, resolveConfig } from '../src/settings.js'
 
 function mockReq(method: string, url: string, payload?: unknown): IncomingMessage {
   const emitter = new EventEmitter() as IncomingMessage & { method: string; url: string }
@@ -49,7 +49,9 @@ describe('SessionGate (#14)', () => {
     const reloaded = new SessionGate(file)
     expect(reloaded.isEnabled('s1', { defaultEnabled: false })).toBe(true)
     expect(reloaded.isEnabled('s2', { defaultEnabled: true })).toBe(false)
-    expect(reloaded.status('s1')).toEqual({ sessionId: 's1', enabled: true, explicit: true, inherited: false, defaultEnabled: false })
+    expect(reloaded.status('s1')).toEqual({ sessionId: 's1', enabled: true, explicit: true, inherited: false, defaultEnabled: false, alwaysOn: false })
+    expect(reloaded.isEnabled('s2', { alwaysOn: true })).toBe(true)
+    expect(reloaded.status('s2', { alwaysOn: true })).toEqual({ sessionId: 's2', enabled: true, explicit: false, inherited: false, defaultEnabled: true, alwaysOn: true })
 
     reloaded.clear('s1')
     expect(reloaded.isEnabled('s1')).toBe(false)
@@ -96,7 +98,30 @@ describe('SessionGate (#14)', () => {
 
     const get2 = mockRes()
     await handler(mockReq('GET', `${SESSION_ROUTE}?sessionId=sess-1`), get2.res)
-    expect(get2.json()).toMatchObject({ ok: true, sessionId: 'sess-1', enabled: true, explicit: true })
+    expect(get2.json()).toMatchObject({ ok: true, sessionId: 'sess-1', enabled: true, explicit: true, alwaysOn: false, showPill: true })
+
+    // Always-on mode forces enabled=true and hides the composer pill (showPill=false).
+    const alwaysHandler = sessionRoute(gate, () => ({ ...DEFAULTS, sessionMode: 'always', defaultSessionEnabled: true }), () => [], () => { synced++ })
+    gate.set('sess-off', false)
+    const getAlways = mockRes()
+    await alwaysHandler(mockReq('GET', `${SESSION_ROUTE}?sessionId=sess-off`), getAlways.res)
+    expect(getAlways.json()).toMatchObject({ ok: true, sessionId: 'sess-off', enabled: true, alwaysOn: true, showPill: false })
+
+    // Legacy defaultSessionEnabled maps cleanly into sessionMode.
+    expect(resolveConfig({}).sessionMode).toBe('off')
+    expect(resolveConfig({ defaultSessionEnabled: true })).toMatchObject({ sessionMode: 'on', defaultSessionEnabled: true })
+    expect(resolveConfig({ sessionMode: 'always' })).toMatchObject({ sessionMode: 'always', defaultSessionEnabled: true })
+  })
+
+  it('parses /cu slash command arguments', () => {
+    expect(parseCuCommand('')).toBe('status')
+    expect(parseCuCommand('status')).toBe('status')
+    expect(parseCuCommand('on')).toBe('on')
+    expect(parseCuCommand('enable')).toBe('on')
+    expect(parseCuCommand('OFF')).toBe('off')
+    expect(parseCuCommand('toggle')).toBe('toggle')
+    expect(parseCuCommand('reset')).toBe('reset')
+    expect(parseCuCommand('nonsense')).toBe('invalid')
   })
 })
 
@@ -107,6 +132,7 @@ describe.skipIf(process.platform !== 'win32')('per-session host integration (#14
     const guards: Array<(exec: { name: string; agent?: unknown }) => string | undefined> = []
     let promptSection: { text: string | ((ctx: unknown) => string) } | undefined
     let sessionHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
+    let cuCommand: { handler: (inv: { rawInput: string; agent?: unknown }) => { kind: string; text: string } } | undefined
 
     interface FakeAgent {
       id: string
@@ -167,6 +193,12 @@ describe.skipIf(process.platform !== 'win32')('per-session host integration (#14
         return () => {}
       },
     } as never)
+    root.provide('commands' as never, {
+      register(cmd: { name: string; handler: (inv: { rawInput: string; agent?: unknown }) => { kind: string; text: string } }) {
+        if (cmd.name === 'cu') cuCommand = cmd
+        return () => { if (cuCommand === cmd) cuCommand = undefined }
+      },
+    } as never)
 
     const fiber = root.plugin({ name: 'test-cu', inject: ['tools', 'attachments'], apply }, { defaultSessionEnabled: false })
     await new Promise(resolve => setTimeout(resolve, 20))
@@ -225,6 +257,15 @@ describe.skipIf(process.platform !== 'win32')('per-session host integration (#14
       expect(childOfA.denied.has('computer')).toBe(true)
       expect(guards.some(g => g({ name: 'computer', agent: sessionA }) !== undefined)).toBe(true)
       expect(renderPrompt(sessionA)).toBe('')
+
+      // Toggle via /cu slash command and verify live sync.
+      expect(cuCommand).toBeDefined()
+      expect(cuCommand!.handler({ rawInput: 'on', agent: sessionA })).toMatchObject({ kind: 'success' })
+      expect(sessionA.denied.size).toBe(0)
+      expect(childOfA.denied.size).toBe(0)
+      expect(cuCommand!.handler({ rawInput: 'toggle', agent: sessionA })).toMatchObject({ kind: 'success' })
+      expect(sessionA.denied.has('computer')).toBe(true)
+      expect(cuCommand!.handler({ rawInput: 'badarg', agent: sessionA })).toMatchObject({ kind: 'error' })
 
       // Disposal lifts active restriction cleanly.
       root.emit('agent/disposed', { agent: sessionA as never })

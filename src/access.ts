@@ -38,6 +38,29 @@ const ALIASES: Record<string, string[]> = {
 
 const DEFAULT_BLOCKED = ['1password', 'bitwarden', 'keepass', 'keepassxc', 'lastpass', 'dashlane', 'enpass', 'nordpass', 'proton pass']
 
+/** Command interpreters and script hosts refused by open_application so it never acts as a hidden shell. */
+const COMMAND_INTERPRETERS = new Set([
+  'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta',
+  'rundll32', 'regsvr32', 'msiexec', 'conhost', 'schtasks', 'forfiles',
+  'wsl', 'bash', 'sh', '命令提示符',
+])
+
+/**
+ * True when an open_application target refers to a command interpreter or
+ * script host (with or without path/extension/arguments).
+ */
+export function isCommandInterpreter(target: string): boolean {
+  const trimmed = target.trim()
+  if (trimmed === '' || /^https?:\/\//i.test(trimmed)) return false
+  const first = trimmed.startsWith('"')
+    ? trimmed.slice(1).split('"')[0] ?? ''
+    : trimmed.split(/\s+/)[0] ?? ''
+  const base = normalizeApp((first.split(/[\\/]/).pop() ?? first).replace(/\.(exe|com|bat|cmd)$/i, ''))
+  if (COMMAND_INTERPRETERS.has(base)) return true
+  const whole = normalizeApp(trimmed.replace(/\.(exe|com|bat|cmd)$/i, ''))
+  return COMMAND_INTERPRETERS.has(whole)
+}
+
 export function normalizeApp(name: string): string {
   return name.trim().toLowerCase().replace(/\.exe$/, '').replace(/\s+/g, ' ')
 }

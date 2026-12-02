@@ -11,6 +11,7 @@ export const ENTRY_ID = 'copylee-computer-use'
 
 export const DEFAULTS: Settings = {
   accessMode: 'per-app',
+  sessionMode: 'off',
   defaultSessionEnabled: false,
   overlay: true,
   overlayLabel: 'DeepSeek Harness',
@@ -45,10 +46,14 @@ export function resolveConfig(raw: unknown): Settings {
     return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : DEFAULTS[key]
   }
   const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'quickSteps' | 'nativeHelper'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
+  const sessionMode: Settings['sessionMode'] = out.sessionMode === 'off' || out.sessionMode === 'on' || out.sessionMode === 'always'
+    ? out.sessionMode
+    : out.defaultSessionEnabled === true ? 'on' : DEFAULTS.sessionMode
   return {
     harnessUrl: typeof out.harnessUrl === 'string' ? httpOrigin(out.harnessUrl.trim()) : undefined,
     accessMode: out.accessMode === 'allow-all' || out.accessMode === 'per-app' ? out.accessMode : DEFAULTS.accessMode,
-    defaultSessionEnabled: bool('defaultSessionEnabled'),
+    sessionMode,
+    defaultSessionEnabled: sessionMode !== 'off',
     overlay: bool('overlay'),
     overlayLabel: typeof out.overlayLabel === 'string' && out.overlayLabel.trim() !== '' ? out.overlayLabel.trim().slice(0, 40) : DEFAULTS.overlayLabel,
     hostWindow: out.hostWindow === 'pet' || out.hostWindow === 'card' || out.hostWindow === 'minimize' || out.hostWindow === 'keep'

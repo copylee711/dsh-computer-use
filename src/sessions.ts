@@ -18,6 +18,7 @@ interface Entry {
 
 export interface SessionResolveOptions {
   defaultEnabled?: boolean
+  alwaysOn?: boolean
   parentIds?: readonly string[]
 }
 
@@ -27,6 +28,7 @@ export interface SessionToggleStatus {
   explicit: boolean
   inherited: boolean
   defaultEnabled: boolean
+  alwaysOn: boolean
 }
 
 export interface AgentLineageLike {
@@ -101,6 +103,7 @@ export class SessionGate {
 
   /** Effective enabled state for `sessionId`, inheriting ancestors before falling back to `defaultEnabled`. */
   isEnabled(sessionId: string | undefined, options: SessionResolveOptions = {}): boolean {
+    if (options.alwaysOn === true) return true
     if (sessionId) {
       const own = this.entries.get(sessionId)
       if (own !== undefined) return own.enabled
@@ -116,20 +119,24 @@ export class SessionGate {
 
   /** Inspect the resolved state plus whether it came from an explicit choice or ancestor inheritance. */
   status(sessionId: string, options: SessionResolveOptions = {}): SessionToggleStatus {
+    const alwaysOn = options.alwaysOn === true
+    if (alwaysOn) {
+      return { sessionId, enabled: true, explicit: false, inherited: false, defaultEnabled: true, alwaysOn: true }
+    }
     const defaultEnabled = options.defaultEnabled === true
     const own = this.entries.get(sessionId)
     if (own !== undefined) {
-      return { sessionId, enabled: own.enabled, explicit: true, inherited: false, defaultEnabled }
+      return { sessionId, enabled: own.enabled, explicit: true, inherited: false, defaultEnabled, alwaysOn: false }
     }
     if (options.parentIds) {
       for (const parentId of options.parentIds) {
         const inherited = this.entries.get(parentId)
         if (inherited !== undefined) {
-          return { sessionId, enabled: inherited.enabled, explicit: false, inherited: true, defaultEnabled }
+          return { sessionId, enabled: inherited.enabled, explicit: false, inherited: true, defaultEnabled, alwaysOn: false }
         }
       }
     }
-    return { sessionId, enabled: defaultEnabled, explicit: false, inherited: false, defaultEnabled }
+    return { sessionId, enabled: defaultEnabled, explicit: false, inherited: false, defaultEnabled, alwaysOn: false }
   }
 
   /** Persist an explicit on/off choice for `sessionId`. */

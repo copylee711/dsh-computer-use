@@ -5,6 +5,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { compactLimits, describeScreenshotSize, type Display, type ScreenshotSizeInfo } from './coords.js'
 import type { Settings } from './computer.js'
+import { buildDiagnosticSnapshot, formatDiagnosticText, type DiagnosticsLog } from './diagnostics.js'
 import type { HelperLike } from './helper-client.js'
 import type { OverlayController } from './overlay.js'
 import type { ScreenshotCache } from './screenshots.js'
@@ -17,6 +18,7 @@ export const SCREENSHOTS_ROUTE = '/api/dsh-computer-use/screenshots'
 export const SCREENSHOTS_CLEAN_ROUTE = '/api/dsh-computer-use/screenshots/clean'
 export const SKILLS_ROUTE = '/api/dsh-computer-use/skills'
 export const SESSION_ROUTE = '/api/dsh-computer-use/session'
+export const DIAGNOSTICS_ROUTE = '/api/dsh-computer-use/diagnostics'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
@@ -152,27 +154,74 @@ export function sessionRoute(
   sync: () => void,
 ): Handler {
   return async (req, res) => {
+    const s = settings()
+    const alwaysOn = s.sessionMode === 'always'
     if (req.method === 'POST') {
       const input = await body(req)
       const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
       if (sessionId === '') { json(res, 400, { ok: false, error: 'sessionId is required' }); return }
       if (typeof input.enabled !== 'boolean') { json(res, 400, { ok: false, error: 'enabled must be a boolean' }); return }
-      gate.set(sessionId, input.enabled)
+      if (!alwaysOn) gate.set(sessionId, input.enabled)
       sync()
       const state: SessionToggleStatus = gate.status(sessionId, {
-        defaultEnabled: settings().defaultSessionEnabled,
+        defaultEnabled: s.defaultSessionEnabled,
+        alwaysOn,
         parentIds: parentIdsFor(sessionId),
       })
-      json(res, 200, { ok: true, ...state })
+      json(res, 200, { ok: true, ...state, showPill: !alwaysOn })
       return
     }
     const url = new URL(req.url ?? SESSION_ROUTE, 'http://127.0.0.1')
     const sessionId = (url.searchParams.get('sessionId') ?? '').trim()
     if (sessionId === '') { json(res, 400, { ok: false, error: 'sessionId is required' }); return }
     const state: SessionToggleStatus = gate.status(sessionId, {
-      defaultEnabled: settings().defaultSessionEnabled,
+      defaultEnabled: s.defaultSessionEnabled,
+      alwaysOn,
       parentIds: parentIdsFor(sessionId),
     })
-    json(res, 200, { ok: true, ...state })
+    json(res, 200, { ok: true, ...state, showPill: !alwaysOn })
+  }
+}
+
+/** Export a sanitized diagnostic report (plain text by default, or JSON with ?format=json). */
+export function diagnosticsRoute(
+  helper: HelperLike & { available?: boolean },
+  settings: () => Settings,
+  diagnostics: DiagnosticsLog,
+  pluginVersion: string,
+): Handler {
+  return async (req, res) => {
+    const s = settings()
+    let displays: Display[] = []
+    let helperStatus: 'ready' | 'error' = 'ready'
+    let helperError: string | undefined
+    try {
+      displays = await helper.call<Display[]>('displays', {}, 15_000)
+    } catch (error) {
+      helperStatus = 'error'
+      helperError = error instanceof Error ? error.message : String(error)
+    }
+    const snapshot = buildDiagnosticSnapshot({
+      pluginVersion,
+      settings: s,
+      displays,
+      helperStatus,
+      ...(helperError ? { helperError } : {}),
+      nativeAvailable: helper.available === true,
+      recentCalls: diagnostics.recent(),
+    })
+    const url = new URL(req.url ?? DIAGNOSTICS_ROUTE, 'http://127.0.0.1')
+    if (url.searchParams.get('format') === 'json') {
+      json(res, 200, { ok: true, ...snapshot })
+      return
+    }
+    const text = formatDiagnosticText(snapshot)
+    const stamp = snapshot.generatedAt.slice(0, 10)
+    res.writeHead(200, {
+      'content-type': 'text/plain; charset=utf-8',
+      'content-disposition': `attachment; filename="dsh-computer-use-diagnostics-${stamp}.txt"`,
+      'cache-control': 'no-store',
+    })
+    res.end(text)
   }
 }

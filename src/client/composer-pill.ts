@@ -15,6 +15,8 @@ interface SessionState {
   explicit?: boolean
   inherited?: boolean
   defaultEnabled?: boolean
+  alwaysOn?: boolean
+  showPill?: boolean
 }
 
 export interface ComposerPillProps {
@@ -25,6 +27,8 @@ const h = React.createElement
 
 /** Client-side cache so switching between sessions does not flash stale state. */
 const cache = new Map<string, boolean>()
+/** Remember whether Settings hides the pill ("总是开启" mode) so remounts do not flash it. */
+let cachedHidden: boolean | undefined
 
 const PILL_CSS = `
 .cl-cu-pill {
@@ -110,7 +114,8 @@ export function createComposerPill(subscribeSettings?: (listener: () => void) =>
   return function ComposerPill(props: ComposerPillProps) {
     const sessionId = typeof props?.sessionId === 'string' && props.sessionId.trim() !== '' ? props.sessionId : undefined
     const [enabled, setEnabled] = React.useState<boolean>(() => (sessionId ? cache.get(sessionId) ?? false : false))
-    const [ready, setReady] = React.useState<boolean>(() => (sessionId ? cache.has(sessionId) : false))
+    const [hidden, setHidden] = React.useState<boolean>(() => cachedHidden === true)
+    const [ready, setReady] = React.useState<boolean>(() => (sessionId ? cache.has(sessionId) && cachedHidden !== undefined : false))
     const [busy, setBusy] = React.useState(false)
 
     React.useEffect(() => { ensureStyle() }, [])
@@ -122,8 +127,11 @@ export function createComposerPill(subscribeSettings?: (listener: () => void) =>
         const body = await res.json() as SessionState
         if (cancelled.current) return
         const value = body.enabled === true
+        const hidePill = body.alwaysOn === true || body.showPill === false
         cache.set(id, value)
+        cachedHidden = hidePill
         setEnabled(value)
+        setHidden(hidePill)
         setReady(true)
       } catch {
         if (!cancelled.current) setReady(true)
@@ -133,8 +141,9 @@ export function createComposerPill(subscribeSettings?: (listener: () => void) =>
     React.useEffect(() => {
       if (!sessionId) return
       const cancelled = { current: false }
-      if (cache.has(sessionId)) {
+      if (cache.has(sessionId) && cachedHidden !== undefined) {
         setEnabled(cache.get(sessionId)!)
+        setHidden(cachedHidden)
         setReady(true)
       } else {
         setEnabled(false)
@@ -148,7 +157,7 @@ export function createComposerPill(subscribeSettings?: (listener: () => void) =>
       }
     }, [sessionId, fetchState])
 
-    if (!sessionId) return null
+    if (!sessionId || hidden || (!ready && cachedHidden !== false)) return null
 
     const zh = isZh()
     const label = zh ? '电脑控制' : 'Computer'

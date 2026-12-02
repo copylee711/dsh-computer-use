@@ -27,6 +27,7 @@ class FakeHelper implements HelperLike {
   /** UI Automation elements the window reports; a function lets a test change them between looks. */
   elements: unknown[] | (() => unknown[]) = []
   windowText = { text: '', length: 0, truncated: false, source: 'none' }
+  ocrResult: { language: string; text: string; lines: Array<{ text: string; x: number; y: number; width: number; height: number; words?: Array<{ text: string; x: number; y: number; width: number; height: number }> }> } = { language: 'zh-Hans-CN', text: '', lines: [] }
   private listeners = new Set<(event: HelperEvent) => void>()
   async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
     this.calls.push({ cmd, args })
@@ -43,6 +44,7 @@ class FakeHelper implements HelperLike {
       windows: [CHROME, HOST],
       cursor: { x: 10, y: 10 },
       text: { ...this.foreground, ...this.windowText },
+      ocr: { ...this.foreground, x: 0, y: 0, width: 2560, height: 1600, ...this.ocrResult },
     }
     return (answers[cmd] ?? null) as T
   }
@@ -883,5 +885,53 @@ describe('click target metadata and repeat warning (#17)', () => {
     }
     const r = await t.run('computer', { action: 'right_click', coordinate: [120, 80] })
     expect(r.text).toContain('same spot clicked 4 times — screenshot before clicking again')
+  })
+})
+
+describe('Windows OCR fallback and interpreter launch guard', () => {
+  it('reads visible text and clickable centers with ui_elements ocr=true', async () => {
+    const t = setup({ mode: 'allow-all' })
+    t.helper.ocrResult = {
+      language: 'zh-Hans-CN',
+      text: '确认提交\n取消',
+      lines: [
+        { text: '确认提交', x: 1000, y: 600, width: 200, height: 40, words: [{ text: '确认提交', x: 1000, y: 600, width: 200, height: 40 }] },
+        { text: '取消', x: 1300, y: 600, width: 100, height: 40, words: [{ text: '取消', x: 1300, y: 600, width: 100, height: 40 }] },
+      ],
+    }
+    const res = await t.run('ui_elements', { ocr: true })
+    expect(res.text).toContain('2 OCR lines (zh-Hans-CN)')
+    expect(res.text).toContain('"确认提交" @ (')
+    expect(res.text).toContain('"取消" @ (')
+  })
+
+  it('falls back to Windows OCR when ui_elements text=true finds no UIA text', async () => {
+    const t = setup({ mode: 'allow-all' })
+    t.helper.windowText = { text: '', length: 0, truncated: false, source: 'none' }
+    t.helper.ocrResult = { language: 'zh-Hans-CN', text: '画布正文内容', lines: [{ text: '画布正文内容', x: 100, y: 100, width: 300, height: 30 }] }
+    const res = await t.run('ui_elements', { text: true })
+    expect(res.text).toContain('Windows OCR')
+    expect(res.text).toContain('画布正文内容')
+  })
+
+  it('falls back to Windows OCR when target lookup encounters an empty or sparse UIA tree', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: false })
+    t.helper.elements = []
+    t.helper.ocrResult = {
+      language: 'zh-Hans-CN',
+      text: '立即登录',
+      lines: [{ text: '立即登录', x: 1000, y: 500, width: 160, height: 40, words: [{ text: '立即登录', x: 1000, y: 500, width: 160, height: 40 }] }],
+    }
+    const res = await t.run('computer', { action: 'left_click', target: '立即登录' })
+    expect(res.text).toContain('立即登录')
+    const click = t.helper.calls.find(c => c.cmd === 'click')!
+    expect([click.args.x, click.args.y]).toEqual([1080, 520])
+  })
+
+  it('refuses to launch command interpreters through open_application', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: false })
+    await expect(t.run('open_application', { name: 'cmd.exe /c whoami' })).rejects.toThrow(/Refused to launch command interpreter/)
+    await expect(t.run('open_application', { name: 'powershell' })).rejects.toThrow(/Refused to launch command interpreter/)
+    expect(t.helper.calls.some(c => c.cmd === 'launch')).toBe(false)
   })
 })

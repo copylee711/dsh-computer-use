@@ -21,6 +21,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -278,7 +279,15 @@ namespace DshComputerUse
                 case "screenshot": return Screen2.Capture(r);
                 case "settle": return Screen2.Settle(r);
                 case "cursor": { Native.POINT p; Native.GetCursorPos(out p); return Pt(p.X, p.Y); }
-                case "move": using (new PassThrough()) { Overlay.Dodge(Args.Int(r, "x", 0), Args.Int(r, "y", 0)); Input.Move(Args.Int(r, "x", 0), Args.Int(r, "y", 0)); } return null;
+                case "move":
+                    using (new PassThrough())
+                    {
+                        int mx = Args.Int(r, "x", 0), my = Args.Int(r, "y", 0);
+                        Overlay.Dodge(mx, my);
+                        Input.Move(mx, my);
+                        if (Overlay.ShowClickTarget) Overlay.MarkPointer(mx, my, "DSH", 900);
+                    }
+                    return null;
                 case "click":
                     Native.POINT clickPoint;
                     if (Args.Has(r, "x")) clickPoint = new Native.POINT(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
@@ -319,6 +328,7 @@ namespace DshComputerUse
                 case "clipboard_restore": { var d = new Dictionary<string, object>(); d["restored"] = Clip.RestoreAgent(); return d; }
                 case "ui": return Uia.Elements(r);
                 case "text": return Uia.Text(r);
+                case "ocr": return Ocr.Read(r);
                 case "overlay_show": Overlay.ExcludeFromCapture = Args.Bool(r, "excludeFromCapture", true); Overlay.Show(r); return null;
                 case "overlay_pause": Overlay.SetPaused(Args.Bool(r, "paused", false)); return null;
                 case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));
@@ -454,14 +464,11 @@ namespace DshComputerUse
 
         static ImageCodecInfo jpegCodec;
 
-        public static Dictionary<string, object> Capture(Dictionary<string, object> r)
+        public static Bitmap Grab(int x, int y, int w, int h, out string via)
         {
-            int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
-            int ow = Args.Int(r, "outWidth", w), oh = Args.Int(r, "outHeight", h);
-            int quality = Args.Int(r, "quality", 80);
-            if (w <= 0 || h <= 0 || ow <= 0 || oh <= 0) throw new Exception("invalid capture size");
-            string via = "blt";
-            using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+            via = "blt";
+            var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+            try
             {
                 using (var g = Graphics.FromImage(bmp))
                 {
@@ -472,7 +479,6 @@ namespace DshComputerUse
                     // the card (no flicker). Fallback: hide the card for one BitBlt.
                     bool done = false;
                     var area = new Rectangle(x, y, w, h);
-                    via = "blt";
                     if (CardLayer.Covers(area))
                     {
                         g.ReleaseHdc(dst);
@@ -493,6 +499,24 @@ namespace DshComputerUse
                     }
                     Native.ReleaseDC(IntPtr.Zero, src);
                 }
+                return bmp;
+            }
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
+        }
+
+        public static Dictionary<string, object> Capture(Dictionary<string, object> r)
+        {
+            int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
+            int ow = Args.Int(r, "outWidth", w), oh = Args.Int(r, "outHeight", h);
+            int quality = Args.Int(r, "quality", 80);
+            if (w <= 0 || h <= 0 || ow <= 0 || oh <= 0) throw new Exception("invalid capture size");
+            string via;
+            using (var bmp = Grab(x, y, w, h, out via))
+            {
                 // compare: report "unchanged" instead of an identical image; mark: remember for next time.
                 bool compare = Args.Bool(r, "compare", false), mark = Args.Bool(r, "mark", false) || compare;
                 if (mark)
@@ -551,6 +575,298 @@ namespace DshComputerUse
                     }
                 }
                 finally { if (scaled != null) scaled.Dispose(); }
+            }
+        }
+    }
+
+    /**
+     * Built-in Windows 10/11 OCR via WinRT reflection (Windows.Media.Ocr).
+     * Zero extra compile references or native DLLs: falls back cleanly if the
+     * host OS has no WinRT OCR language pack installed.
+     */
+    internal static class Ocr
+    {
+        static Type tEngine, tDecoder, tStream, tWriter, tAsyncInfo;
+        static object cachedEngine;
+        static string cachedLanguage = "";
+        static int cachedMaxDim = 2600;
+        static bool initTried;
+
+        static void EnsureTypes()
+        {
+            if (initTried) return;
+            initTried = true;
+            tEngine = Type.GetType("Windows.Media.Ocr.OcrEngine, Windows.Media, ContentType=WindowsRuntime", false);
+            tDecoder = Type.GetType("Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime", false);
+            tStream = Type.GetType("Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage, ContentType=WindowsRuntime", false);
+            tWriter = Type.GetType("Windows.Storage.Streams.DataWriter, Windows.Storage, ContentType=WindowsRuntime", false);
+            tAsyncInfo = Type.GetType("Windows.Foundation.IAsyncInfo, Windows.Foundation, ContentType=WindowsRuntime", false);
+            if (tEngine == null || tDecoder == null || tStream == null || tWriter == null || tAsyncInfo == null) return;
+            try
+            {
+                var create = tEngine.GetMethod("TryCreateFromUserProfileLanguages", BindingFlags.Public | BindingFlags.Static);
+                if (create != null) cachedEngine = create.Invoke(null, null);
+                if (cachedEngine != null)
+                {
+                    object lang = GetProp(cachedEngine, "RecognizerLanguage");
+                    if (lang != null) cachedLanguage = Convert.ToString(GetProp(lang, "LanguageTag")) ?? "";
+                    var maxProp = tEngine.GetProperty("MaxImageDimension", BindingFlags.Public | BindingFlags.Static);
+                    if (maxProp != null)
+                    {
+                        int dim = Convert.ToInt32(maxProp.GetValue(null, null));
+                        if (dim >= 512) cachedMaxDim = dim;
+                    }
+                }
+            }
+            catch (Exception) { cachedEngine = null; }
+        }
+
+        static MethodInfo FindMethod(Type t, string name, int argCount)
+        {
+            if (t == null) return null;
+            foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                if (m.Name == name && m.GetParameters().Length == argCount) return m;
+            foreach (var iface in t.GetInterfaces())
+                foreach (var m in iface.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                    if (m.Name == name && m.GetParameters().Length == argCount) return m;
+            return null;
+        }
+
+        static object Invoke(object target, string name, params object[] args)
+        {
+            var m = FindMethod(target.GetType(), name, args == null ? 0 : args.Length);
+            if (m == null) throw new Exception("WinRT method not found: " + name);
+            return m.Invoke(target, args);
+        }
+
+        static object InvokeAsync(object target, string name, int timeoutMs, params object[] args)
+        {
+            var m = FindMethod(target.GetType(), name, args == null ? 0 : args.Length);
+            if (m == null) throw new Exception("WinRT method not found: " + name);
+            object op = m.Invoke(target, args);
+            return AwaitWinRt(op, m.ReturnType, timeoutMs);
+        }
+
+        static object GetProp(object target, string name)
+        {
+            var t = target.GetType();
+            var p = t.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (p != null) return p.GetValue(target, null);
+            foreach (var iface in t.GetInterfaces())
+            {
+                p = iface.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                if (p != null) return p.GetValue(target, null);
+            }
+            return null;
+        }
+
+        static object AwaitWinRt(object asyncOp, Type asyncType, int timeoutMs)
+        {
+            if (asyncOp == null) return null;
+            var statusProp = tAsyncInfo.GetProperty("Status");
+            var errProp = tAsyncInfo.GetProperty("ErrorCode");
+            var watch = Stopwatch.StartNew();
+            while (true)
+            {
+                int status = Convert.ToInt32(statusProp.GetValue(asyncOp, null));
+                if (status == 1) // Completed
+                {
+                    var getResults = FindMethod(asyncType, "GetResults", 0) ?? FindMethod(asyncOp.GetType(), "GetResults", 0);
+                    return getResults != null ? getResults.Invoke(asyncOp, null) : null;
+                }
+                if (status == 2) throw new Exception("Windows OCR operation was cancelled");
+                if (status == 3)
+                {
+                    object err = errProp != null ? errProp.GetValue(asyncOp, null) : null;
+                    throw new Exception("Windows OCR failed: " + (err != null ? err.ToString() : "unknown error"));
+                }
+                if (watch.ElapsedMilliseconds >= timeoutMs)
+                {
+                    try { var cancel = tAsyncInfo.GetMethod("Cancel"); if (cancel != null) cancel.Invoke(asyncOp, null); } catch (Exception) { }
+                    throw new Exception("Windows OCR timed out");
+                }
+                Thread.Sleep(5);
+            }
+        }
+
+        static bool IsCjk(char c)
+        {
+            return (c >= '\u4E00' && c <= '\u9FFF') || (c >= '\u3400' && c <= '\u4DBF')
+                || (c >= '\u3000' && c <= '\u303F') || (c >= '\uFF00' && c <= '\uFFEF');
+        }
+
+        /** Collapse spaces Windows.Media.Ocr inserts between adjacent CJK characters. */
+        static string CleanLineText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == ' ' && sb.Length > 0 && i + 1 < s.Length && IsCjk(sb[sb.Length - 1]) && IsCjk(s[i + 1]))
+                    continue;
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        static void TryDispose(object obj)
+        {
+            var d = obj as IDisposable;
+            if (d != null) { try { d.Dispose(); } catch (Exception) { } }
+        }
+
+        public static Dictionary<string, object> Read(Dictionary<string, object> r)
+        {
+            EnsureTypes();
+            if (cachedEngine == null)
+                throw new Exception("Windows OCR is not available on this system (no OCR language pack found).");
+
+            int x, y, w, h;
+            var meta = new Dictionary<string, object>();
+            if (Args.Has(r, "width") && Args.Has(r, "height"))
+            {
+                x = Args.Int(r, "x", 0);
+                y = Args.Int(r, "y", 0);
+                w = Args.Int(r, "width", 0);
+                h = Args.Int(r, "height", 0);
+            }
+            else
+            {
+                IntPtr hwnd = Args.Has(r, "hwnd") ? new IntPtr(Convert.ToInt64(r["hwnd"])) : Native.GetForegroundWindow();
+                var desc = Windows.Describe(hwnd);
+                if (desc.Count == 0) throw new Exception("No target window found for OCR.");
+                foreach (var kv in desc) meta[kv.Key] = kv.Value;
+                var vs = SystemInformation.VirtualScreen;
+                int rx = Convert.ToInt32(desc["x"]), ry = Convert.ToInt32(desc["y"]);
+                int rw = Convert.ToInt32(desc["width"]), rh = Convert.ToInt32(desc["height"]);
+                int left = Math.Max(vs.Left, rx);
+                int top = Math.Max(vs.Top, ry);
+                int right = Math.Min(vs.Right, rx + rw);
+                int bottom = Math.Min(vs.Bottom, ry + rh);
+                x = left; y = top; w = right - left; h = bottom - top;
+            }
+            if (w <= 2 || h <= 2) throw new Exception("Target area is too small for OCR.");
+
+            string via;
+            using (var rawBmp = Screen2.Grab(x, y, w, h, out via))
+            {
+                double scale = 1.0;
+                int maxSide = Math.Max(w, h);
+                if (maxSide > cachedMaxDim) scale = (double)cachedMaxDim / maxSide;
+                Bitmap work = rawBmp;
+                Bitmap resized = null;
+                byte[] pngBytes;
+                try
+                {
+                    if (scale < 1.0)
+                    {
+                        int nw = Math.Max(1, (int)Math.Round(w * scale));
+                        int nh = Math.Max(1, (int)Math.Round(h * scale));
+                        resized = new Bitmap(nw, nh, PixelFormat.Format24bppRgb);
+                        using (var g = Graphics.FromImage(resized))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.DrawImage(rawBmp, 0, 0, nw, nh);
+                        }
+                        work = resized;
+                    }
+                    using (var ms = new MemoryStream())
+                    {
+                        work.Save(ms, ImageFormat.Png);
+                        pngBytes = ms.ToArray();
+                    }
+                }
+                finally { if (resized != null) resized.Dispose(); }
+
+                object ras = null, writer = null, softwareBitmap = null;
+                try
+                {
+                    ras = Activator.CreateInstance(tStream);
+                    writer = Activator.CreateInstance(tWriter, new object[] { ras });
+                    Invoke(writer, "WriteBytes", new object[] { pngBytes });
+                    InvokeAsync(writer, "StoreAsync", 8000);
+                    InvokeAsync(writer, "FlushAsync", 8000);
+                    Invoke(writer, "DetachStream");
+                    TryDispose(writer); writer = null;
+                    Invoke(ras, "Seek", new object[] { (ulong)0 });
+
+                    MethodInfo createDecoder = null;
+                    foreach (var m in tDecoder.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                        if (m.Name == "CreateAsync" && m.GetParameters().Length == 1) { createDecoder = m; break; }
+                    if (createDecoder == null) throw new Exception("BitmapDecoder.CreateAsync not found");
+                    object decoder = AwaitWinRt(createDecoder.Invoke(null, new object[] { ras }), createDecoder.ReturnType, 8000);
+                    if (decoder == null) throw new Exception("BitmapDecoder returned null");
+                    softwareBitmap = InvokeAsync(decoder, "GetSoftwareBitmapAsync", 8000);
+                    if (softwareBitmap == null) throw new Exception("GetSoftwareBitmapAsync returned null");
+                    object ocrResult = InvokeAsync(cachedEngine, "RecognizeAsync", 10000, new object[] { softwareBitmap });
+                    if (ocrResult == null) throw new Exception("OcrEngine.RecognizeAsync returned null");
+
+                    var linesOut = new List<object>();
+                    var allLines = new List<string>();
+                    double invScale = 1.0 / scale;
+                    var rawLines = GetProp(ocrResult, "Lines") as IEnumerable;
+                    if (rawLines != null)
+                    {
+                        foreach (var line in rawLines)
+                        {
+                            string lineText = CleanLineText(Convert.ToString(GetProp(line, "Text")) ?? "");
+                            if (lineText.Trim().Length == 0) continue;
+                            var wordsOut = new List<object>();
+                            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+                            var rawWords = GetProp(line, "Words") as IEnumerable;
+                            if (rawWords != null)
+                            {
+                                foreach (var word in rawWords)
+                                {
+                                    string wt = Convert.ToString(GetProp(word, "Text")) ?? "";
+                                    object rect = GetProp(word, "BoundingRect");
+                                    if (rect == null) continue;
+                                    double wx = Convert.ToDouble(GetProp(rect, "X")) * invScale;
+                                    double wy = Convert.ToDouble(GetProp(rect, "Y")) * invScale;
+                                    double ww = Convert.ToDouble(GetProp(rect, "Width")) * invScale;
+                                    double wh = Convert.ToDouble(GetProp(rect, "Height")) * invScale;
+                                    if (wx < minX) minX = wx;
+                                    if (wy < minY) minY = wy;
+                                    if (wx + ww > maxX) maxX = wx + ww;
+                                    if (wy + wh > maxY) maxY = wy + wh;
+                                    var wd = new Dictionary<string, object>();
+                                    wd["text"] = wt;
+                                    wd["x"] = x + (int)Math.Round(wx);
+                                    wd["y"] = y + (int)Math.Round(wy);
+                                    wd["width"] = Math.Max(1, (int)Math.Round(ww));
+                                    wd["height"] = Math.Max(1, (int)Math.Round(wh));
+                                    wordsOut.Add(wd);
+                                }
+                            }
+                            if (minX == double.MaxValue) continue;
+                            var ld = new Dictionary<string, object>();
+                            ld["text"] = lineText;
+                            ld["x"] = x + (int)Math.Round(minX);
+                            ld["y"] = y + (int)Math.Round(minY);
+                            ld["width"] = Math.Max(1, (int)Math.Round(maxX - minX));
+                            ld["height"] = Math.Max(1, (int)Math.Round(maxY - minY));
+                            ld["words"] = wordsOut;
+                            linesOut.Add(ld);
+                            allLines.Add(lineText);
+                        }
+                    }
+
+                    meta["language"] = cachedLanguage;
+                    meta["x"] = x;
+                    meta["y"] = y;
+                    meta["width"] = w;
+                    meta["height"] = h;
+                    meta["text"] = string.Join("\n", allLines.ToArray());
+                    meta["lines"] = linesOut;
+                    return meta;
+                }
+                finally
+                {
+                    TryDispose(softwareBitmap);
+                    TryDispose(writer);
+                    TryDispose(ras);
+                }
             }
         }
     }
@@ -703,8 +1019,8 @@ namespace DshComputerUse
             if (showTarget)
             {
                 string preVerb = count >= 3 ? "三击" : count == 2 ? "双击" : button == "right" ? "右键" : button == "middle" ? "中键" : "点击";
-                Overlay.Mark(x, y, preVerb + " " + coordLabel, Color.FromArgb(217, 119, 87), 2000, false);
-                Thread.Sleep(200);
+                Overlay.Mark(x, y, preVerb + " " + coordLabel, Color.FromArgb(217, 119, 87), 2000, false, false);
+                Thread.Sleep(160);
             }
             else if (moved)
             {
@@ -749,7 +1065,9 @@ namespace DshComputerUse
             int x1 = Args.Int(r, "x1", 0), y1 = Args.Int(r, "y1", 0), x2 = Args.Int(r, "x2", 0), y2 = Args.Int(r, "y2", 0);
             uint down, up; Flags(Args.Str(r, "button", "left"), out down, out up);
             Overlay.Dodge(x1, y1); Overlay.Dodge(x2, y2);
-            Move(x1, y1); Thread.Sleep(40);
+            Move(x1, y1);
+            if (Overlay.ShowClickTarget) Overlay.MarkPointer(x1, y1, "拖动", 1200);
+            Thread.Sleep(40);
             Send(new List<Native.INPUT> { Mouse(down, 0) });
             try
             {
@@ -763,12 +1081,17 @@ namespace DshComputerUse
                 Thread.Sleep(60);
             }
             finally { Send(new List<Native.INPUT> { Mouse(up, 0) }); }
+            if (Overlay.ShowClickTarget) Overlay.MarkPointer(x2, y2, "已拖动", 1200);
             return null;
         }
 
         public static object Scroll(Dictionary<string, object> r)
         {
-            if (Args.Has(r, "x")) { int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0); Overlay.Dodge(x, y); Move(x, y); Thread.Sleep(30); }
+            int sx = 0, sy = 0;
+            bool hasPos = Args.Has(r, "x");
+            if (hasPos) { sx = Args.Int(r, "x", 0); sy = Args.Int(r, "y", 0); Overlay.Dodge(sx, sy); Move(sx, sy); Thread.Sleep(30); }
+            else { Native.POINT p; if (Native.GetCursorPos(out p)) { sx = p.X; sy = p.Y; } }
+            if (Overlay.ShowClickTarget) Overlay.MarkPointer(sx, sy, "滚动", 900);
             int dx = Args.Int(r, "dx", 0), dy = Args.Int(r, "dy", 0);
             var mods = Args.Ints(r, "modifiers");
             Modifiers(mods, false);
@@ -2889,16 +3212,40 @@ namespace DshComputerUse
             }
         }
 
-        static Bitmap DrawMark(string text, Color color, float scale, bool labelAbove, out int cx, out int cy)
+        /**
+         * Collaborative Codex-style cursor badge: the corner nearest the pointer
+         * tip stays tight (2px), while the other three corners are smoothly rounded.
+         */
+        static GraphicsPath TagShape(RectangleF r, bool flipX, bool flipY, float scale)
         {
-            float s = Math.Max(0.75f, scale);
+            float tight = 2f * scale;
+            float round = 7f * scale;
+            float tl = (!flipX && !flipY) ? tight : round;
+            float tr = (flipX && !flipY) ? tight : round;
+            float br = (flipX && flipY) ? tight : round;
+            float bl = (!flipX && flipY) ? tight : round;
+            var p = new GraphicsPath();
+            p.AddArc(r.X, r.Y, tl * 2f, tl * 2f, 180, 90);
+            p.AddArc(r.Right - tr * 2f, r.Y, tr * 2f, tr * 2f, 270, 90);
+            p.AddArc(r.Right - br * 2f, r.Bottom - br * 2f, br * 2f, br * 2f, 0, 90);
+            p.AddArc(r.X, r.Bottom - bl * 2f, bl * 2f, bl * 2f, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        /**
+         * Draw a sleek Codex-style collaborative AI pointer cursor whose tip sits
+         * pixel-exact at (cx, cy): soft radial spotlight glow, crisp filled vector
+         * arrow with white outline, attached rounded name-tag pill (auto-flipping
+         * at all 4 screen edges), and a subtle click ripple ring on post-click.
+         */
+        static Bitmap DrawMark(string text, Color color, float scale, bool flipX, bool flipY, bool ripple, out int cx, out int cy)
+        {
+            float s = Math.Max(0.75f, Math.Min(3f, scale));
             float px = 1.333f * s;
-            float ringR = 18f * s;
-            float arm = 25f * s;
-            float gap = 6f * s;
+            float glowR = (ripple ? 20f : 16f) * s;
             float pad = 4f * s;
-            float labelGap = 6f * s;
-            using (var font = new Font("Microsoft YaHei UI", 8.5f * px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var font = new Font("Microsoft YaHei UI", 8f * px, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var probe = new Bitmap(1, 1))
             using (var mg = Graphics.FromImage(probe))
             using (var fmt = new StringFormat(StringFormat.GenericTypographic))
@@ -2906,15 +3253,23 @@ namespace DshComputerUse
                 mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
                 SizeF textSize = string.IsNullOrEmpty(text) ? SizeF.Empty : mg.MeasureString(text, font, 10000, fmt);
-                float pillPadX = 8f * s, pillPadY = 3f * s;
-                float pillW = textSize.Width > 0 ? textSize.Width + 2f * pillPadX : 0f;
-                float pillH = textSize.Height > 0 ? textSize.Height + 2f * pillPadY : 0f;
-                float ringSpan = 2f * (arm + pad);
-                int W = (int)Math.Ceiling(Math.Max(ringSpan, pillW + 2f * pad));
-                if (W % 2 == 1) W++;
-                int H = (int)Math.Ceiling(ringSpan + (pillH > 0 ? labelGap + pillH + pad : 0f));
-                cx = W / 2;
-                cy = labelAbove && pillH > 0 ? (int)Math.Round(pad + pillH + labelGap + arm) : (int)Math.Round(pad + arm);
+                float pillPadX = 7f * s;
+                float pillW = textSize.Width > 0 ? (float)Math.Ceiling(textSize.Width + 2f * pillPadX) : 0f;
+                float pillH = textSize.Height > 0 ? Math.Max(19f * s, (float)Math.Ceiling(textSize.Height + 5f * s)) : 0f;
+
+                // Offsets relative to the pointer tip at (0, 0).
+                float tagX = flipX ? (-10f * s - pillW) : (13f * s);
+                float tagY = flipY ? (-10f * s - pillH) : (15f * s);
+
+                float minX = Math.Min(-glowR, pillW > 0 ? tagX : 0f) - pad;
+                float maxX = Math.Max(glowR, Math.Max(14f * s, pillW > 0 ? tagX + pillW : 0f)) + pad;
+                float minY = Math.Min(-glowR, pillH > 0 ? tagY : 0f) - pad;
+                float maxY = Math.Max(glowR, Math.Max(22f * s, pillH > 0 ? tagY + pillH : 0f)) + pad;
+
+                int W = Math.Max(1, (int)Math.Ceiling(maxX - minX));
+                int H = Math.Max(1, (int)Math.Ceiling(maxY - minY));
+                cx = (int)Math.Round(-minX);
+                cy = (int)Math.Round(-minY);
 
                 var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(bmp))
@@ -2923,42 +3278,81 @@ namespace DshComputerUse
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                    // Soft tinted halo inside the ring so the mark reads clearly in screenshots.
-                    using (var fill = new SolidBrush(Color.FromArgb(40, color)))
-                        g.FillEllipse(fill, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
-                    // High-contrast dark outline behind the colored ring & crosshair.
-                    using (var halo = new Pen(Color.FromArgb(180, 20, 20, 20), Math.Max(3.5f, 4.2f * s)))
-                        g.DrawEllipse(halo, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
-                    using (var pen = new Pen(Color.FromArgb(245, color), Math.Max(2f, 2.6f * s)))
+                    // 1. Soft radial spotlight centered right under the tip (cx, cy).
+                    using (var spot = new GraphicsPath())
                     {
-                        g.DrawEllipse(pen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
-                        g.DrawLine(pen, cx - arm, cy, cx - gap, cy);
-                        g.DrawLine(pen, cx + gap, cy, cx + arm, cy);
-                        g.DrawLine(pen, cx, cy - arm, cx, cy - gap);
-                        g.DrawLine(pen, cx, cy + gap, cx, cy + arm);
+                        spot.AddEllipse(cx - glowR, cy - glowR, glowR * 2f, glowR * 2f);
+                        using (var glow = new PathGradientBrush(spot))
+                        {
+                            glow.CenterPoint = new PointF(cx, cy);
+                            glow.CenterColor = Color.FromArgb(ripple ? 130 : 95, color);
+                            glow.SurroundColors = new Color[] { Color.FromArgb(0, color) };
+                            g.FillPath(glow, spot);
+                        }
                     }
-                    float dotR = Math.Max(2f, 2.4f * s);
-                    using (var dot = new SolidBrush(Color.FromArgb(245, color)))
-                        g.FillEllipse(dot, cx - dotR, cy - dotR, dotR * 2f, dotR * 2f);
 
+                    // 2. Post-click delicate ripple ring so exact placement reads cleanly in screenshots.
+                    if (ripple)
+                    {
+                        float rr = 11.5f * s;
+                        using (var ringHalo = new Pen(Color.FromArgb(140, 255, 255, 255), Math.Max(2.5f, 3.2f * s)))
+                            g.DrawEllipse(ringHalo, cx - rr, cy - rr, rr * 2f, rr * 2f);
+                        using (var ring = new Pen(Color.FromArgb(230, color), Math.Max(1.6f, 2f * s)))
+                            g.DrawEllipse(ring, cx - rr, cy - rr, rr * 2f, rr * 2f);
+                    }
+
+                    // 3. Attached collaborative name-tag pill.
                     if (pillW > 0 && pillH > 0)
                     {
-                        float pillY = labelAbove ? pad : cy + arm + labelGap;
-                        var pillBox = new RectangleF((W - pillW) / 2f, pillY, pillW, pillH);
-                        using (var path = Rounded(pillBox, pillH / 2f))
+                        float bx = cx + tagX;
+                        float by = cy + tagY;
+                        var shadowRect = new RectangleF(bx, by + 1.5f * s, pillW, pillH);
+                        using (var sp = TagShape(shadowRect, flipX, flipY, s))
+                        using (var sb = new SolidBrush(Color.FromArgb(62, 0, 0, 0)))
+                            g.FillPath(sb, sp);
+
+                        var pillRect = new RectangleF(bx, by, pillW, pillH);
+                        using (var pp = TagShape(pillRect, flipX, flipY, s))
                         {
-                            using (var bg = new SolidBrush(Color.FromArgb(228, 28, 27, 26))) g.FillPath(bg, path);
-                            using (var border = new Pen(Color.FromArgb(230, color), Math.Max(1f, 1.3f * s))) g.DrawPath(border, path);
+                            using (var fill = new SolidBrush(Color.FromArgb(245, color))) g.FillPath(fill, pp);
+                            using (var border = new Pen(Color.FromArgb(235, 255, 255, 255), Math.Max(1f, 1.25f * s))) g.DrawPath(border, pp);
                         }
                         using (var fg = new SolidBrush(Color.White))
-                            g.DrawString(text, font, fg, pillBox.X + pillPadX, pillBox.Y + (pillH - textSize.Height) / 2f, fmt);
+                            g.DrawString(text, font, fg, bx + (pillW - textSize.Width) / 2f, by + (pillH - textSize.Height) / 2f - 0.5f * s, fmt);
+                    }
+
+                    // 4. Crisp vector cursor arrow whose tip sits pixel-exact at (cx, cy).
+                    var arrow = new PointF[]
+                    {
+                        new PointF(cx, cy),
+                        new PointF(cx, cy + 16.5f * s),
+                        new PointF(cx + 4.3f * s, cy + 12.8f * s),
+                        new PointF(cx + 7.4f * s, cy + 19.2f * s),
+                        new PointF(cx + 10.0f * s, cy + 17.9f * s),
+                        new PointF(cx + 6.9f * s, cy + 11.7f * s),
+                        new PointF(cx + 12.4f * s, cy + 11.4f * s),
+                    };
+                    var arrowShadow = new PointF[arrow.Length];
+                    for (int i = 0; i < arrow.Length; i++)
+                        arrowShadow[i] = new PointF(arrow[i].X + 0.8f * s, arrow[i].Y + 1.5f * s);
+                    using (var sb = new SolidBrush(Color.FromArgb(72, 0, 0, 0))) g.FillPolygon(sb, arrowShadow);
+                    using (var fill = new SolidBrush(Color.FromArgb(255, color))) g.FillPolygon(fill, arrow);
+                    using (var outline = new Pen(Color.FromArgb(248, 255, 255, 255), Math.Max(1.2f, 1.5f * s)))
+                    {
+                        outline.LineJoin = LineJoin.Round;
+                        g.DrawPolygon(outline, arrow);
                     }
                 }
                 return bmp;
             }
         }
 
-        public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable)
+        public static void MarkPointer(int x, int y, string text, int holdMs)
+        {
+            Mark(x, y, text, Accent, holdMs, false, false);
+        }
+
+        public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
         {
             Ensure();
             Ui(delegate
@@ -2971,9 +3365,12 @@ namespace DshComputerUse
                 markForm.SetCapturable(capturable || !ExcludeFromCapture);
                 float scale; Rectangle mon;
                 MonitorAt(x, y, out scale, out mon);
-                bool labelAbove = !mon.IsEmpty && y + (int)(66 * scale) > mon.Bottom;
+                float s = Math.Max(0.75f, Math.Min(3f, scale));
+                int estW = (int)((Math.Max(6, (text ?? "").Length) * 11 + 36) * s);
+                bool flipX = !mon.IsEmpty && x + estW > mon.Right;
+                bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
                 int cx, cy;
-                using (var bmp = DrawMark(text, color, scale, labelAbove, out cx, out cy))
+                using (var bmp = DrawMark(text, color, scale, flipX, flipY, ripple, out cx, out cy))
                 {
                     markForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
                 }
@@ -2989,11 +3386,11 @@ namespace DshComputerUse
             Color color;
             string verb;
             if (count >= 3) { color = Color.FromArgb(249, 115, 22); verb = "已三击"; }
-            else if (count == 2) { color = Color.FromArgb(147, 51, 234); verb = "已双击"; }
-            else if (button == "right") { color = Color.FromArgb(34, 197, 94); verb = "已右键"; }
+            else if (count == 2) { color = Color.FromArgb(139, 92, 246); verb = "已双击"; }
+            else if (button == "right") { color = Color.FromArgb(16, 185, 129); verb = "已右键"; }
             else if (button == "middle") { color = Color.FromArgb(6, 182, 212); verb = "已中键"; }
             else { color = Color.FromArgb(59, 130, 246); verb = "已单击"; }
-            Mark(x, y, verb + " " + coordLabel, color, 4000, true);
+            Mark(x, y, verb + " " + coordLabel, color, 4000, true, true);
         }
 
         static void HideMark()

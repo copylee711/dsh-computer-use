@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AccessControl, appMatches, isTransientShell } from '../src/access.js'
+import { AccessControl, appMatches, isCommandInterpreter, isTransientShell } from '../src/access.js'
 
 const chrome = { exe: 'chrome.exe', title: 'GitHub - Google Chrome' }
 const host = { exe: 'DeepSeek Harness.exe', title: '打开 chrome — DeepSeek Harness' }
@@ -60,5 +60,14 @@ describe('access control', () => {
     expect(isTransientShell({ exe: 'explorer.exe', title: '贴靠助手' })).toBe(true)
     expect(isTransientShell({ exe: 'cu-helper.exe', title: '' })).toBe(true) // the progress card's instruction box
     expect(isTransientShell({ exe: 'explorer.exe', title: '此电脑 - 文件资源管理器', className: 'CabinetWClass' } as never)).toBe(false)
+  })
+
+  it('refuses command interpreters and script hosts while allowing ordinary apps and URLs', () => {
+    for (const target of ['cmd', 'cmd.exe /c whoami', 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -c 1', 'pwsh', 'mshta.exe', 'wscript', 'rundll32', '命令提示符']) {
+      expect(isCommandInterpreter(target)).toBe(true)
+    }
+    for (const target of ['Chrome', '记事本', 'https://cmd.example.com/powershell', 'Windows Terminal', 'C:\\Program Files\\Notepad++\\notepad++.exe']) {
+      expect(isCommandInterpreter(target)).toBe(false)
+    }
   })
 })

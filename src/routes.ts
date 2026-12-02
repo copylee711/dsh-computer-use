@@ -78,7 +78,7 @@ export function previewRoute(helper: HelperLike, settings: () => Settings, overl
       label: pet ? `${s.overlayLabel} 正在操控` : `${s.overlayLabel} 正在操控你的电脑`,
       status: pet ? '预览' : '预览 · 4 秒后消失',
       icon: iconPath, iconLight: iconPath.replace(/deepseek-white\.png$/, 'deepseek-black.png'),
-      idleMs: s.userIdleMs, glow: s.overlay, pet, petOpacity: s.cardOpacity,
+      idleMs: s.userIdleMs, glow: s.overlay, pet, petSize: s.petSize, petOpacity: s.cardOpacity,
     })
     if (pet) {
       await helper.call('pet_update', {

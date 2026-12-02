@@ -15,6 +15,50 @@ export interface CancellableAgent {
 }
 
 export type HostWindowMode = 'pet' | 'card' | 'minimize' | 'keep'
+export type PetCardSize = 'compact' | 'standard' | 'detailed'
+
+/** Sanitized semantic summary of a physical user takeover action during computer control. */
+export interface UserActionEvent {
+  at: number
+  kind: 'click' | 'double_click' | 'scroll' | 'type'
+  button?: 'left' | 'right' | 'middle'
+  direction?: 'up' | 'down' | 'left' | 'right'
+  x?: number
+  y?: number
+  exe?: string
+  title?: string
+  role?: string
+  name?: string
+  password?: boolean
+  keys?: number
+}
+
+const MAX_USER_ACTIONS = 20
+
+function parseUserAction(raw: Record<string, unknown>): UserActionEvent | undefined {
+  const kind = raw.kind
+  if (kind !== 'click' && kind !== 'double_click' && kind !== 'scroll' && kind !== 'type') return undefined
+  const out: UserActionEvent = { at: Date.now(), kind }
+  if (raw.button === 'left' || raw.button === 'right' || raw.button === 'middle') out.button = raw.button
+  if (raw.direction === 'up' || raw.direction === 'down' || raw.direction === 'left' || raw.direction === 'right') out.direction = raw.direction
+  if (typeof raw.x === 'number' && Number.isFinite(raw.x)) out.x = Math.round(raw.x)
+  if (typeof raw.y === 'number' && Number.isFinite(raw.y)) out.y = Math.round(raw.y)
+  if (typeof raw.exe === 'string' && raw.exe.trim() !== '') out.exe = raw.exe.trim()
+  if (typeof raw.title === 'string' && raw.title.trim() !== '') out.title = raw.title.trim().slice(0, 80)
+  if (typeof raw.role === 'string' && raw.role.trim() !== '') out.role = raw.role.trim()
+  if (typeof raw.name === 'string' && raw.name.trim() !== '') out.name = raw.name.trim().slice(0, 60)
+  if (raw.password === true) out.password = true
+  if (typeof raw.keys === 'number' && Number.isFinite(raw.keys)) out.keys = Math.max(1, Math.round(raw.keys))
+  return out
+}
+
+function userActionCardSummary(a: UserActionEvent): string {
+  const target = a.password ? '密码框' : a.name ? `「${a.name.slice(0, 16)}」` : a.role ? a.role : a.exe ?? '桌面'
+  if (a.kind === 'double_click') return `你双击了 ${target}`
+  if (a.kind === 'click') return `你${a.button === 'right' ? '右键' : a.button === 'middle' ? '中键' : '点击'}了 ${target}`
+  if (a.kind === 'scroll') return `你滚动了 ${a.exe ?? '页面'}`
+  return `你在 ${target} 输入了文字`
+}
 
 /** The slice of a DSH assistant-stream frame the progress card reads. */
 export interface StreamFrame {
@@ -52,6 +96,7 @@ export interface OverlaySettings {
   overlay: boolean
   overlayLabel: string
   hostWindow: HostWindowMode
+  petSize: PetCardSize
   cardOpacity: number
   userIdleMs: number
 }
@@ -117,10 +162,12 @@ export class OverlayController {
   private cardOpacity = 100
   /** Paused by Esc or the pill; actions wait until resumed. */
   paused = false
-  /** When the user last typed on the physical keyboard while the overlay was up (ms epoch). */
+  /** When the user last typed or clicked physically while the overlay was up (ms epoch). */
   lastUserInput = 0
-  /** Which physical key that was (helper reason, e.g. "vk=0x41"), for the log. */
+  /** Which physical key/action that was, for the log. */
   private lastUserKey = ''
+  /** Bounded sanitized ring buffer of physical user actions since the model last saw them. */
+  private userActions: UserActionEvent[] = []
 
   constructor(
     private readonly helper: HelperLike,
@@ -134,6 +181,14 @@ export class OverlayController {
       else if (event.event === 'pause') this.paused = true
       else if (event.event === 'resume') this.paused = false
       else if (event.event === 'user_input') { this.lastUserInput = Date.now(); this.lastUserKey = event.reason ?? '' }
+      else if (event.event === 'user_action' && event.data) {
+        const parsed = parseUserAction(event.data)
+        if (!parsed) return
+        this.lastUserInput = parsed.at
+        this.lastUserKey = parsed.kind
+        this.recordUserAction(parsed)
+        this.step(userActionCardSummary(parsed))
+      }
       else if (event.event === 'message' && event.reason) {
         const agent = this.agent
         if (!agent) return
@@ -141,6 +196,38 @@ export class OverlayController {
         this.onMessage?.(agent, event.reason)
       }
     })
+  }
+
+  private recordUserAction(action: UserActionEvent): void {
+    const prev = this.userActions.at(-1)
+    // Coalesce consecutive typing bursts in the same window/control into one clean entry.
+    if (action.kind === 'type' && prev?.kind === 'type' && prev.exe === action.exe && prev.role === action.role && prev.name === action.name && action.at - prev.at < 8000) {
+      prev.keys = (prev.keys ?? 1) + (action.keys ?? 1)
+      prev.at = action.at
+      return
+    }
+    // Upgrade a freshly recorded left click into double_click instead of duplicating it.
+    if (action.kind === 'double_click' && prev?.kind === 'click' && prev.button === 'left' && action.at - prev.at <= 700
+      && prev.x !== undefined && action.x !== undefined && Math.abs(prev.x - action.x) <= 8
+      && prev.y !== undefined && action.y !== undefined && Math.abs(prev.y - action.y) <= 8) {
+      this.userActions[this.userActions.length - 1] = action
+      return
+    }
+    this.userActions.push(action)
+    if (this.userActions.length > MAX_USER_ACTIONS) this.userActions.shift()
+  }
+
+  /** Whether the user has performed physical mouse/keyboard actions not yet reported to the model. */
+  hasUserActions(): boolean {
+    return this.userActions.length > 0
+  }
+
+  /** Return and clear buffered user takeover actions so the model receives them once. */
+  drainUserActions(): UserActionEvent[] {
+    if (this.userActions.length === 0) return []
+    const items = this.userActions
+    this.userActions = []
+    return items
   }
 
   /** The agent currently driving the computer, if any. */
@@ -184,6 +271,7 @@ export class OverlayController {
     if (!this.visible) {
       this.visible = true
       this.paused = false
+      this.userActions = []
       this.starting = this.start(agent, status, settings)
       try { await this.starting } finally { this.starting = undefined }
       return
@@ -225,6 +313,7 @@ export class OverlayController {
         idleMs: settings.userIdleMs,
         glow: settings.overlay,
         pet,
+        petSize: settings.petSize,
         petOpacity: settings.cardOpacity,
         thinking: this.thinking,
       }).catch(error => this.log(`overlay: ${String(error)}`))

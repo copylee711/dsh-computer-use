@@ -11,7 +11,7 @@ import type { HelperLike } from './helper-client.js'
 import { parseKeys, parseModifiers } from './keys.js'
 import { matchTarget, type UiElement } from './target.js'
 import { splitBlocks, typingPieces } from './text.js'
-import type { CancellableAgent, HostWindowMode, OverlayController } from './overlay.js'
+import type { CancellableAgent, HostWindowMode, OverlayController, PetCardSize, UserActionEvent } from './overlay.js'
 
 export type AutoScreenshotDetail = 'standard' | 'compact'
 export type SessionMode = 'off' | 'on' | 'always'
@@ -28,6 +28,8 @@ export interface Settings {
   overlay: boolean
   overlayLabel: string
   hostWindow: HostWindowMode
+  /** Size tier for the mini progress card: compact, standard, or detailed. */
+  petSize: PetCardSize
   /** Card opacity in percent while controlling (it turns opaque when the pointer rests on it). */
   cardOpacity: number
   maxLongEdge: number
@@ -37,8 +39,10 @@ export interface Settings {
   /** Detail tier for automatic post-action screenshots: standard or compact (smaller/cheaper). */
   autoScreenshotDetail: AutoScreenshotDetail
   settleMs: number
-  /** Pause while the user types on the physical keyboard. */
+  /** Pause while the user types or clicks physically. */
   pauseOnUserInput: boolean
+  /** Feed sanitized summaries of user physical clicks/scrolls/typing back to the model when the user intervenes. */
+  reportUserActions: boolean
   /** How long the keyboard must be quiet before resuming. */
   userIdleMs: number
   /** How text is entered: stream = paste block by block, type = key by key, paste = at once. */
@@ -846,6 +850,44 @@ export class Computer {
     }
   }
 
+  /** Drain buffered physical user actions and format them in screenshot coordinates for the model. */
+  async drainUserActionNotes(): Promise<string> {
+    if (!this.settings().reportUserActions) return ''
+    return this.formatUserActions(this.overlay.drainUserActions?.() ?? [])
+  }
+
+  /** Format physical user takeover actions into concise screenshot-coordinate context for the model. */
+  private async formatUserActions(actions: readonly UserActionEvent[]): Promise<string> {
+    if (actions.length === 0) return ''
+    const lines: string[] = []
+    for (const [index, a] of actions.entries()) {
+      const coord = a.x !== undefined && a.y !== undefined
+        ? await this.toModel({ x: a.x, y: a.y }).then(p => ` at (${p.x}, ${p.y})${p.offscreen ? ' (other display)' : ''}`).catch(() => '')
+        : ''
+      const win = a.exe ? ` in ${a.exe}${a.title ? ` ("${a.title.slice(0, 50)}")` : ''}` : ''
+      const target = a.password
+        ? 'PasswordField'
+        : a.role && a.name
+          ? `${a.role} "${a.name}"`
+          : a.name
+            ? `"${a.name}"`
+            : a.role ?? ''
+      let desc: string
+      if (a.kind === 'double_click') {
+        desc = `Double-clicked${target ? ` ${target}` : ''}${coord}${win}`
+      } else if (a.kind === 'click') {
+        const verb = a.button === 'right' ? 'Right-clicked' : a.button === 'middle' ? 'Middle-clicked' : 'Left-clicked'
+        desc = `${verb}${target ? ` ${target}` : ''}${coord}${win}`
+      } else if (a.kind === 'scroll') {
+        desc = `Scrolled ${a.direction ?? 'down'}${coord}${win}`
+      } else {
+        desc = `Typed${a.keys && a.keys > 1 ? ` (${a.keys} keys)` : ''}${target ? ` into ${target}` : ''}${win}`
+      }
+      lines.push(`${index + 1}. ${desc}`)
+    }
+    return `\nRecent user actions during takeover (screenshot coordinates):\n${lines.join('\n')}\nRespect what the user just did and adapt your plan accordingly (do not undo or overwrite their changes).`
+  }
+
   /** Run one action. Returns text plus an image for screenshot/zoom. */
   async run(input: ActionInput, call: CallContext): Promise<ActionOutcome> {
     if (call.signal.aborted) throw new Error('Cancelled.')
@@ -856,9 +898,26 @@ export class Computer {
     if (await this.overlay.yieldToUser(call.signal, s.pauseOnUserInput && INPUT.has(action)) && INPUT.has(action)) {
       // The screen may have changed under the model's feet: re-plan from a fresh look.
       await this.overlay.begin(call.agent, Computer.statusOf(input))
-      const why = wasPaused ? 'the user paused computer use (Esc) and has now resumed' : 'the user was typing on the keyboard, so you were paused until they stopped'
+      const drained = s.reportUserActions ? (this.overlay.drainUserActions?.() ?? []) : []
+      const userNotes = await this.formatUserActions(drained)
+      const why = wasPaused
+        ? 'the user paused computer use (Esc) and has now resumed'
+        : drained.some(a => a.kind === 'click' || a.kind === 'double_click' || a.kind === 'scroll')
+          ? 'the user took over with mouse/keyboard, so you waited until they finished'
+          : 'the user was typing on the keyboard, so you were paused until they stopped'
       return {
-        text: `Not done: ${why}. ${action} was NOT performed. Look at the new screenshot and re-plan before acting.`,
+        text: `Not done: ${why}. ${action} was NOT performed.${userNotes}\nLook at the new screenshot and re-plan before acting.`,
+        ...(call.vision ? { image: await this.screenshot() } : {}),
+        skipped: true,
+      }
+    }
+    // User clicked/scrolled/typed between steps (already finished > userIdleMs ago): still pause once and tell the model what the user did!
+    if (s.pauseOnUserInput && s.reportUserActions && INPUT.has(action) && this.overlay.hasUserActions?.()) {
+      const drained = this.overlay.drainUserActions?.() ?? []
+      const userNotes = await this.formatUserActions(drained)
+      await this.overlay.status('检测到你刚操作了桌面，同步给 AI')
+      return {
+        text: `Not done: the user intervened on the desktop before this step. ${action} was NOT performed.${userNotes}\nLook at the new screenshot and re-plan before acting.`,
         ...(call.vision ? { image: await this.screenshot() } : {}),
         skipped: true,
       }
@@ -868,10 +927,12 @@ export class Computer {
       // Clicking into the DeepSeek Harness card is the user reading the chat, not a new task.
       if (changed && !isHostWindow(changed) && !isTransientShell(changed)) {
         await this.overlay.status('检测到窗口切换，重新查看屏幕')
+        const drained = s.reportUserActions ? (this.overlay.drainUserActions?.() ?? []) : []
+        const userNotes = await this.formatUserActions(drained)
         const image = call.vision ? await this.screenshot() : undefined
         if (!image) this.seen = changed
         return {
-          text: `Not done: since your last look the foreground window changed to ${changed.exe} ("${changed.title.slice(0, 60)}") without you acting, most likely the user opened it. ${action} was NOT performed. Look at the new screenshot and decide whether to continue there, switch back, or ask the user.`,
+          text: `Not done: since your last look the foreground window changed to ${changed.exe} ("${changed.title.slice(0, 60)}") without you acting, most likely the user opened it. ${action} was NOT performed.${userNotes}\nLook at the new screenshot and decide whether to continue there, switch back, or ask the user.`,
           ...(image ? { image } : {}),
           skipped: true,
         }
@@ -882,11 +943,13 @@ export class Computer {
     if (KEYBOARD.has(action)) await this.refocusFromHost()
     switch (action) {
       case 'screenshot': {
-        const shot = await this.takeScreenshot({ force: input.force === true, ...(input.detail ? { detail: input.detail } : {}) })
+        const drained = s.reportUserActions ? (this.overlay.drainUserActions?.() ?? []) : []
+        const userNotes = await this.formatUserActions(drained)
+        const shot = await this.takeScreenshot({ force: input.force === true || drained.length > 0, ...(input.detail ? { detail: input.detail } : {}) })
         if (shot === 'unchanged') {
-          return { text: `Screenshot unchanged for display ${this.currentIndex}: the screen looks identical to your previous screenshot (pass force: true to capture anyway).` }
+          return { text: `Screenshot unchanged for display ${this.currentIndex}: the screen looks identical to your previous screenshot (pass force: true to capture anyway).${userNotes}` }
         }
-        return { text: `Screenshot ${shot.width}x${shot.height} of display ${this.currentIndex}.`, image: shot }
+        return { text: `Screenshot ${shot.width}x${shot.height} of display ${this.currentIndex}.${userNotes}`, image: shot }
       }
       case 'zoom': {
         const shot = await this.zoom(input.region, { force: input.force === true, ...(input.detail ? { detail: input.detail } : {}) })

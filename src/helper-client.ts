@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export interface HelperEvent { event: string; reason?: string }
+export interface HelperEvent { event: string; reason?: string; data?: Record<string, unknown> }
 
 export interface HelperLike {
   call<T = unknown>(cmd: string, args?: Record<string, unknown>, timeoutMs?: number): Promise<T>
@@ -247,7 +247,7 @@ export class HelperClient implements HelperLike {
   }
 
   private handle(line: string, onReady: () => void): void {
-    let message: { id?: number | null; ok?: boolean; result?: unknown; error?: string; event?: string; reason?: string }
+    let message: { id?: number | null; ok?: boolean; result?: unknown; error?: string; event?: string; reason?: string; data?: Record<string, unknown> }
     try {
       message = JSON.parse(line) as typeof message
     } catch {
@@ -257,7 +257,13 @@ export class HelperClient implements HelperLike {
     if (typeof message.event === 'string') {
       if (message.event === 'ready') { onReady(); return }
       for (const listener of this.listeners) {
-        try { listener({ event: message.event, ...(message.reason === undefined ? {} : { reason: message.reason }) }) } catch { /* listener bug */ }
+        try {
+          listener({
+            event: message.event,
+            ...(message.reason === undefined ? {} : { reason: message.reason }),
+            ...(message.data !== undefined && message.data !== null && typeof message.data === 'object' ? { data: message.data } : {}),
+          })
+        } catch { /* listener bug */ }
       }
       return
     }

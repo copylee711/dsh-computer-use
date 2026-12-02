@@ -16,6 +16,7 @@ export const DEFAULTS: Settings = {
   overlay: true,
   overlayLabel: 'DeepSeek Harness',
   hostWindow: 'pet',
+  petSize: 'standard',
   cardOpacity: 80,
   autoScreenshot: true,
   autoScreenshotDetail: 'standard',
@@ -25,6 +26,7 @@ export const DEFAULTS: Settings = {
   jpegQuality: 70,
   blockedApps: [],
   pauseOnUserInput: true,
+  reportUserActions: true,
   userIdleMs: 1500,
   typingMode: 'stream',
   quickSteps: false,
@@ -50,7 +52,7 @@ export function resolveConfig(raw: unknown): Settings {
     const value = out[key]
     return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : DEFAULTS[key]
   }
-  const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'quickSteps' | 'nativeHelper' | 'elementFirstClick' | 'restorePointer' | 'protectPasswords' | 'windowChangeGuard'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
+  const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'reportUserActions' | 'quickSteps' | 'nativeHelper' | 'elementFirstClick' | 'restorePointer' | 'protectPasswords' | 'windowChangeGuard'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
   const sessionMode: Settings['sessionMode'] = out.sessionMode === 'off' || out.sessionMode === 'on' || out.sessionMode === 'always'
     ? out.sessionMode
     : out.defaultSessionEnabled === true ? 'on' : DEFAULTS.sessionMode
@@ -64,6 +66,7 @@ export function resolveConfig(raw: unknown): Settings {
     hostWindow: out.hostWindow === 'pet' || out.hostWindow === 'card' || out.hostWindow === 'minimize' || out.hostWindow === 'keep'
       ? out.hostWindow
       : out.minimizeHostWindow === true ? 'minimize' : DEFAULTS.hostWindow,
+    petSize: out.petSize === 'compact' || out.petSize === 'standard' || out.petSize === 'detailed' ? out.petSize : DEFAULTS.petSize,
     cardOpacity: num('cardOpacity', 30, 100),
     autoScreenshot: bool('autoScreenshot'),
     autoScreenshotDetail: out.autoScreenshotDetail === 'compact' || out.autoScreenshotDetail === 'standard' ? out.autoScreenshotDetail : DEFAULTS.autoScreenshotDetail,
@@ -72,6 +75,7 @@ export function resolveConfig(raw: unknown): Settings {
     maxPixels: num('maxPixels', 300_000, 8_000_000),
     jpegQuality: num('jpegQuality', 30, 100),
     pauseOnUserInput: bool('pauseOnUserInput'),
+    reportUserActions: bool('reportUserActions'),
     userIdleMs: num('userIdleMs', 300, 10_000),
     quickSteps: bool('quickSteps'),
     nativeHelper: bool('nativeHelper'),

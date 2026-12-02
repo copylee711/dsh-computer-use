@@ -72,10 +72,12 @@ interface Draft {
   overlay: boolean
   overlayLabel: string
   hostWindow: Settings['hostWindow']
+  petSize: Settings['petSize']
   cardOpacity: number
   typingMode: Settings['typingMode']
   quickSteps: boolean
   pauseOnUserInput: boolean
+  reportUserActions: boolean
   userIdleMs: string
   autoScreenshot: boolean
   autoScreenshotDetail: Settings['autoScreenshotDetail']
@@ -101,10 +103,12 @@ function draftFrom(value: unknown): Draft {
     overlay: s.overlay,
     overlayLabel: s.overlayLabel,
     hostWindow: s.hostWindow,
+    petSize: s.petSize,
     cardOpacity: s.cardOpacity,
     typingMode: s.typingMode,
     quickSteps: s.quickSteps,
     pauseOnUserInput: s.pauseOnUserInput,
+    reportUserActions: s.reportUserActions,
     userIdleMs: String(s.userIdleMs),
     autoScreenshot: s.autoScreenshot,
     autoScreenshotDetail: s.autoScreenshotDetail,
@@ -145,10 +149,12 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     overlay: d.overlay,
     overlayLabel: d.overlayLabel.trim() || DEFAULTS.overlayLabel,
     hostWindow: d.hostWindow,
+    petSize: d.petSize,
     cardOpacity: d.cardOpacity,
     typingMode: d.typingMode,
     quickSteps: d.quickSteps,
     pauseOnUserInput: d.pauseOnUserInput,
+    reportUserActions: d.reportUserActions,
     userIdleMs: Math.round(Number(d.userIdleMs)),
     autoScreenshot: d.autoScreenshot,
     autoScreenshotDetail: d.autoScreenshotDetail,
@@ -164,40 +170,68 @@ function valuesFrom(d: Draft): Record<string, unknown> {
   }
 }
 
+const settingsCss = `
+@keyframes dshcu-fade-in{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:translateY(0)}}
+.dshcu-card{display:grid;gap:14px;padding:18px 20px;border-radius:var(--dsw-radius-lg,14px);border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.2));background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.025));transition:border-color .18s ease,box-shadow .18s ease}
+.dshcu-card:hover{border-color:var(--dsw-alias-border-l3,rgba(127,127,127,.3))}
+.dshcu-row{display:flex;gap:16px;align-items:center;justify-content:space-between;padding:8px 10px;margin:0 -10px;border-radius:10px;transition:background-color .14s ease}
+.dshcu-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.055))}
+.dshcu-divider{height:1px;background:var(--dsw-alias-border-l2,rgba(127,127,127,.14));margin:2px 0}
+.dshcu-switch{position:relative;flex:0 0 auto;width:42px;height:24px;border-radius:999px;border:none;padding:2px;cursor:pointer;background:var(--dsw-alias-border-l3,rgba(127,127,127,.35));transition:background-color .2s cubic-bezier(.22,1,.36,1),box-shadow .18s ease,opacity .15s}
+.dshcu-switch[aria-checked=true]{background:${ACCENT}}
+.dshcu-switch:hover:not(:disabled){box-shadow:0 0 0 3px color-mix(in srgb,${ACCENT} 16%,transparent)}
+.dshcu-switch:focus-visible{outline:none;box-shadow:0 0 0 3px color-mix(in srgb,${ACCENT} 34%,transparent)}
+.dshcu-switch:disabled{opacity:.45;cursor:default}
+.dshcu-switch-thumb{display:block;width:20px;height:20px;border-radius:999px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);transform:translateX(0);transition:transform .24s cubic-bezier(.34,1.56,.64,1),width .14s ease,margin-left .14s ease}
+.dshcu-switch[aria-checked=true] .dshcu-switch-thumb{background:${ACCENT_INK};transform:translateX(18px)}
+.dshcu-switch:active:not(:disabled) .dshcu-switch-thumb{width:24px}
+.dshcu-switch[aria-checked=true]:active:not(:disabled) .dshcu-switch-thumb{margin-left:-4px}
+.dshcu-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 14px;font-size:13px;font-weight:500;border-radius:var(--dsw-radius-md,9px);border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.28));background:var(--dsw-alias-bg-layer-3,transparent);color:inherit;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,transform .12s cubic-bezier(.22,1,.36,1),box-shadow .15s ease,opacity .15s}
+.dshcu-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.09));border-color:color-mix(in srgb,${ACCENT} 45%,var(--dsw-alias-border-l3,rgba(127,127,127,.4)));transform:translateY(-0.5px)}
+.dshcu-btn:active:not(:disabled){transform:translateY(0) scale(.975)}
+.dshcu-btn:focus-visible{outline:none;box-shadow:0 0 0 3px color-mix(in srgb,${ACCENT} 25%,transparent)}
+.dshcu-btn:disabled{opacity:.48;cursor:default}
+.dshcu-btn-primary{border-color:${ACCENT};background:${ACCENT};color:${ACCENT_INK}}
+.dshcu-btn-primary:hover:not(:disabled){background:color-mix(in srgb,${ACCENT} 88%,#fff);border-color:${ACCENT};box-shadow:0 3px 10px color-mix(in srgb,${ACCENT} 28%,transparent)}
+.dshcu-input{box-sizing:border-box;width:100%;padding:8px 11px;font-size:13px;border-radius:var(--dsw-radius-md,9px);border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.28));background:var(--dsw-alias-bg-layer-3,transparent);color:inherit;transition:border-color .16s ease,box-shadow .16s ease,background-color .16s ease}
+.dshcu-input:hover:not(:disabled){border-color:var(--dsw-alias-border-l3,rgba(127,127,127,.45))}
+.dshcu-input:focus{outline:none;border-color:${ACCENT};box-shadow:0 0 0 3px color-mix(in srgb,${ACCENT} 18%,transparent)}
+.dshcu-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;font-size:12px;font-weight:500;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.06));color:var(--dsw-alias-label-secondary,#666)}
+.dshcu-metric-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,${ACCENT} 6%,transparent);border:1px solid color-mix(in srgb,${ACCENT} 18%,transparent);font-size:12px;line-height:1.5}
+.dshcu-toast{animation:dshcu-fade-in .18s ease}
+`
+
 const S: Record<string, React.CSSProperties> = {
-  page: { display: 'grid', gap: 20, maxWidth: 880, paddingBottom: 32, color: 'var(--dsw-alias-label-primary, inherit)' },
-  title: { margin: 0, fontSize: 20, fontWeight: 600 },
-  subtitle: { margin: '6px 0 0', fontSize: 13, lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary, #666)' },
-  card: { display: 'grid', gap: 14, padding: 16, borderRadius: 'var(--dsw-radius-lg, 12px)', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.25))' },
-  cardTitle: { margin: 0, fontSize: 15, fontWeight: 600 },
+  page: { display: 'grid', gap: 18, maxWidth: 880, paddingBottom: 40, color: 'var(--dsw-alias-label-primary, inherit)' },
+  title: { margin: 0, fontSize: 21, fontWeight: 650, letterSpacing: '-0.01em' },
+  subtitle: { margin: '6px 0 0', fontSize: 13, lineHeight: 1.65, color: 'var(--dsw-alias-label-secondary, #666)' },
+  card: { display: 'grid', gap: 14, padding: '18px 20px', borderRadius: 'var(--dsw-radius-lg, 14px)', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.2))' },
+  cardHeader: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  cardTitle: { margin: 0, fontSize: 15, fontWeight: 600, letterSpacing: '-0.01em' },
   hint: { margin: 0, fontSize: 12, lineHeight: 1.55, color: 'var(--dsw-alias-label-tertiary, #888)' },
-  label: { display: 'grid', gap: 6, fontSize: 13, fontWeight: 500 },
-  grid2: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 },
-  input: { boxSizing: 'border-box', width: '100%', padding: '8px 10px', fontSize: 13, borderRadius: 'var(--dsw-radius-md, 8px)', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.3))', background: 'transparent', color: 'inherit' },
-  toggleRow: { display: 'flex', gap: 12, alignItems: 'flex-start', justifyContent: 'space-between' },
-  toggleText: { display: 'grid', gap: 4, fontSize: 13, fontWeight: 500 },
+  label: { display: 'grid', gap: 6, fontSize: 13, fontWeight: 500, alignContent: 'start' },
+  grid2: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 },
+  input: { boxSizing: 'border-box', width: '100%', padding: '8px 11px', fontSize: 13, borderRadius: 'var(--dsw-radius-md, 9px)', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.28))', background: 'transparent', color: 'inherit' },
+  toggleRow: { display: 'flex', gap: 16, alignItems: 'center', justifyContent: 'space-between' },
+  toggleText: { display: 'grid', gap: 3, fontSize: 13, fontWeight: 500 },
   error: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #d33)' },
   ok: { fontSize: 12, color: 'var(--dsw-alias-state-success-primary, #2a2)' },
-  actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' },
-  primary: { padding: '7px 16px', fontSize: 13, borderRadius: 'var(--dsw-radius-md, 8px)', border: `1px solid ${ACCENT}`, background: ACCENT, color: ACCENT_INK, cursor: 'pointer' },
-  secondary: { padding: '7px 14px', fontSize: 13, borderRadius: 'var(--dsw-radius-md, 8px)', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.3))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
-  statusLine: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 13 },
+  actions: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
+  primary: { padding: '7px 16px', fontSize: 13, borderRadius: 'var(--dsw-radius-md, 9px)', border: `1px solid ${ACCENT}`, background: ACCENT, color: ACCENT_INK, cursor: 'pointer' },
+  secondary: { padding: '7px 14px', fontSize: 13, borderRadius: 'var(--dsw-radius-md, 9px)', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.28))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
+  statusLine: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 13, fontWeight: 500 },
   dot: { width: 8, height: 8, borderRadius: 4, flex: '0 0 auto' },
 }
 
 function Switch({ checked, disabled, label, onChange }: { checked: boolean; disabled: boolean; label: string; onChange(value: boolean): void }) {
   return h('button', {
-    type: 'button', role: 'switch', 'aria-checked': checked, 'aria-label': label, disabled,
+    type: 'button', role: 'switch', className: 'dshcu-switch', 'aria-checked': checked, 'aria-label': label, disabled,
     onClick: () => onChange(!checked),
-    style: {
-      flex: '0 0 auto', width: 40, height: 22, borderRadius: 11, border: 'none', padding: 2, cursor: disabled ? 'default' : 'pointer',
-      background: checked ? ACCENT : 'var(--dsw-alias-border-l3, rgba(127,127,127,.35))', opacity: disabled ? 0.5 : 1, transition: 'background .15s',
-    },
-  }, h('span', { style: { display: 'block', width: 18, height: 18, borderRadius: 9, background: checked ? ACCENT_INK : '#fff', transform: checked ? 'translateX(18px)' : 'none', transition: 'transform .15s' } }))
+  }, h('span', { className: 'dshcu-switch-thumb' }))
 }
 
 function ToggleRow({ title, hint, checked, disabled, onChange }: { title: string; hint: string; checked: boolean; disabled: boolean; onChange(value: boolean): void }) {
-  return h('div', { style: S.toggleRow },
+  return h('div', { className: 'dshcu-row' },
     h('div', { style: S.toggleText }, title, h('span', { style: { ...S.hint, fontWeight: 400 } }, hint)),
     h(Switch, { checked, disabled, label: title, onChange }),
   )
@@ -207,7 +241,7 @@ function NumberField({ label, unit, value, error, disabled, onChange }: { label:
   return h('label', { style: S.label },
     label,
     h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
-      h('input', { style: S.input, inputMode: 'decimal', value, disabled, onChange: (e: React.ChangeEvent<HTMLInputElement>) => onChange(e.target.value) }),
+      h('input', { className: 'dshcu-input', inputMode: 'decimal', value, disabled, onChange: (e: React.ChangeEvent<HTMLInputElement>) => onChange(e.target.value) }),
       h('span', { style: { ...S.hint, whiteSpace: 'nowrap' } }, unit),
     ),
     error === undefined ? null : h('span', { style: S.error }, `范围 ${error}`),
@@ -400,26 +434,27 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     : primary?.compactShot
 
   return h('div', { style: S.page },
-    h('style', null, selectCss),
+    h('style', null, selectCss + settingsCss),
     h('div', null,
       h('h2', { style: S.title }, '电脑控制'),
-      h('p', { style: S.subtitle }, '让 AI 看屏幕、点鼠标、敲键盘操控这台 Windows 电脑。操控时屏幕四周泛起橙色光晕；按 Esc 暂停 / 继续，点提示条上的“停止”结束本轮。'),
+      h('p', { style: S.subtitle }, '让 AI 看屏幕、点鼠标、敲键盘操控这台 Windows 电脑。操控时屏幕四周泛起橙色光晕；按 Esc 暂停 / 继续，随时点击鼠标或打字接管。'),
     ),
     view === undefined ? h('div', { style: S.error }, '没有找到本插件的设置项（插件可能未启用）。') : null,
     view !== undefined && !writable ? h('div', { style: S.error }, '当前设置为只读。') : null,
 
     // Status
-    h('section', { style: S.card },
-      h('h3', { style: S.cardTitle }, '运行状态'),
-      h('div', { style: S.statusLine },
-        h('span', { style: { ...S.dot, background: status === null ? '#999' : helperOk ? '#2a2' : '#d33' } }),
-        status === null ? '无法获取状态' : helperOk ? (status.controlling ? '正在操控电脑' : '就绪') : `控制组件不可用：${status.error ?? ''}`,
-        status?.version ? h('span', { style: { ...S.hint, marginLeft: 4 } }, `v${status.version}`) : null,
+    h('section', { className: 'dshcu-card' },
+      h('div', { style: S.cardHeader },
+        h('div', { style: S.statusLine },
+          h('span', { style: { ...S.dot, background: status === null ? '#999' : helperOk ? '#22c55e' : '#ef4444', boxShadow: helperOk ? '0 0 0 3px rgba(34,197,94,.2)' : undefined } }),
+          status === null ? '无法获取状态' : helperOk ? (status.controlling ? '正在操控电脑' : '控制引擎就绪') : `控制组件不可用：${status.error ?? ''}`,
+          status?.version ? h('span', { className: 'dshcu-badge' }, `v${status.version}`) : null,
+          primary ? h('span', { className: 'dshcu-badge' }, `${primary.width}×${primary.height} · ${Math.round(primary.dpi / 96 * 100)}%`) : null,
+          status && status.displays.length > 1 ? h('span', { className: 'dshcu-badge' }, `${status.displays.length} 块显示器`) : null,
+        ),
       ),
-      primary ? h('p', { style: S.hint }, `主屏幕 ${primary.width}×${primary.height}（${Math.round(primary.dpi / 96 * 100)}% 缩放），发给模型的截图为 ${primary.shot.width}×${primary.shot.height}。`) : null,
-      status && status.displays.length > 1 ? h('p', { style: S.hint }, `共 ${status.displays.length} 块显示器，模型可用 switch_display 切换。`) : null,
       updateInfo
-        ? h('p', { style: updateInfo.error ? S.error : updateInfo.hasUpdate ? S.ok : S.hint },
+        ? h('p', { className: 'dshcu-toast', style: updateInfo.error ? S.error : updateInfo.hasUpdate ? S.ok : S.hint },
           updateInfo.error
             ? `检查更新失败：${updateInfo.error}`
             : updateInfo.hasUpdate
@@ -427,79 +462,84 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
               : `已是最新版本 v${updateInfo.current}（${updateInfo.source ?? 'npm'}）。`)
         : null,
       h('div', { style: S.actions },
-        h('button', { type: 'button', style: S.secondary, onClick: () => { void preview() } }, '预览效果'),
-        h('button', { type: 'button', style: S.secondary, onClick: () => { void refreshStatus() } }, '刷新状态'),
-        h('button', { type: 'button', style: S.secondary, disabled: updateBusy, onClick: () => { void checkUpdate() } }, updateBusy ? '检查中…' : '检查更新'),
-        h('button', { type: 'button', style: S.secondary, onClick: () => { void exportDiagnostics() } }, '导出诊断报告'),
-        h('span', { style: S.hint }, '预览 4 秒：按已保存的设置显示光晕与提示条/进度卡片；诊断报告已脱敏，不含输入文本与截图。'),
+        h('button', { type: 'button', className: 'dshcu-btn dshcu-btn-primary', onClick: () => { void preview() } }, '预览浮层效果'),
+        h('button', { type: 'button', className: 'dshcu-btn', onClick: () => { void refreshStatus() } }, '刷新状态'),
+        h('button', { type: 'button', className: 'dshcu-btn', disabled: updateBusy, onClick: () => { void checkUpdate() } }, updateBusy ? '检查中…' : '检查更新'),
+        h('button', { type: 'button', className: 'dshcu-btn', onClick: () => { void exportDiagnostics() } }, '导出诊断报告'),
       ),
+      h('p', { style: S.hint }, '预览 4 秒：按已保存的设置显示光晕、进度卡片尺寸与按钮悬停效果；诊断报告已脱敏，不含输入文本与截图。'),
     ),
 
-    // Access
-    h('section', { style: S.card },
-      h('h3', { style: S.cardTitle }, '授权'),
-      h('div', { style: S.label },
-        '会话启用方式',
-        h(Select, {
-          label: '会话启用方式', disabled, value: draft.sessionMode,
-          options: [
-            { value: 'off', label: '按会话开启（默认关闭，推荐）' },
-            { value: 'on', label: '新会话默认开启（保留输入框开关）' },
-            { value: 'always', label: '总是开启（所有会话启用，隐藏输入框开关）' },
-          ],
-          onChange: (value: string) => edit('sessionMode', value as Settings['sessionMode']),
-        }),
-        h('span', { style: { ...S.hint, fontWeight: 400 } },
-          draft.sessionMode === 'always'
-            ? '所有会话始终开启电脑控制，不再在输入框左下角显示「电脑控制」胶囊按钮，界面更简洁。'
-            : draft.sessionMode === 'on'
-              ? '新会话默认开启电脑控制；仍会在输入框左下角显示「电脑控制」胶囊，可针对单个会话关闭或用 /cu 切换。'
-              : '普通对话默认不加载桌面工具与系统提示；需要在输入框左下角点击「电脑控制」胶囊或输入 /cu on 为当前会话按需开启，子代理自动继承。',
+    // Access & Safety
+    h('section', { className: 'dshcu-card' },
+      h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '会话与安全护栏')),
+      h('div', { style: S.grid2 },
+        h('div', { style: S.label },
+          '会话启用方式',
+          h(Select, {
+            label: '会话启用方式', disabled, value: draft.sessionMode,
+            options: [
+              { value: 'off', label: '按会话开启（默认关闭，推荐）' },
+              { value: 'on', label: '新会话默认开启（保留输入框开关）' },
+              { value: 'always', label: '总是开启（隐藏输入框开关）' },
+            ],
+            onChange: (value: string) => edit('sessionMode', value as Settings['sessionMode']),
+          }),
+          h('span', { style: { ...S.hint, fontWeight: 400 } },
+            draft.sessionMode === 'always'
+              ? '所有会话始终开启，隐藏输入框左下角「电脑控制」胶囊按钮。'
+              : draft.sessionMode === 'on'
+                ? '新会话默认开启，保留输入框胶囊并支持 /cu 随时关闭。'
+                : '普通对话不加载桌面工具；通过输入框胶囊或 /cu on 按需开启。',
+          ),
+        ),
+        h('div', { style: S.label },
+          '授权方式',
+          h(Select, {
+            label: '授权方式', disabled, value: draft.accessMode,
+            options: [{ value: 'per-app', label: '按应用授权（每会话批准）' }, { value: 'allow-all', label: '全部允许（不弹审批）' }],
+            onChange: (value: string) => edit('accessMode', value as Settings['accessMode']),
+          }),
+          h('span', { style: { ...S.hint, fontWeight: 400 } }, '完全权限或自动审查模式自动批准；DSH 自身窗口永远受保护。'),
         ),
       ),
-      h('div', { style: S.label },
-        '授权方式',
-        h(Select, {
-          label: '授权方式', disabled, value: draft.accessMode,
-          options: [{ value: 'per-app', label: '按应用授权（每个会话由你批准要操控的应用）' }, { value: 'allow-all', label: '全部允许（不弹审批）' }],
-          onChange: (value: string) => edit('accessMode', value as Settings['accessMode']),
-        }),
-        h('span', { style: { ...S.hint, fontWeight: 400 } }, '会话权限为“完全权限”或“自动审查”时不弹审批，按应用授权会自动批准。无论哪种方式，DeepSeek Harness 自己的窗口都不会被操作。'),
-      ),
-      h('label', { style: S.label },
-        '禁止操控的应用',
-        h('textarea', {
-          style: { ...S.input, minHeight: 72, resize: 'vertical' }, value: draft.blockedApps, disabled, spellCheck: false,
-          placeholder: '每行一个，名称或 exe，例如：\nalipay\n网银助手',
-          onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => edit('blockedApps', e.target.value),
-        }),
-        h('span', { style: { ...S.hint, fontWeight: 400 } }, '1Password、Bitwarden、KeePass 等常见密码管理器始终禁止。'),
-      ),
+      h('div', { className: 'dshcu-divider' }),
       h(ToggleRow, {
         title: '密码框硬保护',
-        hint: '检测 UIA IsPassword 与 Win32 ES_PASSWORD 结构位：自动脱敏密码框内容为 [password]，并拒绝向密码框自动输入文本。',
+        hint: '检测 UIA IsPassword 与 Win32 ES_PASSWORD 结构位：脱敏内容为 [password]，拒绝自动输入密码。',
         checked: draft.protectPasswords,
         disabled,
         onChange: value => edit('protectPasswords', value),
       }),
       h(ToggleRow, {
         title: '窗口位移 / 遮挡防误点',
-        hint: '坐标点击前核对前台窗口自上次截图后是否移动/缩放或被新弹窗遮挡，发生变化时阻止盲点并提示模型先重看屏幕。',
+        hint: '坐标点击前核对前台窗口自上次截图后是否移动/缩放或被新弹窗遮挡，发生变化时阻止盲点。',
         checked: draft.windowChangeGuard,
         disabled,
         onChange: value => edit('windowChangeGuard', value),
       }),
+      h('div', { className: 'dshcu-divider' }),
+      h('label', { style: S.label },
+        '禁止操控的应用',
+        h('textarea', {
+          className: 'dshcu-input',
+          style: { minHeight: 68, resize: 'vertical' }, value: draft.blockedApps, disabled, spellCheck: false,
+          placeholder: '每行一个，名称或 exe，例如：\nalipay\n网银助手',
+          onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => edit('blockedApps', e.target.value),
+        }),
+        h('span', { style: { ...S.hint, fontWeight: 400 } }, '1Password、Bitwarden、KeePass 等密码管理器始终内置禁止；命令解释器无法通过 open_application 启动。'),
+      ),
     ),
 
-    // Look
-    h('section', { style: S.card },
-      h('h3', { style: S.cardTitle }, '操控时的显示'),
-      h(ToggleRow, { title: '橙色光晕与提示条', hint: '不会出现在模型看到的截图里。', checked: draft.overlay, disabled, onChange: value => edit('overlay', value) }),
+    // Look & Pet Card
+    h('section', { className: 'dshcu-card' },
+      h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '操控外观与进度卡片')),
+      h(ToggleRow, { title: '橙色光晕与协作光标', hint: '屏幕边缘光晕与 Codex 风格滑行光标；点击落点后短暂可进截图供模型核对。', checked: draft.overlay, disabled, onChange: value => edit('overlay', value) }),
       h('div', { style: S.grid2 },
         h('label', { style: S.label },
           '提示条名称',
-          h('input', { style: S.input, value: draft.overlayLabel, disabled, maxLength: 40, onChange: (e: React.ChangeEvent<HTMLInputElement>) => edit('overlayLabel', e.target.value) }),
-          h('span', { style: { ...S.hint, fontWeight: 400 } }, `显示为“${draft.overlayLabel.trim() || DEFAULTS.overlayLabel} 正在操控你的电脑”`),
+          h('input', { className: 'dshcu-input', value: draft.overlayLabel, disabled, maxLength: 40, onChange: (e: React.ChangeEvent<HTMLInputElement>) => edit('overlayLabel', e.target.value) }),
+          h('span', { style: { ...S.hint, fontWeight: 400 } }, `显示为“${draft.overlayLabel.trim() || DEFAULTS.overlayLabel} 正在操控”`),
         ),
         h('div', { style: S.label },
           'DeepSeek Harness 窗口',
@@ -508,7 +548,26 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
             options: [{ value: 'pet', label: '迷你进度卡片（推荐）' }, { value: 'card', label: '缩成右下角置顶悬浮卡片' }, { value: 'minimize', label: '最小化' }, { value: 'keep', label: '保持不变' }],
             onChange: (value: string) => edit('hostWindow', value as Settings['hostWindow']),
           }),
-          h('span', { style: { ...S.hint, fontWeight: 400 } }, draft.hostWindow === 'pet' ? '卡片上方显示思考，下方显示操作。可拖动、暂停或停止。正文开始输出时，回到 DSH 对话。' : '操控结束或正文开始输出时，恢复 DSH 窗口。'),
+          h('span', { style: { ...S.hint, fontWeight: 400 } }, draft.hostWindow === 'pet' ? '支持拖动、按钮悬停提示、暂停/停止与输入新指令；正文输出时自动切回对话。' : '操控结束或正文开始输出时，恢复 DSH 窗口。'),
+        ),
+        h('div', { style: S.label },
+          '迷你进度卡片尺寸',
+          h(Select, {
+            label: '迷你进度卡片尺寸', disabled: disabled || draft.hostWindow !== 'pet', value: draft.petSize,
+            options: [
+              { value: 'compact', label: '紧凑小卡片（最省视野 · 单行动作）' },
+              { value: 'standard', label: '标准卡片（单行思考 + 操作进度，推荐）' },
+              { value: 'detailed', label: '详情大卡片（双行思考 + 3 步时间线）' },
+            ],
+            onChange: (value: string) => edit('petSize', value as Settings['petSize']),
+          }),
+          h('span', { style: { ...S.hint, fontWeight: 400 } },
+            draft.petSize === 'compact'
+              ? '约 320px 宽，只展示当前动作与控制按钮；点展开可临时看详情。'
+              : draft.petSize === 'detailed'
+                ? '约 484px 宽，默认展示双行思考与最近 3 步时间线（展开可达 8 步）。'
+                : '约 420px 宽，平衡视野与信息量，展开可查看多行思考与 5 步时间线。',
+          ),
         ),
         h('div', { style: S.label },
           '悬浮卡片透明度',
@@ -524,7 +583,7 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
             ],
             onChange: (value: string) => edit('cardOpacity', Number(value)),
           }),
-          h('span', { style: { ...S.hint, fontWeight: 400 } }, '半透明卡片可以透过它看清下面的操作过程；鼠标停在卡片上会变回不透明，方便阅读和点击。AI 的截图本来就看不到卡片。'),
+          h('span', { style: { ...S.hint, fontWeight: 400 } }, '鼠标停在卡片上会自动变不透明，方便阅读和点击；AI 截图永远看不到卡片。'),
         ),
         h('div', { style: S.label },
           '文字输入方式',
@@ -537,27 +596,24 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
             ],
             onChange: (value: string) => edit('typingMode', value as Settings['typingMode']),
           }),
-          h('span', { style: { ...S.hint, fontWeight: 400 } }, '短文字都会逐字打出来。长文本逐字输入在 Typora、Obsidian、Word 等编辑器里可能被自动补全括号、自动续列表打乱；流式按段落粘贴，既看得到过程又不会乱。'),
+          h('span', { style: { ...S.hint, fontWeight: 400 } }, '短文字逐字打出；长文本流式按段落粘贴，防止编辑器自动补全打乱排版。'),
         ),
       ),
     ),
 
-    // Speed
-    h('section', { style: S.card },
-      h('h3', { style: S.cardTitle }, '速度'),
-      h(ToggleRow, {
-        title: '操作时不深度思考（Beta）',
-        hint: '试验功能，一般不用开。开始操作电脑后，本轮改用模型的最低思考强度，每一步快约 1 秒；任务开头的规划和之后的对话仍按会话里选的思考强度。代价：不思考时模型更容易出错、多走几步，本轮的回复文字会整段出现而不是逐字流出。目前只在 DeepSeek 官方模型上有效。',
-        checked: draft.quickSteps, disabled, onChange: value => edit('quickSteps', value),
-      }),
-    ),
-
-    // Yield to the user
-    h('section', { style: S.card },
-      h('h3', { style: S.cardTitle }, '让出控制'),
-      h(ToggleRow, { title: '检测到你在操作时暂停', hint: '你用键盘打字时 AI 等你停手；你切换了窗口时 AI 先重新看屏幕。鼠标移动不会触发。', checked: draft.pauseOnUserInput, disabled, onChange: value => edit('pauseOnUserInput', value) }),
+    // Yield & Interaction
+    h('section', { className: 'dshcu-card' },
+      h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '交互接管与操控体验')),
+      h(ToggleRow, { title: '检测到你在操作时暂停', hint: '你打字、点击鼠标或滚动滚轮时 AI 等你停手；你切换了窗口时 AI 先重新看屏幕。纯鼠标移动不会误触。', checked: draft.pauseOnUserInput, disabled, onChange: value => edit('pauseOnUserInput', value) }),
+      h(ToggleRow, { title: '向 AI 反馈我的接管操作', hint: '将你接管时点击的控件名称、坐标与窗口（脱敏，绝不记录输入明文与密码）告诉 AI，让它理解你的意图而不是覆盖你的操作。', checked: draft.reportUserActions, disabled: disabled || !draft.pauseOnUserInput, onChange: value => edit('reportUserActions', value) }),
       h(ToggleRow, { title: '坐标点击优先后台控件触发', hint: '坐标左键点击命中原生按钮、复选框或标签页时，优先走后台 UIA 语义触发，不移动真实鼠标也不抢焦点。', checked: draft.elementFirstClick, disabled, onChange: value => edit('elementFirstClick', value) }),
       h(ToggleRow, { title: '物理点击后还原鼠标位置', hint: '需要真实物理点击时，点击完成后立即把你的鼠标指针还原到原来的位置。', checked: draft.restorePointer, disabled, onChange: value => edit('restorePointer', value) }),
+      h(ToggleRow, {
+        title: '操作时不深度思考（Beta）',
+        hint: '试验功能：开始操作电脑后降低本轮思考强度（每步快约 1 秒），目前仅在 DeepSeek 官方模型生效。',
+        checked: draft.quickSteps, disabled, onChange: value => edit('quickSteps', value),
+      }),
+      h('div', { className: 'dshcu-divider' }),
       h('div', { style: S.grid2 },
         h(NumberField, { label: '停手多久后继续', unit: '毫秒', value: draft.userIdleMs, error: errors.userIdleMs, disabled: disabled || !draft.pauseOnUserInput, onChange: value => edit('userIdleMs', value) }),
         h(NumberField, { label: '可选 Chromium CDP 端口（0=自动探测 9222/9229）', unit: '端口', value: draft.cdpPort, error: errors.cdpPort, disabled, onChange: value => edit('cdpPort', value) }),
@@ -565,8 +621,8 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     ),
 
     // Screenshots
-    h('section', { style: S.card },
-      h('h3', { style: S.cardTitle }, '截图'),
+    h('section', { className: 'dshcu-card' },
+      h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '截图与清晰度')),
       h(ToggleRow, { title: '操作后自动回传截图', hint: '省去模型再截一次图的一轮调用；关闭可省 token。画面未变化时自动跳过重复图片。', checked: draft.autoScreenshot, disabled, onChange: value => edit('autoScreenshot', value) }),
       h('div', { style: S.label },
         '自动回传截图清晰度',
@@ -583,46 +639,49 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
         h('span', { style: { ...S.hint, fontWeight: 400 } }, '紧凑档只降低操作后的自动确认截图；模型显式调用 screenshot / zoom 时仍保持标准清晰度。'),
       ),
       h('div', { style: S.grid2 },
-        h(NumberField, { label: '操作后至少等待（之后画面静止即截图，最多约 2.5 秒）', unit: '毫秒', value: draft.settleMs, error: errors.settleMs, disabled, onChange: value => edit('settleMs', value) }),
+        h(NumberField, { label: '操作后至少等待（画面静止即截图）', unit: '毫秒', value: draft.settleMs, error: errors.settleMs, disabled, onChange: value => edit('settleMs', value) }),
         h(NumberField, { label: '截图最长边', unit: '像素', value: draft.maxLongEdge, error: errors.maxLongEdge, disabled, onChange: value => edit('maxLongEdge', value) }),
         h(NumberField, { label: '截图总像素上限', unit: '百万像素', value: draft.maxMegapixels, error: errors.maxMegapixels, disabled, onChange: value => edit('maxMegapixels', value) }),
         h(NumberField, { label: 'JPEG 质量', unit: '30–100', value: draft.jpegQuality, error: errors.jpegQuality, disabled, onChange: value => edit('jpegQuality', value) }),
       ),
       liveShot
-        ? h('p', { style: S.hint }, `当前主屏实际输出：${liveShot.width}×${liveShot.height}（${liveShot.megapixels} MP，${limitLabel(liveShot.limitedBy)}）${liveCompactShot ? `；紧凑档：${liveCompactShot.width}×${liveCompactShot.height}（${liveCompactShot.megapixels} MP）` : ''}。最长边与总像素上限同时生效，取更紧的一项。`)
-        : h('p', { style: S.hint }, '截图越大越清晰、点得越准，但每张图消耗的 token 也越多。最长边与总像素上限同时生效，取更紧的一项；默认值（最长边 1366、1.15 百万像素）适合大多数模型。'),
+        ? h('div', { className: 'dshcu-metric-bar' },
+          h('strong', null, `主屏实际输出 ${liveShot.width}×${liveShot.height}`),
+          h('span', { style: S.hint }, `${liveShot.megapixels} MP · ${limitLabel(liveShot.limitedBy)}${liveCompactShot ? `  |  紧凑档 ${liveCompactShot.width}×${liveCompactShot.height}（${liveCompactShot.megapixels} MP）` : ''}`),
+        )
+        : h('p', { style: S.hint }, '截图越大越清晰、点得越准，但每张图消耗的 token 也越多。最长边与总像素上限同时生效，取更紧的一项。'),
     ),
 
     h(SkillsCard, { S }),
 
     // Screenshot cache
-    h('section', { style: S.card },
-      h('h3', { style: S.cardTitle }, '截图缓存'),
+    h('section', { className: 'dshcu-card' },
+      h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '截图缓存')),
       h('p', { style: S.hint },
         cache === null ? (cacheBusy ? '正在统计…' : '无法统计截图缓存。')
           : !cache.ok ? `统计失败：${cache.error ?? ''}`
           : `本插件的截图共 ${cache.count} 张，占用 ${mb(cache.bytes)}；其中 ${cache.orphans} 张（${mb(cache.orphanBytes)}）所属会话已删除，可以安全清理。`),
-      h('p', { style: S.hint }, '截图作为附件保存在会话历史里。仍在会话中的截图不会被删除：删除后继续那个会话会直接报错。删除会话后，它留下的截图会在启动 DeepSeek Harness 几分钟后及之后每 12 小时自动清理，也可以在这里立即清理。'),
+      h('p', { style: S.hint }, '仍在会话中的截图不会被删除。已删除会话留下的截图会在启动几分钟后及每 12 小时自动清理，也可以在此立即清理。'),
       h('div', { style: S.actions },
         h('button', {
-          type: 'button', style: { ...S.secondary, opacity: cacheBusy || !cache?.orphans ? 0.5 : 1 },
+          type: 'button', className: 'dshcu-btn',
           disabled: cacheBusy || !cache?.orphans, onClick: () => { void cleanCache() },
         }, '清理已删除会话的截图'),
-        h('button', { type: 'button', style: S.secondary, disabled: cacheBusy, onClick: () => { void refreshCache() } }, cacheBusy ? '统计中…' : '重新统计'),
-        cacheNote === null ? null : h('span', { style: cacheNote.kind === 'ok' ? S.ok : S.error }, cacheNote.text),
+        h('button', { type: 'button', className: 'dshcu-btn', disabled: cacheBusy, onClick: () => { void refreshCache() } }, cacheBusy ? '统计中…' : '重新统计'),
+        cacheNote === null ? null : h('span', { className: 'dshcu-toast', style: cacheNote.kind === 'ok' ? S.ok : S.error }, cacheNote.text),
       ),
     ),
 
     h('div', { style: S.actions },
       h('button', {
-        type: 'button', style: S.secondary, disabled: disabled,
+        type: 'button', className: 'dshcu-btn', disabled: disabled,
         onClick: () => { setDraft(draftFrom({})); setDirty(true); setMessage(null) },
       }, '恢复默认'),
       saving ? h('span', { style: S.hint }, '保存中…')
         : dirty && invalid ? h('span', { style: S.error }, '有数值超出范围，改好后自动保存')
-        : failed === draft && dirty ? h('button', { type: 'button', style: S.secondary, onClick: () => { setFailed(null) } }, '重试保存')
+        : failed === draft && dirty ? h('button', { type: 'button', className: 'dshcu-btn', onClick: () => { setFailed(null) } }, '重试保存')
         : null,
-      message === null || (dirty && invalid) ? null : h('span', { style: message.kind === 'ok' ? S.ok : S.error }, message.text),
+      message === null || (dirty && invalid) ? null : h('span', { className: 'dshcu-toast', style: message.kind === 'ok' ? S.ok : S.error }, message.text),
     ),
 
     h(AccentPicker, null),

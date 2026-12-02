@@ -41,6 +41,7 @@ export interface DiagnosticSnapshot {
     defaultSessionEnabled: boolean
     overlay: boolean
     hostWindow: Settings['hostWindow']
+    petSize: Settings['petSize']
     cardOpacity: number
     typingMode: Settings['typingMode']
     quickSteps: boolean
@@ -51,6 +52,7 @@ export interface DiagnosticSnapshot {
     maxPixels: number
     jpegQuality: number
     pauseOnUserInput: boolean
+    reportUserActions: boolean
     userIdleMs: number
     nativeHelper: boolean
     elementFirstClick: boolean
@@ -156,6 +158,7 @@ export function buildDiagnosticSnapshot(options: {
       defaultSessionEnabled: s.defaultSessionEnabled,
       overlay: s.overlay,
       hostWindow: s.hostWindow,
+      petSize: s.petSize,
       cardOpacity: s.cardOpacity,
       typingMode: s.typingMode,
       quickSteps: s.quickSteps,
@@ -166,6 +169,7 @@ export function buildDiagnosticSnapshot(options: {
       maxPixels: s.maxPixels,
       jpegQuality: s.jpegQuality,
       pauseOnUserInput: s.pauseOnUserInput,
+      reportUserActions: s.reportUserActions,
       userIdleMs: s.userIdleMs,
       nativeHelper: s.nativeHelper,
       elementFirstClick: s.elementFirstClick,

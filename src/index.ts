@@ -19,7 +19,7 @@ import { DiagnosticsLog, summarizeToolAction } from './diagnostics.js'
 import { HelperClient, helperAssetPath } from './helper-client.js'
 import { MacroStore } from './macros.js'
 import { NativeHelper } from './native/native-helper.js'
-import { OverlayController, type CancellableAgent, type HostWindowMode, type StreamFrame } from './overlay.js'
+import { OverlayController, type CancellableAgent, type HostWindowMode, type PetCardSize, type StreamFrame } from './overlay.js'
 import { promptText } from './prompt.js'
 import { SkillStore } from './skills.js'
 import { resolveConfig } from './settings.js'
@@ -74,6 +74,7 @@ export interface Config {
   overlay?: boolean
   overlayLabel?: string
   hostWindow?: HostWindowMode
+  petSize?: PetCardSize
   cardOpacity?: number
   /** @deprecated replaced by hostWindow: 'minimize' */
   minimizeHostWindow?: boolean
@@ -85,6 +86,7 @@ export interface Config {
   jpegQuality?: number
   blockedApps?: string[]
   pauseOnUserInput?: boolean
+  reportUserActions?: boolean
   userIdleMs?: number
   typingMode?: TypingMode
   quickSteps?: boolean
@@ -138,6 +140,14 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '操控期间 DeepSeek Harness 窗口怎么摆放（结束后自动恢复原尺寸和位置）' },
     'en-US': { $description: 'What to do with the DeepSeek Harness window while controlling (restored afterwards)' },
   }),
+  petSize: z.union([
+    z.const('compact').i18n({ 'zh-CN': { $description: '紧凑小卡片（最省视野，单行当前操作）' }, 'en-US': { $description: 'Compact (minimal footprint, current action line only)' } }),
+    z.const('standard').i18n({ 'zh-CN': { $description: '标准卡片（单行思考 + 操作进度，推荐）' }, 'en-US': { $description: 'Standard (one-line thinking + action breadcrumb, recommended)' } }),
+    z.const('detailed').i18n({ 'zh-CN': { $description: '详情大卡片（双行思考 + 最近 3 步时间线）' }, 'en-US': { $description: 'Detailed (two-line thinking + recent 3-step timeline)' } }),
+  ]).default('standard').volatile().i18n({
+    'zh-CN': { $description: '迷你进度卡片尺寸与默认展示的信息量' },
+    'en-US': { $description: 'Size and default information density of the mini progress card' },
+  }),
   cardOpacity: z.natural().min(30).max(100).default(80).volatile().i18n({
     'zh-CN': { $description: '悬浮卡片不透明度（%）：调低可透过卡片看清下面的操作过程；鼠标停在卡片上时变为不透明' },
     'en-US': { $description: 'Card opacity (%): lower lets you watch the work underneath; it turns opaque while the pointer rests on it' },
@@ -182,8 +192,12 @@ export const Config: z<Config> = z.object({
     'en-US': { $description: 'Screenshot JPEG quality' },
   }),
   pauseOnUserInput: z.boolean().default(true).volatile().i18n({
-    'zh-CN': { $description: '检测到你在操作时让出控制：你用键盘打字时暂停、停手后继续；你切换或打开了新窗口时，AI 重新看屏幕再决定（鼠标移动不会触发）' },
-    'en-US': { $description: 'Yield to you: pause while you type, and re-check the screen when you bring up another window (mouse movement is ignored)' },
+    'zh-CN': { $description: '检测到你在操作时让出控制：你用键盘打字或点击鼠标/滚轮时暂停、停手后继续；你切换或打开了新窗口时，AI 重新看屏幕再决定（纯鼠标移动不会触发）' },
+    'en-US': { $description: 'Yield to you: pause while you type or click/scroll physically, and re-check the screen when you switch windows (pure mouse movement is ignored)' },
+  }),
+  reportUserActions: z.boolean().default(true).volatile().i18n({
+    'zh-CN': { $description: '将你接管期间的脱敏操作摘要（点击了哪个窗口的哪个控件与坐标、滚动或按键输入，绝不记录输入明文与密码）反馈给模型，帮助它理解你的意图' },
+    'en-US': { $description: 'Report sanitized summaries of your physical clicks/scrolls/typing (window, control name & screenshot coords; never typed text or passwords) back to the model so it understands your intent' },
   }),
   userIdleMs: z.natural().min(300).max(10_000).default(1500).volatile().i18n({
     'zh-CN': { $description: '键盘停止多少毫秒后恢复操作' },

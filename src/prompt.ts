@@ -26,5 +26,5 @@ ${access}- If the task begins with an app, open it right away with open_applicat
 - To see more of a page or list, scroll (action "scroll" with coordinate over the area, scroll_direction, scroll_amount 5-10) instead of hunting with zoom; for long web pages Page Down / End keys also work.
 - If a dedicated tool fits the whole task better (an API, or browser automation attached to the user's own browser), choose it at the start; do not switch tools halfway through a task that is going fine on screen.
 - Do not enter passwords, payment details or solve CAPTCHAs: stop and ask the user to do that step. Ask before irreversible actions (sending messages, deleting, purchasing) unless the user clearly asked for them.
-- The user sees an orange border and can press Esc to pause you at any time. If they pause, type on the keyboard or switch windows, you wait; when an action reports it was not performed, re-check the screen instead of repeating it blindly.`
+- The user sees an orange border and can press Esc to pause you at any time, or intervene directly with mouse clicks, scrolling, or typing. When an action reports the user intervened (along with a list of recent user actions such as which button/tab they clicked and where), inspect the new screenshot, respect their intent, and adapt your plan instead of undoing or repeating over what they just did.`
 }

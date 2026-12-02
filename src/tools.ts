@@ -213,11 +213,13 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           if (input.action === 'zoom' && index > 0) await computer.settle(call.signal)
           const outcome = await computer.run(input, call)
           if (input.action === 'zoom') { endedWithZoom = true; zoomed = outcome.image }
-          if (outcome.skipped) { failure = `#${index + 1} ${input.action} skipped: the user was typing on the keyboard. Re-check the screen before continuing.`; break }
+          if (outcome.skipped) { failure = `#${index + 1} ${input.action} skipped: ${outcome.text}`; break }
           lines.push(`#${index + 1} ${outcome.text}`)
           await sleep(60, undefined, { signal: call.signal })
-          if (computer.settings().pauseOnUserInput && computer.overlay.userTypedSince(stepStart - 1)) {
-            failure = `#${index + 1} done, but the user typed on the keyboard meanwhile; remaining actions stopped. Re-check the screen before continuing.`
+          if (computer.settings().pauseOnUserInput && (computer.overlay.userTypedSince(stepStart - 1) || computer.overlay.hasUserActions?.())) {
+            const notes = await computer.drainUserActionNotes()
+            const kind = notes ? 'intervened with mouse/keyboard' : 'typed on the keyboard'
+            failure = `#${index + 1} done, but the user ${kind} meanwhile; remaining actions stopped.${notes} Re-check the screen before continuing.`
             break
           }
         } catch (error) {

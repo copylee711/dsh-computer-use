@@ -35,18 +35,54 @@ export interface CdpSnapshot {
   elements: CdpDomElement[]
 }
 
-const DEFAULT_PORTS = [9222, 9229]
+const DEFAULT_PORTS = [9222]
 
-/** Probe candidate localhost debugging ports and return the first matching visible page target. */
+const BROWSER_SUFFIX_RE = /\s*(?:[-–—]\s*(?:google\s+chrome|microsoft[\u200b\s]*edge|chromium|brave|vivaldi|opera|mozilla\s+firefox|360极速浏览器|qq浏览器)(?:\s*[-–—]\s*[^-–—]+)?|\(\d+\))$/i
+
+/** Strip common browser window title suffixes so Chrome/Edge window titles match CDP page titles cleanly. */
+export function normalizeBrowserTitle(title: string): string {
+  let s = title.replace(/\u200b/g, '').trim()
+  for (let i = 0; i < 2; i++) {
+    const next = s.replace(BROWSER_SUFFIX_RE, '').trim()
+    if (next === s) break
+    s = next
+  }
+  return s.toLowerCase()
+}
+
+/** Verify a CDP WebSocket URL points strictly to the loopback interface on the expected port. */
+export function isLocalCdpWsUrl(wsUrl: string, expectedPort?: number): boolean {
+  try {
+    const u = new URL(wsUrl)
+    if (u.protocol !== 'ws:') return false
+    const host = u.hostname.toLowerCase()
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') return false
+    if (expectedPort !== undefined) {
+      const port = Number(u.port)
+      if (!Number.isInteger(port) || port !== expectedPort) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Probe candidate localhost debugging ports and return the matching visible page target.
+ * Never falls back to an unrelated tab (`pages[0]`) when `titleHint` fails to match or multiple
+ * tabs are ambiguous — callers fall back to UIA / OCR instead of leaking another tab's DOM.
+ */
 export async function findCdpTarget(options: {
   ports?: readonly number[]
   titleHint?: string
+  urlHint?: string
   harnessUrl?: string
   timeoutMs?: number
 } = {}): Promise<{ port: number; target: CdpTarget } | undefined> {
   const ports = options.ports && options.ports.length > 0 ? options.ports : DEFAULT_PORTS
   const timeoutMs = options.timeoutMs ?? 280
-  const hint = options.titleHint?.trim().toLowerCase() ?? ''
+  const hint = options.titleHint ? normalizeBrowserTitle(options.titleHint) : ''
+  const urlHint = options.urlHint?.trim().toLowerCase() ?? ''
 
   for (const port of ports) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue
@@ -58,14 +94,34 @@ export async function findCdpTarget(options: {
       const pages = list.filter(t =>
         t.type === 'page'
         && typeof t.webSocketDebuggerUrl === 'string'
+        && isLocalCdpWsUrl(t.webSocketDebuggerUrl, port)
         && !t.url.startsWith('devtools://')
+        && !t.url.startsWith('chrome-extension://')
         && !(options.harnessUrl && isHarnessAddress(t.url, options.harnessUrl)),
       )
       if (pages.length === 0) continue
-      const matched = hint
-        ? pages.find(p => p.title.toLowerCase().includes(hint) || hint.includes(p.title.toLowerCase()))
-        : undefined
-      return { port, target: matched ?? pages[0]! }
+
+      if (urlHint) {
+        const byUrl = pages.find(p => p.url.toLowerCase().includes(urlHint))
+        if (byUrl) return { port, target: byUrl }
+      }
+
+      if (hint) {
+        // 1. Exact normalized title match
+        const exact = pages.find(p => normalizeBrowserTitle(p.title) === hint)
+        if (exact) return { port, target: exact }
+        // 2. Safe substring match (skip empty/1-char titles to avoid accidental matches)
+        const contains = pages.filter(p => {
+          const t = normalizeBrowserTitle(p.title)
+          return t.length >= 2 && (t.includes(hint) || hint.includes(t))
+        })
+        if (contains.length === 1) return { port, target: contains[0]! }
+        // Ambiguous or unmatched titleHint: NEVER guess pages[0] (privacy/wrong-tab guard).
+        continue
+      }
+
+      // Without a titleHint, only bind when there is a single unambiguous page target.
+      if (pages.length === 1) return { port, target: pages[0]! }
     } catch {
       // Port not listening or timed out: try next candidate.
     }
@@ -73,8 +129,9 @@ export async function findCdpTarget(options: {
   return undefined
 }
 
-/** Execute one CDP `Runtime.evaluate` returning JSON on a debugger WebSocket URL. */
-export async function evalCdpJson<T>(wsUrl: string, expression: string, timeoutMs = 2500): Promise<T | undefined> {
+/** Execute one CDP `Runtime.evaluate` returning JSON on a validated local debugger WebSocket URL. */
+export async function evalCdpJson<T>(wsUrl: string, expression: string, timeoutMs = 2500, expectedPort?: number): Promise<T | undefined> {
+  if (!isLocalCdpWsUrl(wsUrl, expectedPort)) return undefined
   const WS = (globalThis as unknown as { WebSocket?: typeof WebSocket }).WebSocket
   if (typeof WS !== 'function') return undefined
 
@@ -142,11 +199,12 @@ const COLLECT_DOM_SCRIPT = `(() => {
 export async function readCdpElements(options: {
   ports?: readonly number[]
   titleHint?: string
+  urlHint?: string
   harnessUrl?: string
 } = {}): Promise<CdpSnapshot | undefined> {
   const found = await findCdpTarget(options)
   if (!found?.target.webSocketDebuggerUrl) return undefined
-  const elements = await evalCdpJson<CdpDomElement[]>(found.target.webSocketDebuggerUrl, COLLECT_DOM_SCRIPT)
+  const elements = await evalCdpJson<CdpDomElement[]>(found.target.webSocketDebuggerUrl, COLLECT_DOM_SCRIPT, 2500, found.port)
   if (!Array.isArray(elements)) return undefined
   return { port: found.port, title: found.target.title, url: found.target.url, elements }
 }
@@ -155,12 +213,13 @@ export async function readCdpElements(options: {
 export async function readCdpText(options: {
   ports?: readonly number[]
   titleHint?: string
+  urlHint?: string
   harnessUrl?: string
   tail?: number
 } = {}): Promise<{ port: number; title: string; url: string; text: string } | undefined> {
   const found = await findCdpTarget(options)
   if (!found?.target.webSocketDebuggerUrl) return undefined
-  const text = await evalCdpJson<string>(found.target.webSocketDebuggerUrl, 'String(document.body && document.body.innerText ? document.body.innerText : "")')
+  const text = await evalCdpJson<string>(found.target.webSocketDebuggerUrl, 'String(document.body && document.body.innerText ? document.body.innerText : "")', 2500, found.port)
   if (typeof text !== 'string' || text.trim() === '') return undefined
   const maxTail = options.tail ?? 4000
   return { port: found.port, title: found.target.title, url: found.target.url, text: text.length > maxTail ? text.slice(-maxTail) : text }

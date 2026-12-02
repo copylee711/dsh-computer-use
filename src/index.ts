@@ -95,6 +95,7 @@ export interface Config {
   restorePointer?: boolean
   protectPasswords?: boolean
   windowChangeGuard?: boolean
+  cdpEnabled?: boolean
   cdpPort?: number
 }
 
@@ -223,9 +224,13 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '窗口位移或被新弹窗遮挡时阻止盲点坐标并提示模型先重新看屏' },
     'en-US': { $description: 'Guard coordinate clicks when the foreground window moved/resized or is occluded since the last screenshot' },
   }),
+  cdpEnabled: z.boolean().default(false).volatile().i18n({
+    'zh-CN': { $description: '启用可选本机 Chromium CDP 浏览器快车道（仅连接 127.0.0.1 调试端口且严格按当前标签标题匹配，匹配失败自动回退 UIA/OCR）' },
+    'en-US': { $description: 'Enable optional local Chromium CDP fast-lane (loopback-only with strict active-tab matching; falls back to UIA/OCR on mismatch)' },
+  }),
   cdpPort: z.natural().max(65535).default(0).volatile().i18n({
-    'zh-CN': { $description: '可选 Chromium 远程调试端口（0 为按需自动探测 9222/9229），用于轻量化 CDP 网页元素加速读取' },
-    'en-US': { $description: 'Optional local Chromium CDP debugging port (0 auto-probes 9222/9229 on demand)' },
+    'zh-CN': { $description: '可选 Chromium 远程调试端口（0 为默认 9222），仅在启用 CDP 开关或显式设置非 0 端口时生效' },
+    'en-US': { $description: 'Optional local Chromium CDP debugging port (0 uses 9222 when CDP is enabled)' },
   }),
   blockedApps: z.array(z.string()).default([]).volatile().i18n({
     'zh-CN': { $description: '禁止操控的应用（名称或 exe，如 “alipay”）。常见密码管理器默认已禁止。' },
@@ -506,8 +511,12 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   // Hide the overlay when the controlling agent stops running.
   ctx.on('agent/status', ({ agent, status }) => {
+    const target = agent as unknown as AgentLike
     if (status === 'running') computer.resetLook()
-    if (status === 'idle') overlay.forgetResume(agent)
+    if (status === 'idle') {
+      overlay.forgetResume(agent)
+      computer.lease.release(target.session.id)
+    }
     if (status === 'idle' && computer.clipboardAgent === (agent as unknown)) {
       computer.clipboardAgent = undefined
       void helper.call('clipboard_restore').catch(() => {})
@@ -522,6 +531,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       try { dispose() } catch { /* already disposed */ }
     }
     overlay.forgetResume(agent)
+    computer.lease.release(target.session.id)
     access.forget(target.session.id)
     if (overlay.controller === (agent as unknown)) void overlay.end()
   })

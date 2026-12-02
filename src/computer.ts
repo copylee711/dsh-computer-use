@@ -9,8 +9,10 @@ import { isBrowser, isHarnessAddress, readBrowserTab, safeSharedBrowserKeys, typ
 import { compactLimits, contains, regionToPhysical, screenshotSize, toPhysical, toScreenshot, type Display, type Point, type ScreenshotBudget, type ScreenshotDetail, type Size } from './coords.js'
 import type { HelperLike } from './helper-client.js'
 import { parseKeys, parseModifiers } from './keys.js'
+import { DesktopLease } from './lease.js'
 import { matchTarget, type UiElement } from './target.js'
 import { splitBlocks, typingPieces } from './text.js'
+import { UiDiffTracker } from './ui-diff.js'
 import type { CancellableAgent, HostWindowMode, OverlayController, PetCardSize, UserActionEvent } from './overlay.js'
 
 export type AutoScreenshotDetail = 'standard' | 'compact'
@@ -59,7 +61,9 @@ export interface Settings {
   protectPasswords: boolean
   /** Guard coordinate clicks/drags when the foreground window moved/resized or is occluded since the last screenshot. */
   windowChangeGuard: boolean
-  /** Optional local Chromium remote debugging port for CDP fast-lane (0 = auto-probe 9222/9229 on demand). */
+  /** Explicitly enable the optional local Chromium CDP browser fast-lane (off by default unless enabled or cdpPort > 0). */
+  cdpEnabled: boolean
+  /** Optional local Chromium remote debugging port for CDP fast-lane (0 = default port 9222 when cdpEnabled is true). */
   cdpPort: number
 }
 
@@ -214,13 +218,19 @@ export class Computer {
   private readonly clickHistory: Array<{ x: number; y: number; at: number }> = []
   /** The agent that last wrote the clipboard; when it goes idle the user's clipboard comes back. */
   clipboardAgent: CancellableAgent | undefined
+  /** Single-machine desktop control lease preventing concurrent sessions from colliding. */
+  readonly lease: DesktopLease
+  /** Per-window UI Automation tree snapshot tracker for incremental `diff: true` queries. */
+  readonly uiDiff = new UiDiffTracker()
 
   constructor(
     readonly helper: HelperLike,
     readonly access: AccessControl,
     readonly overlay: OverlayController,
     readonly settings: () => Settings,
+    lease: DesktopLease = new DesktopLease(),
   ) {
+    this.lease = lease
     overlay.onStart = () => this.noteStart()
   }
 
@@ -333,8 +343,17 @@ export class Computer {
   private seen: WindowInfo | undefined
   /** Snapshot of the foreground window geometry captured during the latest screenshot/marks look. */
   private lastShotWindow: { hwnd: number; pid: number; exe: string; title: string; x: number; y: number; width: number; height: number } | undefined
-  /** Most recent Set-of-Marks element list so `target: "#12"` resolves directly. */
-  private lastMarks: { hwnd: number; at: number; elements: UiElement[] } | undefined
+  /** Most recent Set-of-Marks element list so `target: "#12"` resolves directly until the screen mutates. */
+  private lastMarks: {
+    hwnd: number
+    title: string
+    x: number
+    y: number
+    width: number
+    height: number
+    at: number
+    elements: UiElement[]
+  } | undefined
   /** The latest foreground window that was not DeepSeek Harness itself. */
   private lastTarget: WindowInfo | undefined
 
@@ -342,6 +361,12 @@ export class Computer {
   resetLook(): void {
     this.seen = undefined
     this.lastShotWindow = undefined
+    this.lastMarks = undefined
+  }
+
+  /** Drop cached Set-of-Marks indices whenever the screen or foreground state mutates. */
+  invalidateMarks(): void {
+    this.lastMarks = undefined
   }
 
   private async remember(): Promise<void> {
@@ -516,6 +541,13 @@ export class Computer {
     return `Foreground window: ${win.exe} — "${win.title.slice(0, 80)}".`
   }
 
+  /** Enforce access control for read/observe surfaces (UIA, OCR, Set-of-Marks, CDP, clipboard). */
+  assertReadable(call: CallContext, win: WindowInfo | undefined, verb = 'read', requireGrant = false): void {
+    const s = this.settings()
+    const reason = this.access.readDenial(call.session, win, s.accessMode, s.blockedApps, verb, requireGrant)
+    if (reason) throw new Error(reason)
+  }
+
   async assertAllowed(call: CallContext, win: WindowInfo | undefined, verb: string): Promise<BrowserTab | undefined> {
     const s = this.settings()
     const reason = this.access.denial(call.session, win, s.accessMode, s.blockedApps, verb)
@@ -647,10 +679,22 @@ export class Computer {
     const elements = Array.isArray(raw.elements) ? raw.elements : []
     const shot: Shot = { data: Buffer.from(raw.data, 'base64'), width: raw.width, height: raw.height }
     this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
-    if (typeof raw.hwnd === 'number') {
-      this.lastMarks = { hwnd: raw.hwnd, at: Date.now(), elements }
-    }
     await this.remember()
+    const winSnap = this.lastShotWindow
+    const markHwnd = typeof raw.hwnd === 'number' ? raw.hwnd : winSnap?.hwnd
+    if (typeof markHwnd === 'number') {
+      const sameWin = winSnap && winSnap.hwnd === markHwnd
+      this.lastMarks = {
+        hwnd: markHwnd,
+        title: sameWin ? winSnap.title : String(raw.title ?? ''),
+        x: sameWin ? winSnap.x : 0,
+        y: sameWin ? winSnap.y : 0,
+        width: sameWin ? winSnap.width : 0,
+        height: sameWin ? winSnap.height : 0,
+        at: Date.now(),
+        elements,
+      }
+    }
     return { window: raw, elements, shot }
   }
 
@@ -703,12 +747,28 @@ export class Computer {
       if (signal.aborted) throw new Error('Cancelled.')
       const window = await this.foreground()
       if (!window) throw new Error('No foreground window for the named target.')
-      if (markMatch && this.lastMarks && this.lastMarks.hwnd === window.hwnd && Date.now() - this.lastMarks.at <= 120_000) {
+      if (markMatch) {
         const idx = Number.parseInt(markMatch[1]!, 10)
-        const marked = this.lastMarks.elements.find((el, i) => (el.mark ?? i + 1) === idx)
-        if (marked) {
-          return { point: { x: Math.round(marked.x + marked.width / 2), y: Math.round(marked.y + marked.height / 2) }, element: marked, window }
+        const snap = this.lastMarks
+        if (snap) {
+          const expired = Date.now() - snap.at > 45_000
+          const moved = snap.width > 0 && snap.height > 0 && (
+            Math.abs(window.x - snap.x) > 16 || Math.abs(window.y - snap.y) > 16
+            || Math.abs(window.width - snap.width) > 16 || Math.abs(window.height - snap.height) > 16
+          )
+          const userIntervened = this.overlay.userTypedSince?.(snap.at) === true || this.overlay.hasUserActions?.() === true
+          if (snap.hwnd !== window.hwnd || snap.title !== window.title || moved || expired || userIntervened) {
+            this.lastMarks = undefined
+            throw new Error(`STALE_MARKS: Set-of-Marks #${idx} is no longer valid because the window or screen state changed. Call ui_elements({ marks: true }) again to refresh marks.`)
+          }
+          const marked = snap.elements.find((el, i) => (el.mark ?? i + 1) === idx)
+          if (marked) {
+            return { point: { x: Math.round(marked.x + marked.width / 2), y: Math.round(marked.y + marked.height / 2) }, element: marked, window }
+          }
+          throw new Error(`No Set-of-Marks control #${idx} in the latest marks snapshot (1..${snap.elements.length}).`)
         }
+        // Only fall through to automationId lookup when no numeric Set-of-Marks snapshot was requested/expected.
+        throw new Error(`STALE_MARKS: No active Set-of-Marks snapshot for #${idx} (marks expire after any action or window change). Call ui_elements({ marks: true }) first.`)
       }
       const match = await this.find(target, window.hwnd)
       if (match.kind === 'found') {
@@ -941,6 +1001,7 @@ export class Computer {
     // From here the agent itself may change the foreground; only a new look re-arms the check.
     if (INPUT.has(action)) this.seen = undefined
     if (KEYBOARD.has(action)) await this.refocusFromHost()
+    try {
     switch (action) {
       case 'screenshot': {
         const drained = s.reportUserActions ? (this.overlay.drainUserActions?.() ?? []) : []
@@ -990,15 +1051,34 @@ export class Computer {
         }
         // Element-first background semantic click for plain coordinate left-clicks:
         // triggers native buttons/checkboxes/tabs without moving the user's real pointer.
+        // Uses strict tri-state semantics (performed / not_performed / uncertain): only
+        // explicit `ok: false` without `uncertain` falls back to physical click, so a slow
+        // Invoke() that opened a modal dialog never double-clicks a submit button.
         if (action === 'left_click' && !named && p && modifiers.length === 0 && s.elementFirstClick) {
-          const hit = await this.helper.call<{ ok?: boolean; mechanism?: string; role?: string; name?: string } | null>('ui_point_click', {
-            x: p.x, y: p.y, ...(hitWin ? { hwnd: hitWin.hwnd } : {}),
-          }, 2000).catch(() => null)
-          if (hit?.ok) {
+          let hit: { ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null = null
+          let uncertainReason: string | undefined
+          try {
+            hit = await this.helper.call<{ ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null>('ui_point_click', {
+              x: p.x, y: p.y, ...(hitWin ? { hwnd: hitWin.hwnd } : {}),
+            }, 2000)
+          } catch (error) {
+            uncertainReason = error instanceof Error ? error.message : String(error)
+          }
+          if (hit?.ok === true) {
+            this.invalidateMarks()
             const repeat = this.noteClick(p)
             const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
             const desc = hit.name ? `${hit.role || 'control'} "${hit.name.slice(0, 40)}"` : (hit.role || 'control')
             return { text: `Invoked ${desc}${label} in background (${hit.mechanism || 'uia'}).${repeatHint}` }
+          }
+          if (uncertainReason !== undefined || hit?.uncertain === true || (hit !== null && typeof hit === 'object' && hit.ok !== false)) {
+            this.invalidateMarks()
+            const why = uncertainReason ?? hit?.reason ?? 'background semantic click did not confirm completion'
+            return {
+              text: `Uncertain: background semantic click${label} did not confirm whether it executed (${why}). Physical click was NOT performed to avoid double-triggering; inspect the new screenshot before retrying.`,
+              ...(call.vision ? { image: await this.screenshot() } : {}),
+              skipped: true,
+            }
           }
         }
         if (named) p = await this.namedClickPoint(call, input.target!, named)
@@ -1093,6 +1173,11 @@ export class Computer {
         await this.sendKeys(call, combos, Math.round(seconds * 1000))
         return { text: `Held ${input.text} for ${seconds}s.` }
       }
+      default:
+        throw new Error(`Unknown action: ${String(action)}`)
+    }
+    } finally {
+      if (INPUT.has(action)) this.invalidateMarks()
     }
   }
 

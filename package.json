@@ -1,6 +1,6 @@
 {
   "name": "@copylee/dsh-computer-use",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "DeepSeek Harness Computer Use 插件（Windows）：让 AI 看屏幕、点鼠标、敲键盘操控电脑；控制时屏幕泛起橙色光晕并显示“DeepSeek Harness 正在操控你的电脑”，按 Esc 暂停 / 继续。",
   "icon": "assets/icon.svg",
   "type": "module",
@@ -34,7 +34,7 @@
     "lib/native-worker.js",
     "lib/client.js",
     "lib/types/**/*.d.ts",
-    "helper/CuHelper.cs",
+    "helper/*.cs",
     "helper/host.ps1",
     "helper/deepseek-white.png",
     "helper/deepseek-black.png",
@@ -68,6 +68,7 @@
     "build": "tsc && tsdown",
     "prepare": "pnpm run build",
     "test": "vitest run",
+    "bench": "node scripts/benchmark.mjs",
     "pack:check": "pnpm pack --dry-run",
     "smoke": "node scripts/helper-smoke.mjs"
   },

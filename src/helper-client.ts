@@ -1,14 +1,14 @@
 /**
- * Builds and drives the Windows helper (helper/CuHelper.cs): compiled once
+ * Builds and drives the Windows helper (helper/*.cs): compiled once
  * with the in-box .NET Framework csc.exe into a per-source-hash cache folder,
  * then kept running and spoken to as JSON lines over stdio.
  */
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { mkdir, readFile, rename, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export interface HelperEvent { event: string; reason?: string; data?: Record<string, unknown> }
@@ -31,7 +31,18 @@ export function helperAssetPath(name: string): string {
 }
 
 export function helperSourcePath(): string {
-  return helperAssetPath('CuHelper.cs')
+  return helperAssetPath('Program.cs')
+}
+
+/** All modular C# 5 source files under `helper/` compiled together into `cu-helper.exe`. */
+export function helperSourceFiles(): string[] {
+  const dir = dirname(helperSourcePath())
+  if (!existsSync(dir)) return [helperSourcePath()]
+  const files = readdirSync(dir)
+    .filter(name => name.endsWith('.cs'))
+    .sort((a, b) => a.localeCompare(b))
+    .map(name => join(dir, name))
+  return files.length > 0 ? files : [helperSourcePath()]
 }
 
 function frameworkDir(): string {
@@ -49,11 +60,15 @@ function cacheRoot(): string {
 
 let building: Promise<string> | undefined
 
-/** Compile the helper if this source version has no cached exe yet; returns the exe path. */
-export async function ensureHelperExe(source = helperSourcePath()): Promise<string> {
+/** Compile the helper if this source set has no cached exe yet; returns the exe path. */
+export async function ensureHelperExe(sources: string | readonly string[] = helperSourceFiles()): Promise<string> {
+  const files = Array.isArray(sources) ? [...sources] : [sources]
   building ??= (async () => {
-    const code = await readFile(source)
-    const hash = createHash('sha256').update(code).digest('hex').slice(0, 12)
+    const hasher = createHash('sha256')
+    for (const file of files) {
+      hasher.update(basename(file)).update('\0').update(await readFile(file)).update('\0')
+    }
+    const hash = hasher.digest('hex').slice(0, 12)
     const dir = join(cacheRoot(), `helper-${hash}`)
     const exe = join(dir, 'cu-helper.exe')
     if (existsSync(exe)) return exe
@@ -62,7 +77,7 @@ export async function ensureHelperExe(source = helperSourcePath()): Promise<stri
     const temp = join(dir, `build-${process.pid}-${Date.now()}.exe`)
     const args = [
       '-nologo', '-optimize+', '-target:exe', `-out:${temp}`, `-lib:${join(fw, 'WPF')}`,
-      ...REFERENCES.map(ref => `-r:${ref}`), source,
+      ...REFERENCES.map(ref => `-r:${ref}`), ...files,
     ]
     await new Promise<void>((resolve, reject) => {
       execFile(join(fw, 'csc.exe'), args, { windowsHide: true, timeout: 120_000 }, (error, stdout) => {

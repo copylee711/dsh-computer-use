@@ -97,17 +97,25 @@ export function isHostWindow(win: WindowLike): boolean {
   return HOST_EXES.includes(win.exe.toLowerCase())
 }
 
+/** Split a normalized name into word tokens on whitespace and common exe separators. */
+function nameTokens(value: string): string[] {
+  return value.split(/[\s._-]+/).filter(Boolean)
+}
+
 /** Does a granted (or requested) app name refer to this window? */
 export function appMatches(name: string, win: WindowLike): boolean {
   const g = normalizeApp(name)
   const exe = exeBase(win)
   if (g === '' || exe === '') return false
-  const compactG = g.replace(/\s/g, '')
-  if (exe === g || exe === compactG) return true
+  const compactG = g.replace(/[\s._-]+/g, '')
+  const compactExe = exe.replace(/[\s._-]+/g, '')
+  if (exe === g || compactExe === compactG) return true
   const aliases = ALIASES[g]
   if (aliases?.includes(exe) && exe !== 'applicationframehost') return true
-  if (exe.length >= 3 && compactG.includes(exe)) return true
-  if (compactG.length >= 3 && exe.includes(compactG)) return true
+  // Multi-word product names (e.g. "Adobe Photoshop" -> photoshop.exe) match only on whole words,
+  // never arbitrary substrings (so "code" never matches barcode.exe or encode.exe).
+  const gWords = nameTokens(g)
+  if (gWords.length > 1 && exe.length >= 4 && gWords.includes(exe)) return true
   // UWP apps all run as ApplicationFrameHost.exe: fall back to the window title.
   if (exe === 'applicationframehost') {
     const title = win.title.toLowerCase()
@@ -167,6 +175,25 @@ export class AccessControl {
 
   forget(session: string): void {
     this.grants.delete(session)
+  }
+
+  /**
+   * Why reading/observing `win` is refused, or undefined when allowed.
+   * Always blocks DeepSeek Harness and blocked apps (password managers, user-blocked apps).
+   * When `requireGrant` is true (e.g. CDP DOM inspection or clipboard read), also enforces
+   * per-app session grants.
+   */
+  readDenial(session: string, win: WindowLike | undefined, mode: AccessMode, blocked: readonly string[], action: string, requireGrant = false): string | undefined {
+    if (!win || win.exe === '') return undefined
+    const label = `${win.exe}${win.title ? ` ("${win.title.slice(0, 60)}")` : ''}`
+    if (isHostWindow(win)) {
+      return `Refused to ${action} ${label}: that is the DeepSeek Harness window itself.`
+    }
+    if ([...DEFAULT_BLOCKED, ...blocked].some(name => appMatches(name, win))) {
+      return `Refused to ${action} ${label}: this app is blocked for computer use in the plugin settings.`
+    }
+    if (!requireGrant || mode === 'allow-all' || this.isGranted(session, win)) return undefined
+    return `Refused to ${action} ${label}: the app is not granted for this session. Call request_access with this app's name first (granted so far: ${this.granted(session).join(', ') || 'none'}).`
   }
 
   /**

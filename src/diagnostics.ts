@@ -59,6 +59,7 @@ export interface DiagnosticSnapshot {
     restorePointer: boolean
     protectPasswords: boolean
     windowChangeGuard: boolean
+    cdpEnabled: boolean
     cdpPort: number
     blockedAppsCount: number
     hasCustomHarnessUrl: boolean
@@ -176,6 +177,7 @@ export function buildDiagnosticSnapshot(options: {
       restorePointer: s.restorePointer,
       protectPasswords: s.protectPasswords,
       windowChangeGuard: s.windowChangeGuard,
+      cdpEnabled: s.cdpEnabled,
       cdpPort: s.cdpPort,
       blockedAppsCount: s.blockedApps.length,
       hasCustomHarnessUrl: Boolean(s.harnessUrl),

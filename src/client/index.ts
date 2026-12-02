@@ -89,6 +89,7 @@ interface Draft {
   restorePointer: boolean
   protectPasswords: boolean
   windowChangeGuard: boolean
+  cdpEnabled: boolean
   cdpPort: string
 }
 
@@ -120,6 +121,7 @@ function draftFrom(value: unknown): Draft {
     restorePointer: s.restorePointer,
     protectPasswords: s.protectPasswords,
     windowChangeGuard: s.windowChangeGuard,
+    cdpEnabled: s.cdpEnabled,
     cdpPort: String(s.cdpPort),
   }
 }
@@ -166,6 +168,7 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     restorePointer: d.restorePointer,
     protectPasswords: d.protectPasswords,
     windowChangeGuard: d.windowChangeGuard,
+    cdpEnabled: d.cdpEnabled,
     cdpPort: Math.round(Number(d.cdpPort)),
   }
 }
@@ -613,10 +616,11 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
         hint: '试验功能：开始操作电脑后降低本轮思考强度（每步快约 1 秒），目前仅在 DeepSeek 官方模型生效。',
         checked: draft.quickSteps, disabled, onChange: value => edit('quickSteps', value),
       }),
+      h(ToggleRow, { title: '启用本机 Chromium CDP 快车道', hint: '仅在主动开启或填写非 0 端口时连接 127.0.0.1 浏览器调试端口；严格按当前窗口标签匹配，失败自动回退 UIA/OCR，绝不误读其他标签页。', checked: draft.cdpEnabled, disabled, onChange: value => edit('cdpEnabled', value) }),
       h('div', { className: 'dshcu-divider' }),
       h('div', { style: S.grid2 },
         h(NumberField, { label: '停手多久后继续', unit: '毫秒', value: draft.userIdleMs, error: errors.userIdleMs, disabled: disabled || !draft.pauseOnUserInput, onChange: value => edit('userIdleMs', value) }),
-        h(NumberField, { label: '可选 Chromium CDP 端口（0=自动探测 9222/9229）', unit: '端口', value: draft.cdpPort, error: errors.cdpPort, disabled, onChange: value => edit('cdpPort', value) }),
+        h(NumberField, { label: 'Chromium CDP 端口（0=默认 9222）', unit: '端口', value: draft.cdpPort, error: errors.cdpPort, disabled: disabled || !draft.cdpEnabled, onChange: value => edit('cdpPort', value) }),
       ),
     ),
 

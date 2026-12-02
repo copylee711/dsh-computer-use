@@ -85,16 +85,21 @@ function card(title: string): ToolCallView {
 
 const coordinate = { type: 'array', items: { type: 'number' }, description: '[x, y] in pixels of the latest screenshot.' } as const
 
-/** Reads what a window says through UI Automation (falling back to Windows OCR when UIA exposes no text). */
-async function windowText(computer: Computer, hwnd: number | undefined, tail: number | undefined): Promise<string> {
+/** Reads what a window says through UI Automation (falling back to CDP when enabled, then Windows OCR). */
+async function windowText(computer: Computer, call: CallContext, hwnd: number | undefined, tail: number | undefined): Promise<string> {
   const maxTail = Math.min(20_000, Math.max(200, Math.round(tail ?? 4000)))
+  const targetWin = hwnd === undefined
+    ? await computer.foreground().catch(() => undefined)
+    : (await computer.windows().catch(() => [])).find(w => w.hwnd === hwnd)
+  if (targetWin) computer.assertReadable(call, targetWin, 'read text from')
   const result = await computer.helper.call<WindowInfo & { text: string; length: number; truncated: boolean; source: string }>('text', {
     ...(hwnd === undefined ? {} : { hwnd }), tail: maxTail,
   }, 20_000)
+  if (result.exe) computer.assertReadable(call, result, 'read text from')
   const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}"`
   if (!result.text || result.source === 'none') {
-    if (isBrowser(result)) {
-      const s = computer.settings()
+    const s = computer.settings()
+    if (isBrowser(result) && (s.cdpEnabled || s.cdpPort > 0)) {
       const cdp = await readCdpText({
         ...(s.cdpPort > 0 ? { ports: [s.cdpPort] } : {}),
         titleHint: result.title,
@@ -152,19 +157,21 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
       const input = args as ActionInput
-      try {
-        const outcome = await computer.run(input, call)
-        if (outcome.image) return withShot(host, outcome.text, outcome.image, call)
-        if (input.action === 'screenshot' || input.action === 'zoom') return { text: outcome.text }
-        const shot = await computer.after([input], call)
-        const text = shot === undefined && input.action !== 'wait' && input.action !== 'cursor_position'
-          ? `${outcome.text} ${await computer.describeForeground()}`
-          : outcome.text
-        return withShot(host, text, shot, call)
-      } catch (error) {
-        if (call.signal.aborted) await computer.releaseHeld()
-        throw error
-      }
+      return computer.lease.withLease(call.session, call.signal, async () => {
+        try {
+          const outcome = await computer.run(input, call)
+          if (outcome.image) return withShot(host, outcome.text, outcome.image, call)
+          if (input.action === 'screenshot' || input.action === 'zoom') return { text: outcome.text }
+          const shot = await computer.after([input], call)
+          const text = shot === undefined && input.action !== 'wait' && input.action !== 'cursor_position'
+            ? `${outcome.text} ${await computer.describeForeground()}`
+            : outcome.text
+          return withShot(host, text, shot, call)
+        } catch (error) {
+          if (call.signal.aborted) await computer.releaseHeld()
+          throw error
+        }
+      })
     },
     presentCall: args => card(`电脑操作 · ${Computer.statusOf(args as ActionInput)}`),
   }))
@@ -196,10 +203,11 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       }
       const finish = rawArgs.finish ?? 'screenshot'
       const detail = rawArgs.detail
-      let zoomed: Shot | 'unchanged' | undefined
-      let endedWithZoom = false
       if (!Array.isArray(actions) || actions.length === 0) throw new Error('actions must be a non-empty array (or pass a saved macro name).')
       if (actions.length > 30) throw new Error('At most 30 actions per batch.')
+      return computer.lease.withLease(call.session, call.signal, async () => {
+      let zoomed: Shot | 'unchanged' | undefined
+      let endedWithZoom = false
       const lines: string[] = []
       let failure: string | undefined
       for (const [index, input] of actions.entries()) {
@@ -237,7 +245,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       if (failure === undefined && finish === 'none') return { text: `${summary}\n${await computer.describeForeground()}` }
       if (failure === undefined && finish === 'text') {
         await computer.settle(call.signal)
-        return { text: `${summary}\n${await windowText(computer, undefined, undefined).catch(error => `Could not read the window text: ${error instanceof Error ? error.message : String(error)}`)}` }
+        return { text: `${summary}\n${await windowText(computer, call, undefined, undefined).catch(error => `Could not read the window text: ${error instanceof Error ? error.message : String(error)}`)}` }
       }
       // A batch that ends with a wait has already waited for the screen: do not wait a second time.
       const waited = failure === undefined && actions[actions.length - 1]?.action === 'wait'
@@ -245,6 +253,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         ? await (waited ? Promise.resolve() : computer.settle(call.signal)).then(() => computer.freshShot(detail))
         : undefined
       return withShot(host, shot === undefined ? `${summary}\n${await computer.describeForeground()}` : summary, shot, call)
+      })
     },
     presentCall: args => card(`电脑操作 · 批量 ${(args as { actions?: unknown[] }).actions?.length ?? 0} 步`),
   }))
@@ -462,80 +471,112 @@ export function createTools(host: ToolHost): ToolDefinition[] {
 
   tools.push(defineTool({
     name: 'ui_elements',
-    description: 'Read the foreground window (or a window by hwnd) through Windows UI Automation, Set-of-Marks annotated screenshot, Windows OCR, or local Chromium CDP. Default: clickable/editable UIA controls with center coordinates. With marks: true: attach a numbered Set-of-Marks screenshot so you can click/type by target "#12". With text: true: plain text (auto-falls back to CDP/OCR). With ocr: true: Windows OCR lines + center coordinates. With cdp: true: inspect visible DOM elements over a local Chromium debug port.',
+    description: 'Read the foreground window (or a window by hwnd) through Windows UI Automation, Set-of-Marks annotated screenshot, Windows OCR, or local Chromium CDP. Default: clickable/editable UIA controls with center coordinates. With diff: true: return only added/changed/removed controls since the previous UIA read of this window (saves tokens). With marks: true: attach a numbered Set-of-Marks screenshot so you can click/type by target "#12". With text: true: plain text (auto-falls back to CDP when enabled, then OCR). With ocr: true: Windows OCR lines + center coordinates. With cdp: true: inspect visible DOM elements when CDP is enabled in settings.',
     parameters: {
       hwnd: { type: 'integer', description: 'Window handle; default foreground window.' },
+      diff: { type: 'boolean', description: 'Incremental UIA diff: return only added, changed, and removed controls since the last read of this window (captures baseline on first call).' },
       marks: { type: 'boolean', description: 'Return a Set-of-Marks numbered screenshot alongside the element list so you can target controls by "#1", "#2", ...' },
       text: { type: 'boolean', description: 'Return the window\'s text content instead of the element list.' },
       ocr: { type: 'boolean', description: 'Recognize visible text lines and clickable center coordinates via built-in Windows OCR.' },
-      cdp: { type: 'boolean', description: 'Inspect visible DOM controls directly over a local Chrome/Edge CDP port (falls back to UIA if unavailable).' },
+      cdp: { type: 'boolean', description: 'Inspect visible DOM controls directly over a local Chrome/Edge CDP port when enabled in settings (falls back cleanly if unavailable).' },
       tail: { type: 'integer', description: 'text: how many characters from the end to return (default 4000, max 20000); new content is usually at the end.' },
       include_text: { type: 'boolean', description: 'Also list static text elements.' },
       max: { type: 'integer', description: 'Max elements (default 120).' },
     },
     output,
     timeoutMs: 30_000,
-    isConcurrencySafe: () => true,
     async execute(args, exec): Promise<Value> {
-      const { hwnd, marks, include_text: includeText, max, text, ocr, cdp, tail } = args as { hwnd?: number; marks?: boolean; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; cdp?: boolean; tail?: number }
-      if (marks === true) {
-        const call = await host.context(exec)
-        const { window: win, elements, shot } = await computer.marks(hwnd, max ?? 120)
-        const lines: string[] = []
-        for (const [index, el] of elements.entries()) {
-          const num = el.mark ?? index + 1
+      const call = await host.context(exec)
+      const { hwnd, diff, marks, include_text: includeText, max, text, ocr, cdp, tail } = args as { hwnd?: number; diff?: boolean; marks?: boolean; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; cdp?: boolean; tail?: number }
+      return computer.lease.withLease(call.session, call.signal, async () => {
+        const targetWin = hwnd === undefined
+          ? await computer.foreground().catch(() => undefined)
+          : (await computer.windows().catch(() => [])).find(w => w.hwnd === hwnd)
+        if (targetWin) computer.assertReadable(call, targetWin, 'read UI elements of')
+
+        if (marks === true) {
+          const { window: win, elements, shot } = await computer.marks(hwnd, max ?? 120)
+          if (win.exe) computer.assertReadable(call, win as WindowInfo, 'read UI elements of')
+          const lines: string[] = []
+          for (const [index, el] of elements.entries()) {
+            const num = el.mark ?? index + 1
+            const center = await computer.toModel({ x: el.x + el.width / 2, y: el.y + el.height / 2 })
+            const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.editable ? 'editable' : ''].filter(Boolean).join(' ')
+            lines.push(`[#${num}] ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}`)
+          }
+          const head = `${win.exe ?? 'window'} — "${String(win.title ?? '').slice(0, 80)}": ${elements.length} Set-of-Marks elements (use target "#<number>" to click or type; marks expire after the next action or window change).`
+          return withShot(host, lines.length ? `${head}\n${lines.join('\n')}` : head, shot, call)
+        }
+        if (cdp === true) {
+          const s = computer.settings()
+          if (!s.cdpEnabled && s.cdpPort <= 0) {
+            return { text: 'Chromium CDP fast-lane is disabled in settings (cdpEnabled: false). Enable it in plugin settings or use ui_elements without cdp / ui_elements({ marks: true }).' }
+          }
+          const fg = targetWin ?? await computer.foreground().catch(() => undefined)
+          if (fg) computer.assertReadable(call, fg, 'read browser DOM of', true)
+          const snap = await readCdpElements({
+            ...(s.cdpPort > 0 ? { ports: [s.cdpPort] } : {}),
+            ...(fg?.title ? { titleHint: fg.title } : {}),
+            ...(s.harnessUrl ? { harnessUrl: s.harnessUrl } : {}),
+          }).catch(() => undefined)
+          if (snap) {
+            const limit = Math.min(200, Math.max(10, max ?? 120))
+            const lines = snap.elements.slice(0, limit).map((el, i) => {
+              const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.editable ? 'editable' : '', el.selector ? `selector=${el.selector}` : ''].filter(Boolean).join(' ')
+              return `[${i}] ${el.role} "${el.name}" viewport=(${el.x + Math.round(el.width / 2)}, ${el.y + Math.round(el.height / 2)})${flags ? ` ${flags}` : ''}`
+            })
+            return { text: `CDP (port ${snap.port}) — "${snap.title.slice(0, 80)}" (${snap.url}): ${snap.elements.length} DOM elements.\n${lines.join('\n')}` }
+          }
+          return { text: 'No matching local Chromium CDP tab found (strict active-tab match; refusing to read unrelated tabs). Use ui_elements without cdp, or ui_elements({ marks: true }) / ui_elements({ ocr: true }).' }
+        }
+        if (ocr === true) {
+          const result = await computer.ocr(hwnd)
+          if (result.exe) computer.assertReadable(call, result as WindowInfo, 'read OCR text from')
+          const limit = Math.min(400, Math.max(10, max ?? 120))
+          const lines: string[] = []
+          for (const [index, line] of (result.lines ?? []).slice(0, limit).entries()) {
+            const center = await computer.toModel({ x: line.x + line.width / 2, y: line.y + line.height / 2 })
+            lines.push(`[${index}] "${line.text}" @ (${center.x}, ${center.y})${center.offscreen ? ' other display' : ''}`)
+          }
+          const head = `${result.exe ?? 'screen'} — "${String(result.title ?? '').slice(0, 80)}": ${result.lines?.length ?? 0} OCR lines (${result.language || 'auto'}).`
+          return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} No readable text found by Windows OCR.` }
+        }
+        if (text === true) return { text: await windowText(computer, call, hwnd, tail) }
+        const result = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', {
+          ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes: Math.min(400, Math.max(10, max ?? 120)),
+        }, 20_000)
+        if (result.exe) computer.assertReadable(call, result, 'read UI elements of')
+        const formatEl = async (prefix: string, el: UiElement, suffix = ''): Promise<string> => {
           const center = await computer.toModel({ x: el.x + el.width / 2, y: el.y + el.height / 2 })
-          const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.editable ? 'editable' : ''].filter(Boolean).join(' ')
-          lines.push(`[#${num}] ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}`)
+          const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.automationId ? `automationId=${JSON.stringify(el.automationId)}` : '', el.focusable !== undefined ? `focusable=${el.focusable}` : '', el.editable ? 'editable' : '', center.offscreen ? 'other display' : ''].filter(Boolean).join(' ')
+          return `${prefix} ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}${suffix}`
         }
-        const head = `${win.exe ?? 'window'} — "${String(win.title ?? '').slice(0, 80)}": ${elements.length} Set-of-Marks elements (use target "#<number>" to click or type).`
-        return withShot(host, lines.length ? `${head}\n${lines.join('\n')}` : head, shot, call)
-      }
-      if (cdp === true) {
-        const fg = await computer.foreground().catch(() => undefined)
-        const s = computer.settings()
-        const snap = await readCdpElements({
-          ...(s.cdpPort > 0 ? { ports: [s.cdpPort] } : {}),
-          ...(fg?.title ? { titleHint: fg.title } : {}),
-          ...(s.harnessUrl ? { harnessUrl: s.harnessUrl } : {}),
-        }).catch(() => undefined)
-        if (snap) {
-          const limit = Math.min(200, Math.max(10, max ?? 120))
-          const lines = snap.elements.slice(0, limit).map((el, i) => {
-            const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.editable ? 'editable' : '', el.selector ? `selector=${el.selector}` : ''].filter(Boolean).join(' ')
-            return `[${i}] ${el.role} "${el.name}" viewport=(${el.x + Math.round(el.width / 2)}, ${el.y + Math.round(el.height / 2)})${flags ? ` ${flags}` : ''}`
-          })
-          return { text: `CDP (port ${snap.port}) — "${snap.title.slice(0, 80)}" (${snap.url}): ${snap.elements.length} DOM elements.\n${lines.join('\n')}` }
+        const winHwnd = typeof result.hwnd === 'number' ? result.hwnd : targetWin?.hwnd
+        if (diff === true && typeof winHwnd === 'number') {
+          const delta = computer.uiDiff.diff(winHwnd, String(result.title ?? ''), result.elements)
+          if (!delta.isBaseline) {
+            const lines: string[] = []
+            if (delta.titleChanged) lines.push(`~ Title: "${String(delta.previousTitle ?? '').slice(0, 50)}" -> "${String(result.title ?? '').slice(0, 50)}"`)
+            for (const el of delta.added) lines.push(await formatEl('+', el))
+            for (const ch of delta.changed) lines.push(await formatEl('~', ch.element, ` [${ch.changes.join(', ')}]`))
+            for (const el of delta.removed) lines.push(`- ${el.role} "${el.name}"`)
+            const summary = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}": diff +${delta.added.length} added, ~${delta.changed.length} changed, -${delta.removed.length} removed (${delta.unchangedCount} unchanged omitted).`
+            return { text: lines.length ? `${summary}\n${lines.join('\n')}` : `${summary} No UI control changes.` }
+          }
+        } else if (typeof winHwnd === 'number') {
+          computer.uiDiff.record(winHwnd, String(result.title ?? ''), result.elements)
         }
-        return { text: 'No local Chromium CDP debug port detected (9222/9229). Use ui_elements without cdp, or ui_elements({ marks: true }) / ui_elements({ ocr: true }).' }
-      }
-      if (ocr === true) {
-        const result = await computer.ocr(hwnd)
-        const limit = Math.min(400, Math.max(10, max ?? 120))
         const lines: string[] = []
-        for (const [index, line] of (result.lines ?? []).slice(0, limit).entries()) {
-          const center = await computer.toModel({ x: line.x + line.width / 2, y: line.y + line.height / 2 })
-          lines.push(`[${index}] "${line.text}" @ (${center.x}, ${center.y})${center.offscreen ? ' other display' : ''}`)
+        for (const [index, el] of result.elements.entries()) {
+          lines.push(await formatEl(`[${index}]`, el))
         }
-        const head = `${result.exe ?? 'screen'} — "${String(result.title ?? '').slice(0, 80)}": ${result.lines?.length ?? 0} OCR lines (${result.language || 'auto'}).`
-        return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} No readable text found by Windows OCR.` }
-      }
-      if (text === true) return { text: await windowText(computer, hwnd, tail) }
-      const result = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', {
-        ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes: Math.min(400, Math.max(10, max ?? 120)),
-      }, 20_000)
-      const lines: string[] = []
-      for (const [index, el] of result.elements.entries()) {
-        const center = await computer.toModel({ x: el.x + el.width / 2, y: el.y + el.height / 2 })
-        const flags = [el.password ? 'password' : '', el.value !== undefined ? `value="${el.value}"` : '', el.checked !== undefined ? (el.checked ? 'checked' : 'unchecked') : '', el.disabled ? 'disabled' : '', el.automationId ? `automationId=${JSON.stringify(el.automationId)}` : '', el.focusable !== undefined ? `focusable=${el.focusable}` : '', el.editable ? 'editable' : '', center.offscreen ? 'other display' : ''].filter(Boolean).join(' ')
-        lines.push(`[${index}] ${el.role} "${el.name}" @ (${center.x}, ${center.y})${flags ? ` ${flags}` : ''}`)
-      }
-      const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}": ${result.elements.length} elements.`
-      return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} This window exposes no UI Automation elements; use ui_elements with ocr: true or screenshots.` }
+        const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}": ${result.elements.length} elements${diff === true ? ' (baseline captured; next diff: true returns changes only)' : ''}.`
+        return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} This window exposes no UI Automation elements; use ui_elements with ocr: true or screenshots.` }
+      })
     },
     presentCall: args => {
-      const a = args as { ocr?: boolean; marks?: boolean; cdp?: boolean }
-      return card(a.marks ? '编号标图 (Set-of-Marks)' : a.cdp ? 'CDP 读取网页元素' : a.ocr ? 'OCR 识别文字' : '读取界面元素')
+      const a = args as { ocr?: boolean; marks?: boolean; cdp?: boolean; diff?: boolean }
+      return card(a.marks ? '编号标图 (Set-of-Marks)' : a.cdp ? 'CDP 读取网页元素' : a.ocr ? 'OCR 识别文字' : a.diff ? '增量读取界面变化' : '读取界面元素')
     },
   }))
 
@@ -548,14 +589,19 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     },
     output,
     async execute(args, exec): Promise<Value> {
+      const call = await host.context(exec)
       const { action, text } = args as { action: 'read' | 'write'; text?: string }
-      if (action === 'write') {
-        computer.clipboardAgent = (await host.context(exec)).agent
-        await computer.helper.call('clipboard_set', { text: text ?? '', agent: true })
-        return { text: `Clipboard set (${(text ?? '').length} characters).` }
-      }
-      const result = await computer.helper.call<{ text: string }>('clipboard_get')
-      return { text: result.text === '' ? 'Clipboard has no text.' : `Clipboard text:\n${result.text.slice(0, 20_000)}` }
+      return computer.lease.withLease(call.session, call.signal, async () => {
+        if (action === 'write') {
+          computer.clipboardAgent = call.agent
+          await computer.helper.call('clipboard_set', { text: text ?? '', agent: true })
+          return { text: `Clipboard set (${(text ?? '').length} characters).` }
+        }
+        const fg = await computer.foreground().catch(() => undefined)
+        if (fg && !isHostWindow(fg)) computer.assertReadable(call, fg, 'read clipboard while focused on', true)
+        const result = await computer.helper.call<{ text: string }>('clipboard_get')
+        return { text: result.text === '' ? 'Clipboard has no text.' : `Clipboard text:\n${result.text.slice(0, 20_000)}` }
+      })
     },
     presentCall: args => card(`剪贴板 · ${(args as { action?: string }).action === 'write' ? '写入' : '读取'}`),
   }))

@@ -1,0 +1,1685 @@
+// Orange border glow, Codex cursor indicator, 3-size tactile Pet progress card, CardLayer, and low-level hooks (C# 5).
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace DshComputerUse
+{
+    /**
+     * The DeepSeek Harness card floats on top for the user only. To the agent
+     * it is transparent: while a screenshot is taken the card is made fully
+     * transparent for a few milliseconds (another process's window cannot be
+     * excluded from capture), and its pointer input passes through.
+     */
+    internal static class CardLayer
+    {
+        public static IntPtr Hwnd = IntPtr.Zero;
+        static int originalEx;
+        /** Resting alpha of the card (see-through); it turns opaque while the pointer rests on it. */
+        static byte alpha = 255;
+        static bool hot;
+        static int hiding;
+        static DateTime enteredAt = DateTime.MaxValue;
+        static System.Threading.Timer hover;
+        static readonly object Gate = new object();
+
+        public static void SetOpacity(int percent)
+        {
+            lock (Gate)
+            {
+                alpha = (byte)Math.Max(64, Math.Min(255, (int)Math.Round(Math.Max(25, Math.Min(100, percent)) * 2.55)));
+                if (alpha < 255 && hover == null) hover = new System.Threading.Timer(delegate { Track(); }, null, 150, 150);
+                Apply();
+            }
+        }
+
+        static byte Current() { return hot ? (byte)255 : alpha; }
+
+        static void Apply()
+        {
+            if (hiding == 0 && Hwnd != IntPtr.Zero && Native.IsWindow(Hwnd)) Native.SetLayeredWindowAttributes(Hwnd, 0, Current(), 2);
+        }
+
+        /** Opaque once the pointer has rested on the card for a moment (the user wants to read or click it). */
+        static void Track()
+        {
+            lock (Gate)
+            {
+                bool inside = false;
+                if (Live() && alpha < 255)
+                {
+                    Native.POINT p; Native.GetCursorPos(out p);
+                    inside = Frame(Hwnd).Contains(p.X, p.Y);
+                }
+                if (!inside) { enteredAt = DateTime.MaxValue; if (hot) { hot = false; Apply(); } return; }
+                if (enteredAt == DateTime.MaxValue) enteredAt = DateTime.UtcNow;
+                if (!hot && (DateTime.UtcNow - enteredAt).TotalMilliseconds >= 300) { hot = true; Apply(); }
+            }
+        }
+
+        static bool Live()
+        {
+            return Hwnd != IntPtr.Zero && Native.IsWindow(Hwnd) && Native.IsWindowVisible(Hwnd) && !Native.IsIconic(Hwnd);
+        }
+
+        public static uint Pid()
+        {
+            if (!Live()) return 0;
+            uint pid; Native.GetWindowThreadProcessId(Hwnd, out pid);
+            return pid;
+        }
+
+        /** The card becomes a (fully opaque) layered window so its alpha can be dropped instantly. */
+        public static void Attach(IntPtr hwnd)
+        {
+            if (Hwnd == hwnd) return;
+            Detach();
+            Hwnd = hwnd;
+            originalEx = Native.GetWindowLong(hwnd, -20);
+            Native.SetWindowLong(hwnd, -20, originalEx | 0x80000);
+            lock (Gate) { hot = false; enteredAt = DateTime.MaxValue; Native.SetLayeredWindowAttributes(hwnd, 0, Current(), 2); }
+        }
+
+        public static void Detach()
+        {
+            var hwnd = Hwnd;
+            Hwnd = IntPtr.Zero;
+            lock (Gate) {
+                if (hwnd != IntPtr.Zero && Native.IsWindow(hwnd)) Native.SetWindowLong(hwnd, -20, originalEx);
+            }
+        }
+
+        public static Rectangle Frame(IntPtr hwnd)
+        {
+            Native.RECT rc;
+            if (Native.DwmGetWindowAttribute(hwnd, 9, out rc, Marshal.SizeOf(typeof(Native.RECT))) != 0) Native.GetWindowRect(hwnd, out rc);
+            return new Rectangle(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top);
+        }
+
+        /** g draws a bitmap whose (0, 0) is screen (ox, oy): fill the card area with a constant. */
+        public static void Blank(Graphics g, int ox, int oy)
+        {
+            if (!Live()) return;
+            var r = Frame(Hwnd);
+            r.Inflate(32, 32); // its drop shadow too (wide at 200% scaling)
+            g.FillRectangle(Brushes.Black, r.X - ox, r.Y - oy, r.Width, r.Height);
+        }
+
+        /** Is the card visible over (any part of) this screen rectangle? */
+        public static bool Covers(Rectangle area)
+        {
+            if (!Live()) return false;
+            var r = Frame(Hwnd);
+            r.Inflate(32, 32);
+            return r.IntersectsWith(area);
+        }
+
+        /** Make the card invisible while a capture of `area` runs (dispose to show it again). */
+        public static IDisposable Hide(Rectangle area)
+        {
+            if (!Live()) return new Hidden(IntPtr.Zero);
+            var r = Frame(Hwnd);
+            r.Inflate(32, 32);
+            return new Hidden(r.IntersectsWith(area) ? Hwnd : IntPtr.Zero);
+        }
+
+        // Chromium cards can swallow SendInput even after WS_EX_TRANSPARENT has
+        // changed the hit test. Hide the card through dispatch only when it covers
+        // the click, keeping its position, z-order and the work window's focus.
+        public static IDisposable UncoverClick(Native.POINT point)
+        {
+            var hwnd = Hwnd;
+            if (!Live()) return null;
+            Native.RECT rect;
+            if (!Native.GetWindowRect(hwnd, out rect)) throw new Exception("Cannot verify the control card bounds");
+            if (point.X < rect.Left || point.X >= rect.Right || point.Y < rect.Top || point.Y >= rect.Bottom) return null;
+            if (Native.GetForegroundWindow() == hwnd) throw new Exception("The control card is focused. Focus the work window before clicking.");
+            object expected;
+            if (!Windows.At(point.X, point.Y).TryGetValue("hwnd", out expected))
+                throw new Exception("No work window found under the control card");
+            var uncovered = new Uncovered(hwnd);
+            try
+            {
+                object hit;
+                if (!Windows.At(point.X, point.Y).TryGetValue("hwnd", out hit) || !Object.Equals(expected, hit))
+                    throw new Exception("The window under the control card changed. Look again before clicking.");
+                return uncovered;
+            }
+            catch
+            {
+                uncovered.Dispose();
+                throw;
+            }
+        }
+
+        sealed class Uncovered : IDisposable
+        {
+            // NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | NOOWNERZORDER.
+            const uint PreservePlacement = 0x0217;
+            readonly IntPtr hwnd;
+
+            public Uncovered(IntPtr hwnd)
+            {
+                this.hwnd = hwnd;
+                if (!Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, PreservePlacement | 0x0080)
+                    || Native.IsWindowVisible(hwnd))
+                    throw new Exception("Cannot hide the control card for the click");
+            }
+
+            public void Dispose()
+            {
+                if (Hwnd == hwnd && Native.IsWindow(hwnd)
+                    && !Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, PreservePlacement | 0x0040))
+                    Native.ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
+            }
+        }
+
+        sealed class Hidden : IDisposable
+        {
+            readonly IntPtr hwnd;
+            public Hidden(IntPtr hwnd)
+            {
+                this.hwnd = hwnd;
+                if (hwnd == IntPtr.Zero) return;
+                lock (Gate) { hiding++; Native.SetLayeredWindowAttributes(hwnd, 0, 0, 2); }
+            }
+            public void Dispose()
+            {
+                if (hwnd == IntPtr.Zero) return;
+                lock (Gate)
+                {
+                    hiding--;
+                    if (hiding == 0 && Native.IsWindow(hwnd)) Native.SetLayeredWindowAttributes(hwnd, 0, Current(), 2);
+                }
+            }
+        }
+    }
+
+
+    // ---------------------------------------------------------------- overlay
+
+    internal class LayeredForm : Form
+    {
+        readonly bool clickThrough;
+        public Rectangle Physical;
+
+        public LayeredForm(bool clickThrough)
+        {
+            this.clickThrough = clickThrough;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            TopMost = true;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x80000 | 0x80 | 0x8000000 | 0x8; // LAYERED | TOOLWINDOW | NOACTIVATE | TOPMOST
+                if (clickThrough) cp.ExStyle |= 0x20;         // TRANSPARENT
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // Keep the overlay out of every screenshot, including our own.
+            if (Overlay.ExcludeFromCapture) { try { Native.SetWindowDisplayAffinity(Handle, 0x11); } catch (Exception) { } }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; } // WM_MOUSEACTIVATE -> MA_NOACTIVATE
+            base.WndProc(ref m);
+        }
+
+        public void SetBitmap(Bitmap bmp, Rectangle bounds, byte alpha)
+        {
+            Physical = bounds;
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            IntPtr memDc = Native.CreateCompatibleDC(screenDc);
+            IntPtr hBitmap = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                old = Native.SelectObject(memDc, hBitmap);
+                var size = new Native.SIZE(bmp.Width, bmp.Height);
+                var src = new Native.POINT(0, 0);
+                var dst = new Native.POINT(bounds.X, bounds.Y);
+                var blend = new Native.BLENDFUNCTION(); blend.BlendOp = 0; blend.SourceConstantAlpha = alpha; blend.AlphaFormat = 1;
+                Native.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
+            }
+            finally
+            {
+                Native.ReleaseDC(IntPtr.Zero, screenDc);
+                if (hBitmap != IntPtr.Zero) { Native.SelectObject(memDc, old); Native.DeleteObject(hBitmap); }
+                Native.DeleteDC(memDc);
+            }
+        }
+
+        public void SetAlpha(byte alpha)
+        {
+            var blend = new Native.BLENDFUNCTION(); blend.BlendOp = 0; blend.SourceConstantAlpha = alpha; blend.AlphaFormat = 1;
+            Native.UpdateLayeredWindow(Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, ref blend, 2);
+        }
+
+        public void KeepOnTop()
+        {
+            Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200); // NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER
+        }
+
+        public void SetCapturable(bool capturable)
+        {
+            try { Native.SetWindowDisplayAffinity(Handle, capturable ? 0u : 0x11u); } catch (Exception) { }
+        }
+    }
+
+    /** The progress card's instruction box: a small focusable window laid over the card's field. */
+    internal class InputBox : Form
+    {
+        public readonly TextBox Box;
+        public event Action<string> Submitted;
+        public event Action Cancelled;
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, string l);
+
+        public InputBox(Font font, Color back, Color fore, string cue)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            TopMost = true;
+            BackColor = back;
+            Box = new TextBox();
+            Box.BorderStyle = BorderStyle.None;
+            Box.Font = font;
+            Box.BackColor = back;
+            Box.ForeColor = fore;
+            Controls.Add(Box);
+            Box.HandleCreated += delegate { SendMessage(Box.Handle, 0x1501, new IntPtr(1), cue); }; // EM_SETCUEBANNER
+            Box.KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == System.Windows.Forms.Keys.Enter && !e.Shift) { e.SuppressKeyPress = true; if (Submitted != null) Submitted(Box.Text); }
+                else if (e.KeyCode == System.Windows.Forms.Keys.Escape) { e.SuppressKeyPress = true; if (Cancelled != null) Cancelled(); }
+            };
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get { var cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x8; return cp; } // TOOLWINDOW | TOPMOST
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (Overlay.ExcludeFromCapture) { try { Native.SetWindowDisplayAffinity(Handle, 0x11); } catch (Exception) { } }
+        }
+
+        public void Place(Rectangle r)
+        {
+            Bounds = r;
+            Box.Width = r.Width;
+            Box.Location = new Point(0, Math.Max(0, (r.Height - Box.PreferredHeight) / 2));
+        }
+    }
+
+    internal static class Overlay
+    {
+        static readonly Color Accent = Color.FromArgb(217, 119, 87);    // #D97757
+        static readonly Color AccentHi = Color.FromArgb(240, 160, 106); // #F0A06A
+
+        public static volatile bool ExcludeFromCapture = true;
+        static Thread thread;
+        static Control invoker;
+        static readonly List<LayeredForm> glows = new List<LayeredForm>();
+        static LayeredForm pill;
+        static Rectangle pillRect;
+        static readonly List<KeyValuePair<Rectangle, string>> buttons = new List<KeyValuePair<Rectangle, string>>();
+        static bool pillAtBottom;
+        static string label = "", status = "", rendered = "";
+        static Image icon, iconLight;
+        static string iconPath = "", iconLightPath = "";
+        static int idleMs = 1500;
+        static System.Windows.Forms.Timer timer;
+        static DateTime shownAt;
+        static IntPtr hook = IntPtr.Zero;
+        static Native.LowLevelKeyboardProc hookProc;
+        static IntPtr mouseHook = IntPtr.Zero;
+        static Native.LowLevelMouseProc mouseHookProc;
+        static readonly object UserActionLock = new object();
+        static int lastClickTick = int.MinValue / 2;
+        static int lastClickX, lastClickY;
+        static int lastScrollTick = int.MinValue / 2;
+        static int lastKeySummaryTick = int.MinValue / 2;
+        static int keyBurstCount;
+        static volatile bool visible;
+        static volatile bool paused;
+        static volatile bool clickTargetEnabled = true;
+        static LayeredForm markForm;
+        static DateTime markExpiresAt = DateTime.MinValue;
+        static bool markActive;
+        static int lastTyping = int.MinValue / 2;
+        static int lastEmit;
+        static readonly object RectLock = new object();
+
+        // The progress card ("pet"): replaces the pill while DeepSeek Harness is minimized.
+        static bool petMode;
+        static string petSize = "standard";
+        static string hoveredBtn = "";
+        static string pressedBtn = "";
+        static LayeredForm pet;
+        public static volatile IntPtr PetHwnd = IntPtr.Zero;
+        static string petThinking = "";
+        static List<string> petSteps = new List<string>();
+        /** Bottom-right corner of the card body; the card grows upward when expanded. */
+        static Point petAnchor = Point.Empty;
+        static int petShadow;
+        static Rectangle petBody;
+        static byte petAlpha = 230;
+        static bool petDragged, petExpanded, petFinished;
+        static DateTime finishedAt;
+        static int finishHoldMs = 4000;
+        // The instruction box under the card (a real, focusable window over the card's field).
+        static InputBox input;
+        public static volatile IntPtr InputHwnd = IntPtr.Zero;
+        /** The window that had the focus before the instruction box opened. */
+        public static volatile IntPtr InputReturnsTo = IntPtr.Zero;
+        static bool pausedByInput;
+        static IntPtr beforeInput = IntPtr.Zero;
+        static Rectangle inputBounds;
+        static string iconFont;
+
+        static void Ensure()
+        {
+            if (thread != null) return;
+            var ready = new ManualResetEvent(false);
+            thread = new Thread(delegate ()
+            {
+                invoker = new Control();
+                var force = invoker.Handle;
+                timer = new System.Windows.Forms.Timer();
+                timer.Interval = 40;
+                timer.Tick += delegate { Tick(); };
+                ready.Set();
+                Application.Run();
+            });
+            thread.IsBackground = true;
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            ready.WaitOne();
+        }
+
+        static void Ui(MethodInvoker action) { invoker.Invoke(action); }
+
+        public static void Show(Dictionary<string, object> r)
+        {
+            Ensure();
+            Ui(delegate
+            {
+                label = Args.Str(r, "label", "");
+                status = Args.Str(r, "status", "");
+                idleMs = Args.Int(r, "idleMs", 1500);
+                string path = Args.Str(r, "icon", "");
+                string light = Args.Str(r, "iconLight", "");
+                if (light != iconLightPath)
+                {
+                    iconLightPath = light;
+                    if (iconLight != null) { iconLight.Dispose(); iconLight = null; }
+                    try
+                    {
+                        if (light.Length > 0 && File.Exists(light))
+                            using (var raw = Image.FromFile(light)) iconLight = new Bitmap(raw);
+                    }
+                    catch (Exception) { iconLight = null; }
+                }
+                if (path != iconPath)
+                {
+                    iconPath = path;
+                    if (icon != null) { icon.Dispose(); icon = null; }
+                    try
+                    {
+                        if (path.Length > 0 && File.Exists(path))
+                            using (var raw = Image.FromFile(path)) icon = new Bitmap(raw);
+                    }
+                    catch (Exception) { icon = null; }
+                }
+                petAlpha = (byte)Math.Max(90, Math.Min(255, Args.Int(r, "petOpacity", 90) * 255 / 100));
+                string reqSize = Args.Str(r, "petSize", "");
+                if (reqSize == "compact" || reqSize == "standard" || reqSize == "detailed") petSize = reqSize;
+                clickTargetEnabled = Args.Bool(r, "glow", true);
+                if (visible && !petFinished) { RenderPill(); return; }
+                if (visible) HideCore(); // the previous run's "done" card is still up
+                petMode = Args.Bool(r, "pet", false);
+                hoveredBtn = "";
+                pressedBtn = "";
+                petThinking = Args.Str(r, "thinking", "");
+                petSteps = new List<string>();
+                if (status.Length > 0) petSteps.Add(status);
+                pillAtBottom = false;
+                paused = false;
+                foreach (var g in glows) g.Close();
+                glows.Clear();
+                if (Args.Bool(r, "glow", true))
+                {
+                    foreach (Dictionary<string, object> d in Screen2.Displays())
+                    {
+                        var bounds = new Rectangle((int)d["x"], (int)d["y"], (int)d["width"], (int)d["height"]);
+                        var form = new LayeredForm(true);
+                        form.Show();
+                        using (var bmp = DrawGlow(bounds.Width, bounds.Height, (int)d["dpi"] / 96f)) form.SetBitmap(bmp, bounds, 255);
+                        glows.Add(form);
+                    }
+                }
+                if (petMode)
+                {
+                    if (pet == null)
+                    {
+                        pet = new LayeredForm(false);
+                        pet.MouseMove += delegate (object s, MouseEventArgs e)
+                        {
+                            string hit = "";
+                            foreach (var b in buttons) if (b.Key.Contains(e.Location)) { hit = b.Value; break; }
+                            pet.Cursor = hit.Length > 0 ? Cursors.Hand : Cursors.SizeAll;
+                            if (hit != hoveredBtn)
+                            {
+                                hoveredBtn = hit;
+                                RenderPill();
+                            }
+                        };
+                        pet.MouseLeave += delegate
+                        {
+                            if (hoveredBtn.Length > 0 || pressedBtn.Length > 0)
+                            {
+                                hoveredBtn = "";
+                                pressedBtn = "";
+                                RenderPill();
+                            }
+                        };
+                        pet.MouseDown += delegate (object s, MouseEventArgs e)
+                        {
+                            if (e.Button != MouseButtons.Left) return;
+                            foreach (var b in buttons)
+                            {
+                                if (b.Key.Contains(e.Location))
+                                {
+                                    pressedBtn = b.Value;
+                                    RenderPill();
+                                    return;
+                                }
+                            }
+                            // Drag the card anywhere; it keeps that place until the next run.
+                            Native.ReleaseCapture();
+                            Native.SendMessage(pet.Handle, 0xA1, new IntPtr(2), IntPtr.Zero); // WM_NCLBUTTONDOWN, HTCAPTION
+                            Native.RECT rc;
+                            if (pet != null && Native.GetWindowRect(pet.Handle, out rc)) petAnchor = new Point(rc.Right - petShadow, rc.Bottom - petShadow);
+                            petDragged = true;
+                            RenderPill();
+                        };
+                        pet.MouseUp += delegate (object s, MouseEventArgs e)
+                        {
+                            bool hadPressed = pressedBtn.Length > 0;
+                            pressedBtn = "";
+                            if (petDragged) { petDragged = false; return; }
+                            foreach (var b in buttons)
+                                if (b.Key.Contains(e.Location)) { Press(b.Value); return; }
+                            if (hadPressed) RenderPill();
+                        };
+                        pet.Show();
+                        PetHwnd = pet.Handle;
+                    }
+                }
+                else if (pill == null)
+                {
+                    pill = new LayeredForm(false);
+                    pill.MouseUp += delegate (object s, MouseEventArgs e)
+                    {
+                        foreach (var b in buttons)
+                            if (b.Key.Contains(e.Location)) { Press(b.Value); break; }
+                    };
+                    pill.Show();
+                }
+                RenderPill();
+                InstallHook();
+                shownAt = DateTime.UtcNow;
+                visible = true;
+                timer.Start();
+            });
+        }
+
+        public static void Status(string newStatus)
+        {
+            if (thread == null || !visible) return;
+            Ui(delegate { status = newStatus; RenderPill(); });
+        }
+
+        /** Latest host-provided reasoning and recent operations, oldest first. */
+        public static void PetUpdate(string thinking, List<string> steps)
+        {
+            if (thread == null || !visible || !petMode || petFinished) return;
+            invoker.BeginInvoke((MethodInvoker)delegate
+            {
+                if (petFinished) return;
+                petThinking = thinking;
+                if (steps.Count > 0) petSteps = steps;
+                RenderPill();
+            });
+        }
+
+        /** The run ended: the card says so for a moment (longer while the pointer rests on it), then everything hides. */
+        public static void Finish(int holdMs)
+        {
+            if (thread == null) return;
+            Ui(delegate
+            {
+                if (!visible || !petMode) { HideCore(); return; }
+                HideMark();
+                CloseInput(false);
+                foreach (var g in glows) g.Close();
+                glows.Clear();
+                RemoveHook();
+                paused = false;
+                petFinished = true;
+                finishedAt = DateTime.UtcNow;
+                finishHoldMs = holdMs;
+                RenderPill();
+            });
+        }
+
+        public static void SetPaused(bool value)
+        {
+            if (thread == null) return;
+            Ui(delegate { paused = value; RenderPill(); });
+        }
+
+        public static void Hide()
+        {
+            if (thread == null) return;
+            Ui(delegate { HideCore(); });
+        }
+
+        static void HideCore()
+        {
+            {
+                HideMark();
+                CloseInput(false);
+                petFinished = false;
+                visible = false;
+                paused = false;
+                timer.Stop();
+                foreach (var g in glows) g.Close();
+                glows.Clear();
+                if (pill != null) { pill.Close(); pill = null; }
+                if (pet != null) { PetHwnd = IntPtr.Zero; pet.Close(); pet = null; }
+                petMode = false;
+                rendered = "";
+                lock (RectLock) pillRect = Rectangle.Empty;
+                RemoveHook();
+            }
+        }
+
+        public static void Shutdown()
+        {
+            if (thread == null) return;
+            try { Hide(); Ui(delegate { Application.ExitThread(); }); } catch (Exception) { }
+        }
+
+        public static bool ShowClickTarget { get { return visible && clickTargetEnabled; } }
+
+        static void MonitorAt(int x, int y, out float scale, out Rectangle bounds)
+        {
+            scale = 1f;
+            bounds = Rectangle.Empty;
+            bool found = false;
+            foreach (Dictionary<string, object> d in Screen2.Displays())
+            {
+                var r = new Rectangle((int)d["x"], (int)d["y"], (int)d["width"], (int)d["height"]);
+                float s = (int)d["dpi"] / 96f;
+                if (r.Contains(x, y)) { scale = s; bounds = r; return; }
+                if (!found || (bool)d["primary"]) { scale = s; bounds = r; found = true; }
+            }
+        }
+
+        /**
+         * Collaborative Codex-style cursor badge: the corner nearest the pointer
+         * tip stays tight (2px), while the other three corners are smoothly rounded.
+         */
+        static GraphicsPath TagShape(RectangleF r, bool flipX, bool flipY, float scale)
+        {
+            float tight = 2f * scale;
+            float round = 7f * scale;
+            float tl = (!flipX && !flipY) ? tight : round;
+            float tr = (flipX && !flipY) ? tight : round;
+            float br = (flipX && flipY) ? tight : round;
+            float bl = (!flipX && flipY) ? tight : round;
+            var p = new GraphicsPath();
+            p.AddArc(r.X, r.Y, tl * 2f, tl * 2f, 180, 90);
+            p.AddArc(r.Right - tr * 2f, r.Y, tr * 2f, tr * 2f, 270, 90);
+            p.AddArc(r.Right - br * 2f, r.Bottom - br * 2f, br * 2f, br * 2f, 0, 90);
+            p.AddArc(r.X, r.Bottom - bl * 2f, bl * 2f, bl * 2f, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        /**
+         * Draw a sleek Codex-style collaborative AI pointer cursor whose tip sits
+         * pixel-exact at (cx, cy): soft radial spotlight glow, crisp filled vector
+         * arrow with white outline, attached rounded name-tag pill (auto-flipping
+         * at all 4 screen edges), and a subtle click ripple ring on post-click.
+         */
+        static Bitmap DrawMark(string text, Color color, float scale, bool flipX, bool flipY, bool ripple, out int cx, out int cy)
+        {
+            float s = Math.Max(0.75f, Math.Min(3f, scale));
+            float px = 1.333f * s;
+            float glowR = (ripple ? 20f : 16f) * s;
+            float pad = 4f * s;
+            using (var font = new Font("Microsoft YaHei UI", 8f * px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var probe = new Bitmap(1, 1))
+            using (var mg = Graphics.FromImage(probe))
+            using (var fmt = new StringFormat(StringFormat.GenericTypographic))
+            {
+                mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+                SizeF textSize = string.IsNullOrEmpty(text) ? SizeF.Empty : mg.MeasureString(text, font, 10000, fmt);
+                float pillPadX = 7f * s;
+                float pillW = textSize.Width > 0 ? (float)Math.Ceiling(textSize.Width + 2f * pillPadX) : 0f;
+                float pillH = textSize.Height > 0 ? Math.Max(19f * s, (float)Math.Ceiling(textSize.Height + 5f * s)) : 0f;
+
+                // Offsets relative to the pointer tip at (0, 0).
+                float tagX = flipX ? (-10f * s - pillW) : (13f * s);
+                float tagY = flipY ? (-10f * s - pillH) : (15f * s);
+
+                float minX = Math.Min(-glowR, pillW > 0 ? tagX : 0f) - pad;
+                float maxX = Math.Max(glowR, Math.Max(14f * s, pillW > 0 ? tagX + pillW : 0f)) + pad;
+                float minY = Math.Min(-glowR, pillH > 0 ? tagY : 0f) - pad;
+                float maxY = Math.Max(glowR, Math.Max(22f * s, pillH > 0 ? tagY + pillH : 0f)) + pad;
+
+                int W = Math.Max(1, (int)Math.Ceiling(maxX - minX));
+                int H = Math.Max(1, (int)Math.Ceiling(maxY - minY));
+                cx = (int)Math.Round(-minX);
+                cy = (int)Math.Round(-minY);
+
+                var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+                    // 1. Soft radial spotlight centered right under the tip (cx, cy).
+                    using (var spot = new GraphicsPath())
+                    {
+                        spot.AddEllipse(cx - glowR, cy - glowR, glowR * 2f, glowR * 2f);
+                        using (var glow = new PathGradientBrush(spot))
+                        {
+                            glow.CenterPoint = new PointF(cx, cy);
+                            glow.CenterColor = Color.FromArgb(ripple ? 130 : 95, color);
+                            glow.SurroundColors = new Color[] { Color.FromArgb(0, color) };
+                            g.FillPath(glow, spot);
+                        }
+                    }
+
+                    // 2. Post-click delicate ripple ring so exact placement reads cleanly in screenshots.
+                    if (ripple)
+                    {
+                        float rr = 11.5f * s;
+                        using (var ringHalo = new Pen(Color.FromArgb(140, 255, 255, 255), Math.Max(2.5f, 3.2f * s)))
+                            g.DrawEllipse(ringHalo, cx - rr, cy - rr, rr * 2f, rr * 2f);
+                        using (var ring = new Pen(Color.FromArgb(230, color), Math.Max(1.6f, 2f * s)))
+                            g.DrawEllipse(ring, cx - rr, cy - rr, rr * 2f, rr * 2f);
+                    }
+
+                    // 3. Attached collaborative name-tag pill.
+                    if (pillW > 0 && pillH > 0)
+                    {
+                        float bx = cx + tagX;
+                        float by = cy + tagY;
+                        var shadowRect = new RectangleF(bx, by + 1.5f * s, pillW, pillH);
+                        using (var sp = TagShape(shadowRect, flipX, flipY, s))
+                        using (var sb = new SolidBrush(Color.FromArgb(62, 0, 0, 0)))
+                            g.FillPath(sb, sp);
+
+                        var pillRect = new RectangleF(bx, by, pillW, pillH);
+                        using (var pp = TagShape(pillRect, flipX, flipY, s))
+                        {
+                            using (var fill = new SolidBrush(Color.FromArgb(245, color))) g.FillPath(fill, pp);
+                            using (var border = new Pen(Color.FromArgb(235, 255, 255, 255), Math.Max(1f, 1.25f * s))) g.DrawPath(border, pp);
+                        }
+                        using (var fg = new SolidBrush(Color.White))
+                            g.DrawString(text, font, fg, bx + (pillW - textSize.Width) / 2f, by + (pillH - textSize.Height) / 2f - 0.5f * s, fmt);
+                    }
+
+                    // 4. Crisp vector cursor arrow whose tip sits pixel-exact at (cx, cy).
+                    var arrow = new PointF[]
+                    {
+                        new PointF(cx, cy),
+                        new PointF(cx, cy + 16.5f * s),
+                        new PointF(cx + 4.3f * s, cy + 12.8f * s),
+                        new PointF(cx + 7.4f * s, cy + 19.2f * s),
+                        new PointF(cx + 10.0f * s, cy + 17.9f * s),
+                        new PointF(cx + 6.9f * s, cy + 11.7f * s),
+                        new PointF(cx + 12.4f * s, cy + 11.4f * s),
+                    };
+                    var arrowShadow = new PointF[arrow.Length];
+                    for (int i = 0; i < arrow.Length; i++)
+                        arrowShadow[i] = new PointF(arrow[i].X + 0.8f * s, arrow[i].Y + 1.5f * s);
+                    using (var sb = new SolidBrush(Color.FromArgb(72, 0, 0, 0))) g.FillPolygon(sb, arrowShadow);
+                    using (var fill = new SolidBrush(Color.FromArgb(255, color))) g.FillPolygon(fill, arrow);
+                    using (var outline = new Pen(Color.FromArgb(248, 255, 255, 255), Math.Max(1.2f, 1.5f * s)))
+                    {
+                        outline.LineJoin = LineJoin.Round;
+                        g.DrawPolygon(outline, arrow);
+                    }
+                }
+                return bmp;
+            }
+        }
+
+        static int lastMarkX, lastMarkY;
+        static bool hasLastMark;
+
+        public static void MarkPointer(int x, int y, string text, int holdMs)
+        {
+            GlideMark(x, y, text, Accent, holdMs, false, false);
+        }
+
+        /** Smooth single-segment EaseOutCubic glide (~160ms) to (x, y) before holding the Codex cursor. */
+        public static void GlideMark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
+        {
+            int startX, startY;
+            if (hasLastMark)
+            {
+                startX = lastMarkX;
+                startY = lastMarkY;
+            }
+            else
+            {
+                Native.POINT cur;
+                if (Native.GetCursorPos(out cur)) { startX = cur.X; startY = cur.Y; }
+                else { startX = x; startY = y; }
+            }
+            double dist = Math.Sqrt((double)(x - startX) * (x - startX) + (double)(y - startY) * (y - startY));
+            if (dist >= 40.0)
+            {
+                int steps = Math.Max(5, Math.Min(10, (int)(dist / 90.0) + 5));
+                for (int i = 1; i < steps; i++)
+                {
+                    double t = (double)i / steps;
+                    double ease = 1.0 - Math.Pow(1.0 - t, 3.0); // EaseOutCubic
+                    int ix = startX + (int)Math.Round((x - startX) * ease);
+                    int iy = startY + (int)Math.Round((y - startY) * ease);
+                    Mark(ix, iy, text, color, holdMs, capturable, false);
+                    Thread.Sleep(16);
+                }
+            }
+            Mark(x, y, text, color, holdMs, capturable, ripple);
+        }
+
+        public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
+        {
+            lastMarkX = x;
+            lastMarkY = y;
+            hasLastMark = true;
+            Ensure();
+            Ui(delegate
+            {
+                if (markForm == null)
+                {
+                    markForm = new LayeredForm(true);
+                    markForm.Show();
+                }
+                markForm.SetCapturable(capturable || !ExcludeFromCapture);
+                float scale; Rectangle mon;
+                MonitorAt(x, y, out scale, out mon);
+                float s = Math.Max(0.75f, Math.Min(3f, scale));
+                int estW = (int)((Math.Max(6, (text ?? "").Length) * 11 + 36) * s);
+                bool flipX = !mon.IsEmpty && x + estW > mon.Right;
+                bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
+                int cx, cy;
+                using (var bmp = DrawMark(text, color, scale, flipX, flipY, ripple, out cx, out cy))
+                {
+                    markForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
+                }
+                markForm.KeepOnTop();
+                markActive = true;
+                markExpiresAt = holdMs > 0 ? DateTime.UtcNow.AddMilliseconds(holdMs) : DateTime.MaxValue;
+                if (!timer.Enabled) timer.Start();
+            });
+        }
+
+        public static void MarkResult(int x, int y, string button, int count, string coordLabel)
+        {
+            Color color;
+            string verb;
+            if (count >= 3) { color = Color.FromArgb(249, 115, 22); verb = "已三击"; }
+            else if (count == 2) { color = Color.FromArgb(139, 92, 246); verb = "已双击"; }
+            else if (button == "right") { color = Color.FromArgb(16, 185, 129); verb = "已右键"; }
+            else if (button == "middle") { color = Color.FromArgb(6, 182, 212); verb = "已中键"; }
+            else { color = Color.FromArgb(59, 130, 246); verb = "已单击"; }
+            Mark(x, y, verb + " " + coordLabel, color, 4000, true, true);
+        }
+
+        static void HideMark()
+        {
+            markActive = false;
+            markExpiresAt = DateTime.MinValue;
+            if (markForm != null)
+            {
+                markForm.SetCapturable(false);
+                markForm.Close();
+                markForm = null;
+            }
+        }
+
+        /// Move the status pill out of the way when an injected pointer action
+        /// targets it: the pill is clickable for the user but invisible to the model.
+        public static void Dodge(int x, int y)
+        {
+            Rectangle r;
+            lock (RectLock) r = pillRect;
+            if (r.IsEmpty) return;
+            var inflated = Rectangle.Inflate(r, 12, 12);
+            if (!inflated.Contains(x, y)) return;
+            Ui(delegate { pillAtBottom = !pillAtBottom; RenderPill(); });
+            Thread.Sleep(30);
+        }
+
+        // pause / resume / stop, from Esc or the pill buttons.
+        static void Press(string action)
+        {
+            if (action == "stop") { paused = false; Program.EmitEvent("stop", "button"); }
+            else if (action == "pause") { paused = true; Program.EmitEvent("pause", "user"); }
+            else if (action == "resume") { paused = false; pausedByInput = false; Program.EmitEvent("resume", "user"); }
+            else if (action == "expand") petExpanded = !petExpanded;
+            else if (action == "input") { if (input == null) OpenInput(); else CloseInput(true); return; }
+            else if (action == "send") { if (input != null) SubmitInput(input.Box.Text); return; }
+            else if (action == "close") { HideCore(); return; }
+            RenderPill();
+        }
+
+        static void OpenInput()
+        {
+            beforeInput = Native.GetForegroundWindow();
+            // Typing an instruction pauses the agent, so its keys cannot land in the box.
+            if (!paused) { paused = true; pausedByInput = true; Program.EmitEvent("pause", "input"); }
+            bool dark = DarkTheme();
+            float px = 1.333f * Scale();
+            input = new InputBox(new Font("Microsoft YaHei UI", 10f * px, FontStyle.Regular, GraphicsUnit.Pixel),
+                dark ? Color.FromArgb(52, 51, 49) : Color.White, dark ? Color.FromArgb(244, 243, 241) : Color.FromArgb(31, 30, 29),
+                "告诉 DeepSeek 接下来做什么（Enter 发送，Esc 取消）");
+            input.Submitted += SubmitInput;
+            input.Cancelled += delegate { CloseInput(true); };
+            inputBounds = Rectangle.Empty;
+            RenderPill(); // makes room for the field and places the box over it
+            input.Show();
+            InputHwnd = input.Handle;
+            var handle = input.Handle;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { Windows.Focus(handle); } catch (Exception) { }
+                try { invoker.BeginInvoke((MethodInvoker)delegate { if (input != null) input.Box.Focus(); }); } catch (Exception) { }
+            });
+        }
+
+        static void SubmitInput(string text)
+        {
+            text = (text ?? "").Trim();
+            if (text.Length > 0) Program.EmitEvent("message", text);
+            CloseInput(true);
+        }
+
+        static void CloseInput(bool restoreFocus)
+        {
+            if (input == null) return;
+            var box = input;
+            input = null;
+            InputReturnsTo = restoreFocus ? beforeInput : IntPtr.Zero;
+            InputHwnd = IntPtr.Zero;
+            inputBounds = Rectangle.Empty;
+            box.Close();
+            if (pausedByInput) { paused = false; pausedByInput = false; Program.EmitEvent("resume", "input"); }
+            var target = beforeInput;
+            beforeInput = IntPtr.Zero;
+            if (restoreFocus && target != IntPtr.Zero && Native.IsWindow(target))
+                ThreadPool.QueueUserWorkItem(delegate { try { Windows.Focus(target); } catch (Exception) { } });
+            if (visible) RenderPill();
+        }
+
+        static bool Typing() { return unchecked(Environment.TickCount - lastTyping) < idleMs; }
+
+        static void Tick()
+        {
+            if (markActive && DateTime.UtcNow >= markExpiresAt) HideMark();
+            if (!visible)
+            {
+                if (!markActive) timer.Stop();
+                return;
+            }
+            if (petFinished)
+            {
+                Native.POINT p; Native.GetCursorPos(out p);
+                bool hovered = petBody.Contains(p.X, p.Y);
+                if (hovered) finishedAt = DateTime.UtcNow;
+                if ((DateTime.UtcNow - finishedAt).TotalMilliseconds >= finishHoldMs) HideCore();
+                return;
+            }
+            double t = (DateTime.UtcNow - shownAt).TotalSeconds;
+            double fadeIn = Math.Min(1.0, t / 0.35);
+            double breathe = paused ? 0.55 : 0.72 + 0.28 * (0.5 + 0.5 * Math.Sin(t * Math.PI * 2 / 2.6));
+            byte alpha = (byte)Math.Max(0, Math.Min(255, 255 * fadeIn * breathe));
+            foreach (var g in glows) g.SetAlpha(alpha);
+            if (Key() != rendered) RenderPill(); // typing started or stopped
+            if ((int)(t * 25) % 50 == 0)
+            {
+                foreach (var g in glows) g.KeepOnTop();
+                if (pill != null) pill.KeepOnTop();
+                if (pet != null) pet.KeepOnTop();
+                if (markForm != null) markForm.KeepOnTop();
+                if (input != null) Native.SetWindowPos(input.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+            }
+        }
+
+        static Bitmap DrawGlow(int w, int h, float scale)
+        {
+            var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                int depth = Math.Max(14, (int)(30 * scale));
+                for (int i = 0; i < depth; i++)
+                {
+                    double f = 1.0 - (double)i / depth;
+                    int a = (int)(185 * Math.Pow(f, 1.9));
+                    if (a <= 0) continue;
+                    using (var pen = new Pen(Color.FromArgb(a, Accent), 1))
+                        g.DrawRectangle(pen, i, i, w - 1 - 2 * i, h - 1 - 2 * i);
+                }
+                int line = Math.Max(2, (int)Math.Round(2.5 * scale));
+                using (var pen = new Pen(Color.FromArgb(235, AccentHi), line))
+                {
+                    pen.Alignment = PenAlignment.Inset;
+                    g.DrawRectangle(pen, 0, 0, w, h);
+                }
+            }
+            return bmp;
+        }
+
+        static GraphicsPath Rounded(RectangleF r, float radius)
+        {
+            var p = new GraphicsPath();
+            float d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        // What the pill should say right now; it is re-rendered whenever this changes.
+        static void Content(out string main, out string sub, out string[] actions, out string[] captions)
+        {
+            if (paused)
+            {
+                main = "已暂停"; sub = "按 Esc 继续";
+                actions = new[] { "resume", "stop" }; captions = new[] { "继续", "停止" };
+                return;
+            }
+            main = label;
+            sub = Typing() ? "你正在操作，已暂停" : status.Length > 0 ? status : "Esc 暂停";
+            actions = new[] { "stop" }; captions = new[] { "停止" };
+        }
+
+        static string Key()
+        {
+            string main, sub; string[] actions, captions;
+            Content(out main, out sub, out actions, out captions);
+            return main + "|" + sub + "|" + string.Join(",", actions) + "|" + pillAtBottom + "|" + Typing();
+        }
+
+        static bool DarkTheme()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    object v = key == null ? null : key.GetValue("AppsUseLightTheme");
+                    return v is int && (int)v == 0;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        /** The end of `s` that fits `width`, led by "…": a ticker that scrolls as text streams in. */
+        static string Tail(Graphics g, string s, Font font, float width, StringFormat fmt)
+        {
+            if (s.Length == 0 || g.MeasureString(s, font, 100000, fmt).Width <= width) return s;
+            int lo = 1, hi = s.Length - 1;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (g.MeasureString("…" + s.Substring(mid), font, 100000, fmt).Width <= width) hi = mid; else lo = mid + 1;
+            }
+            if (lo < s.Length && char.IsLowSurrogate(s[lo])) lo++;
+            return "…" + s.Substring(Math.Min(lo, s.Length));
+        }
+
+        static float Scale()
+        {
+            float scale = 1f; bool found = false;
+            foreach (Dictionary<string, object> d in Screen2.Displays())
+                if (!found || (bool)d["primary"]) { scale = (int)d["dpi"] / 96f; found = true; }
+            return scale;
+        }
+
+        static string IconFont()
+        {
+            if (iconFont != null) return iconFont;
+            iconFont = "";
+            foreach (var name in new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
+                using (var f = new Font(name, 10f)) if (f.Name == name) { iconFont = name; break; }
+            return iconFont;
+        }
+
+        /** The end of `s` that fits in `width` x `height` when wrapped, led by "…". */
+        static string TailWrapped(Graphics g, string s, Font font, float width, float height, StringFormat fmt)
+        {
+            Func<string, bool> fits = delegate (string t) { return g.MeasureString(t, font, new SizeF(width, 100000), fmt).Height <= height; };
+            if (s.Length == 0 || fits(s)) return s;
+            int lo = 1, hi = s.Length - 1;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (fits("…" + s.Substring(mid))) hi = mid; else lo = mid + 1;
+            }
+            if (lo < s.Length && char.IsLowSurrogate(s[lo])) lo++;
+            return "…" + s.Substring(Math.Min(lo, s.Length));
+        }
+
+        static string ButtonTip(string act)
+        {
+            if (act == "stop") return "停止本轮";
+            if (act == "pause") return "暂停操控";
+            if (act == "resume") return "继续操控";
+            if (act == "expand") return petExpanded ? "收起详情" : "展开详情";
+            if (act == "input") return input != null ? "关闭输入框" : "输入新指令";
+            if (act == "close") return "关闭卡片";
+            if (act == "send") return "发送指令";
+            return "";
+        }
+
+        static void RenderPet()
+        {
+            if (pet == null) return;
+            Rectangle work = Rectangle.Empty; float scale = 1f;
+            foreach (Dictionary<string, object> d in Screen2.Displays())
+            {
+                if (work.IsEmpty || (bool)d["primary"])
+                {
+                    work = new Rectangle((int)d["workX"], (int)d["workY"], (int)d["workWidth"], (int)d["workHeight"]);
+                    scale = (int)d["dpi"] / 96f;
+                }
+            }
+            rendered = Key();
+            bool dark = DarkTheme();
+            Color bg = dark ? Color.FromArgb(petAlpha, 30, 30, 32) : Color.FromArgb(petAlpha, 252, 252, 251);
+            Color ink = dark ? Color.FromArgb(244, 243, 241) : Color.FromArgb(31, 30, 29);
+            Color muted = dark ? Color.FromArgb(168, 165, 160) : Color.FromArgb(112, 110, 106);
+            Color edge = dark ? Color.FromArgb(64, 255, 255, 255) : Color.FromArgb(38, 0, 0, 0);
+            Color chip = dark ? Color.FromArgb(64, 63, 66) : Color.FromArgb(236, 234, 230);
+            Color chipHover = dark ? Color.FromArgb(92, 86, 82) : Color.FromArgb(224, 214, 206);
+            Color chipPress = dark ? Color.FromArgb(110, 96, 88) : Color.FromArgb(212, 198, 188);
+            Color field = dark ? Color.FromArgb(50, 50, 52) : Color.White;
+
+            bool isCompact = petSize == "compact";
+            bool isDetailed = petSize == "detailed";
+            string title = petFinished ? "已完成" : (isCompact && label.Length > 12 ? label.Substring(0, 11) + "…" : label);
+            string hoverTip = ButtonTip(hoveredBtn);
+            string state = hoverTip.Length > 0 ? hoverTip
+                : petFinished ? "" : paused ? (input != null ? "输入指令中…" : "已暂停 · Esc 继续")
+                : Typing() ? "你正在操作，已暂停" : (isCompact ? "" : "Esc 暂停");
+            // Header buttons, right to left.
+            var actions = new List<string>(); var glyphs = new List<string>();
+            if (petFinished) { actions.Add("close"); glyphs.Add("\uE711"); }
+            else
+            {
+                actions.Add("stop"); glyphs.Add("\uE71A");
+                if (paused) { actions.Add("resume"); glyphs.Add("\uE768"); } else { actions.Add("pause"); glyphs.Add("\uE769"); }
+            }
+            actions.Add("expand"); glyphs.Add(petExpanded ? "\uE70D" : "\uE70E");
+            if (!petFinished) { actions.Add("input"); glyphs.Add("\uE70F"); }
+
+            float s = scale, px = 1.333f * scale;
+            int shadow = (int)(14 * s);
+            petShadow = shadow;
+            float bodyW = (isCompact ? 320f : isDetailed ? 484f : 420f) * s;
+            float pad = (isCompact ? 13f : 16f) * s;
+            float headH = (isCompact ? 40f : 44f) * s;
+            bool showThinking = !isCompact || petExpanded;
+            bool showTimeline = petExpanded || isDetailed;
+            float replyH = showThinking ? (isDetailed && !petExpanded ? 42f * s : 26f * s) : 0f;
+            string progress = petFinished ? "已交还电脑控制" : petThinking.Length > 0 ? "思考 · " + petThinking : "正在操作，等待下一步…";
+            if (showThinking && (petExpanded || isDetailed))
+            {
+                using (var probe = new Bitmap(1, 1))
+                using (var pg = Graphics.FromImage(probe))
+                using (var pf = new Font("Microsoft YaHei UI", (isCompact ? 9.5f : 10.5f) * 1.333f * scale, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    float need = pg.MeasureString(progress, pf, new SizeF(bodyW - 2 * pad, 100000), new StringFormat(StringFormat.GenericTypographic)).Height + 6 * scale;
+                    float cap = petExpanded ? (isDetailed ? 210f : 172f) * scale : 44f * scale;
+                    replyH = Math.Max(26f * scale, Math.Min(cap, need));
+                }
+            }
+            int maxSteps = petExpanded ? (isDetailed ? 8 : 5) : (isDetailed ? 3 : 0);
+            int stepRows = showTimeline ? Math.Min(maxSteps, Math.Max(1, petSteps.Count)) : 0;
+            float listH = showTimeline ? 10 * s + stepRows * 22 * s : 24 * s;
+            float inputH = input != null ? 46 * s : 0;
+            float bodyH = headH + replyH + listH + inputH + (isCompact ? 10f : 12f) * s;
+            int W = (int)Math.Ceiling(bodyW) + 2 * shadow, H = (int)Math.Ceiling(bodyH) + 2 * shadow;
+            if (petAnchor.IsEmpty) petAnchor = new Point(work.Right - (int)(16 * s), work.Bottom - (int)(16 * s));
+            int x = petAnchor.X - (int)bodyW - shadow, y = petAnchor.Y - (int)bodyH - shadow;
+            y = Math.Max(work.Y - shadow, y);
+            petBody = new Rectangle(x + shadow, y + shadow, (int)bodyW, (int)bodyH);
+
+            string glyphFont = IconFont();
+            using (var fHead = new Font("Microsoft YaHei UI", 8.5f * px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fState = new Font("Microsoft YaHei UI", 8.2f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fText = new Font("Microsoft YaHei UI", (isCompact ? 9.5f : 10.2f) * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fAct = new Font("Microsoft YaHei UI", 8.5f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fGlyph = new Font(glyphFont.Length > 0 ? glyphFont : "Segoe UI Symbol", 8.5f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                var fmt = new StringFormat(StringFormat.GenericTypographic);
+                fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+                var wrap = new StringFormat(StringFormat.GenericTypographic);
+                wrap.Trimming = StringTrimming.None;
+                var center = new StringFormat(); center.Alignment = StringAlignment.Center; center.LineAlignment = StringAlignment.Center;
+
+                var body = new RectangleF(shadow, shadow, bodyW, bodyH);
+                float radius = (isCompact ? 15f : 18f) * s;
+                for (int i = shadow; i > 0; i--)
+                {
+                    double f = 1.0 - (double)i / shadow;
+                    using (var path = Rounded(RectangleF.Inflate(body, i, i - 2 * s), radius + i))
+                    using (var brush = new SolidBrush(Color.FromArgb((int)(16 * f * f), 0, 0, 0))) g.FillPath(brush, path);
+                }
+                using (var path = Rounded(body, radius))
+                {
+                    using (var brush = new SolidBrush(bg)) g.FillPath(brush, path);
+                    using (var pen = new Pen(petFinished ? Color.FromArgb(145, 46, 160, 67) : edge, Math.Max(1f, s))) g.DrawPath(pen, path);
+                }
+
+                // Header: logo, title, state / button hover tooltip, tactile round icon buttons.
+                float hy = body.Y + (isCompact ? 8f : 10f) * s, hh = 26 * s;
+                float iconSize = 18 * s;
+                var iconRect = new RectangleF(body.X + pad, hy + (hh - iconSize) / 2f, iconSize, iconSize);
+                Image logo = dark ? icon : (iconLight ?? icon);
+                if (petFinished)
+                {
+                    using (var brush = new SolidBrush(Color.FromArgb(46, 160, 67))) g.FillEllipse(brush, iconRect);
+                    using (var b = new SolidBrush(Color.White)) g.DrawString(glyphFont.Length > 0 ? "\uE73E" : "✓", fGlyph, b, iconRect, center);
+                }
+                else if (logo != null) g.DrawImage(logo, iconRect);
+                else using (var brush = new SolidBrush(Accent)) g.FillEllipse(brush, RectangleF.Inflate(iconRect, -3 * s, -3 * s));
+                float tx = iconRect.Right + 8 * s;
+                SizeF headSize = g.MeasureString(title, fHead, 100000, fmt);
+                using (var b = new SolidBrush(ink)) g.DrawString(title, fHead, b, tx, hy + (hh - headSize.Height) / 2f, fmt);
+                tx += headSize.Width + 8 * s;
+
+                buttons.Clear();
+                float d = (isCompact ? 24f : 26f) * s, bx = body.Right - pad;
+                for (int i = 0; i < actions.Count; i++)
+                {
+                    string act = actions[i];
+                    bx -= d;
+                    var hitRect = new RectangleF(bx, hy + (hh - d) / 2f, d, d);
+                    bool stop = act == "stop";
+                    bool on = (act == "input" && input != null) || (act == "resume");
+                    bool hover = hoveredBtn == act;
+                    bool press = pressedBtn == act;
+                    float inflate = press ? -0.8f * s : hover ? 1.1f * s : 0f;
+                    var circle = RectangleF.Inflate(hitRect, inflate, inflate);
+                    if (hover && stop)
+                    {
+                        using (var halo = new SolidBrush(Color.FromArgb(65, Accent)))
+                            g.FillEllipse(halo, RectangleF.Inflate(circle, 2.6f * s, 2.6f * s));
+                    }
+                    Color btnFill = stop
+                        ? (press ? Color.FromArgb(190, 92, 62) : hover ? AccentHi : Accent)
+                        : on
+                            ? Color.FromArgb(dark ? (hover ? 145 : 115) : (hover ? 95 : 65), Accent)
+                            : (press ? chipPress : hover ? chipHover : chip);
+                    using (var brush = new SolidBrush(btnFill)) g.FillEllipse(brush, circle);
+                    if (hover && !stop)
+                    {
+                        using (var ring = new Pen(Color.FromArgb(dark ? 150 : 120, Accent), Math.Max(1f, 1.2f * s)))
+                            g.DrawEllipse(ring, circle);
+                    }
+                    string glyph = glyphFont.Length > 0 ? glyphs[i] : (stop ? "■" : act == "pause" ? "❚❚" : act == "resume" ? "▶" : act == "expand" ? (petExpanded ? "˅" : "˄") : act == "close" ? "✕" : "✎");
+                    Color glyphColor = stop ? Color.White : (hover || on) ? (dark ? Color.White : Color.FromArgb(168, 72, 42)) : ink;
+                    using (var b = new SolidBrush(glyphColor)) g.DrawString(glyph, fGlyph, b, circle, center);
+                    buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(hitRect), act));
+                    bx -= 6 * s;
+                }
+                if (state.Length > 0)
+                {
+                    string st = Tail(g, state, fState, Math.Max(0, bx - tx - 4 * s), fmt);
+                    SizeF stSize = g.MeasureString(st, fState, 100000, fmt);
+                    Color stColor = (hoverTip.Length > 0 || paused) ? Accent : muted;
+                    using (var b = new SolidBrush(stColor)) g.DrawString(st, fState, b, tx, hy + (hh - stSize.Height) / 2f, fmt);
+                }
+
+                // Reasoning and operations use separate rows throughout.
+                float lineW = bodyW - 2 * pad;
+                float ry = body.Y + headH;
+                if (showThinking)
+                {
+                    using (var b = new SolidBrush(petThinking.Length > 0 && !petFinished ? ink : muted))
+                    {
+                        if (petExpanded || isDetailed)
+                            g.DrawString(TailWrapped(g, progress, fText, lineW, replyH, wrap), fText, b, new RectangleF(body.X + pad, ry, lineW, replyH), wrap);
+                        else
+                        {
+                            string shown = petThinking.Length > 0 && !petFinished
+                                ? "思考 · " + Tail(g, petThinking, fText, lineW - g.MeasureString("思考 · ", fText, 100000, fmt).Width, fmt)
+                                : Tail(g, progress, fText, lineW, fmt);
+                            SizeF size = g.MeasureString(shown.Length > 0 ? shown : " ", fText, 100000, fmt);
+                            g.DrawString(shown, fText, b, body.X + pad, ry + (replyH - size.Height) / 2f, fmt);
+                        }
+                    }
+                }
+
+                // Thinking and the step timeline.
+                float ly = ry + replyH;
+                if (showTimeline)
+                {
+                    ly += 4 * s;
+                    using (var pen = new Pen(edge, Math.Max(1f, s))) g.DrawLine(pen, body.X + pad, ly, body.Right - pad, ly);
+                    ly += 5 * s;
+                    int first = Math.Max(0, petSteps.Count - stepRows);
+                    for (int i = first; i < petSteps.Count; i++)
+                    {
+                        bool current = i == petSteps.Count - 1 && !petFinished;
+                        float cy = ly + 11 * s;
+                        if (current)
+                        {
+                            using (var halo = new SolidBrush(Color.FromArgb(60, Accent))) g.FillEllipse(halo, body.X + pad, cy - 5 * s, 10 * s, 10 * s);
+                            using (var brush = new SolidBrush(Accent)) g.FillEllipse(brush, body.X + pad + 2 * s, cy - 3 * s, 6 * s, 6 * s);
+                        }
+                        else using (var b = new SolidBrush(Color.FromArgb(46, 160, 67))) g.DrawString(glyphFont.Length > 0 ? "\uE73E" : "✓", fGlyph, b, new RectangleF(body.X + pad - 2 * s, ly, 14 * s, 22 * s), center);
+                        string line = Tail(g, petSteps[i], fAct, lineW - 16 * s, fmt);
+                        using (var b = new SolidBrush(current ? ink : muted)) g.DrawString(line, fAct, b, body.X + pad + 16 * s, ly + 3 * s, fmt);
+                        ly += 22 * s;
+                    }
+                }
+                else
+                {
+                    string act;
+                    if (petFinished) act = petSteps.Count > 0 ? "最后操作 · " + petSteps[petSteps.Count - 1] : "";
+                    else if (isCompact) act = petSteps.Count > 0 ? petSteps[petSteps.Count - 1] : "准备操作…";
+                    else
+                    {
+                        var parts = new List<string>();
+                        for (int i = Math.Max(0, petSteps.Count - 4); i < petSteps.Count; i++) parts.Add(i < petSteps.Count - 1 ? "✓ " + petSteps[i] : petSteps[i]);
+                        act = string.Join("  ›  ", parts);
+                    }
+                    if (!petFinished) using (var halo = new SolidBrush(Color.FromArgb(55, Accent))) g.FillEllipse(halo, body.X + pad - 2 * s, ly + 6 * s, 10 * s, 10 * s);
+                    using (var brush = new SolidBrush(petFinished ? Color.FromArgb(46, 160, 67) : Accent)) g.FillEllipse(brush, body.X + pad, ly + 8 * s, 6 * s, 6 * s);
+                    string shown = Tail(g, act, fAct, lineW - 14 * s, fmt);
+                    using (var b = new SolidBrush(isCompact ? ink : muted)) g.DrawString(shown, fAct, b, body.X + pad + 14 * s, ly + 3 * s, fmt);
+                    ly += 24 * s;
+                }
+
+                // The instruction field: the card draws its frame and send button, a real text box sits on top.
+                if (input != null)
+                {
+                    ly += 6 * s;
+                    float sendD = 32 * s;
+                    var fieldRect = new RectangleF(body.X + pad, ly, lineW - sendD - 8 * s, 34 * s);
+                    using (var path = Rounded(fieldRect, 17 * s))
+                    {
+                        using (var brush = new SolidBrush(field)) g.FillPath(brush, path);
+                        using (var pen = new Pen(Color.FromArgb(150, Accent), Math.Max(1f, 1.2f * s))) g.DrawPath(pen, path);
+                    }
+                    bool sendHover = hoveredBtn == "send";
+                    bool sendPress = pressedBtn == "send";
+                    var sendHit = new RectangleF(body.Right - pad - sendD, ly + (34 * s - sendD) / 2f, sendD, sendD);
+                    var send = RectangleF.Inflate(sendHit, sendPress ? -0.8f * s : sendHover ? 1.1f * s : 0f, sendPress ? -0.8f * s : sendHover ? 1.1f * s : 0f);
+                    if (sendHover) using (var halo = new SolidBrush(Color.FromArgb(65, Accent))) g.FillEllipse(halo, RectangleF.Inflate(send, 2.5f * s, 2.5f * s));
+                    using (var brush = new SolidBrush(sendPress ? Color.FromArgb(190, 92, 62) : sendHover ? AccentHi : Accent)) g.FillEllipse(brush, send);
+                    using (var b = new SolidBrush(Color.White)) g.DrawString(glyphFont.Length > 0 ? "\uE724" : "➤", fGlyph, b, send, center);
+                    buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(sendHit), "send"));
+                    var boxRect = new Rectangle(x + (int)(fieldRect.X + 14 * s), y + (int)(fieldRect.Y + 3 * s), (int)(fieldRect.Width - 28 * s), (int)(fieldRect.Height - 6 * s));
+                    if (boxRect != inputBounds) { inputBounds = boxRect; input.Place(boxRect); }
+                }
+
+                pet.SetBitmap(bmp, new Rectangle(x, y, W, H), 255);
+            }
+            pet.KeepOnTop();
+            if (input != null) Native.SetWindowPos(input.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+        }
+
+        static void RenderPill()
+        {
+            if (petMode) { RenderPet(); return; }
+            if (pill == null) return;
+            // The pill lives on the primary display (or the first one).
+            Rectangle work = Rectangle.Empty; float scale = 1f;
+            foreach (Dictionary<string, object> d in Screen2.Displays())
+            {
+                if (work.IsEmpty || (bool)d["primary"])
+                {
+                    work = new Rectangle((int)d["workX"], (int)d["workY"], (int)d["workWidth"], (int)d["workHeight"]);
+                    scale = (int)d["dpi"] / 96f;
+                }
+            }
+            string main, sub; string[] actions, captions;
+            Content(out main, out sub, out actions, out captions);
+            rendered = Key();
+            if (sub.Length > 48) sub = sub.Substring(0, 47) + "…";
+
+            float px = 1.333f * scale; // points -> physical pixels
+            using (var fMain = new Font("Microsoft YaHei UI", 10f * px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fSub = new Font("Microsoft YaHei UI", 9f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fBtn = new Font("Microsoft YaHei UI", 9f * px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var measureBmp = new Bitmap(1, 1))
+            using (var mg = Graphics.FromImage(measureBmp))
+            {
+                mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                var fmt = StringFormat.GenericTypographic;
+                fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+                SizeF mainSize = mg.MeasureString(main, fMain, 10000, fmt);
+                SizeF subSize = mg.MeasureString(sub, fSub, 10000, fmt);
+                float pad = 14 * scale, gap = 11 * scale, iconSize = 24 * scale;
+                float height = 40 * scale, btnH = 26 * scale, btnGap = 6 * scale;
+                var btnSizes = new SizeF[captions.Length];
+                float btnsW = 0;
+                for (int i = 0; i < captions.Length; i++)
+                {
+                    btnSizes[i] = mg.MeasureString(captions[i], fBtn, 10000, fmt);
+                    btnsW += btnSizes[i].Width + 22 * scale + (i > 0 ? btnGap : 0);
+                }
+                float width = pad + iconSize + gap + mainSize.Width + gap + 1 * scale + gap + subSize.Width + gap + btnsW + (pad - 7 * scale);
+                int W = (int)Math.Ceiling(width), H = (int)Math.Ceiling(height);
+                int x = work.X + (work.Width - W) / 2;
+                int y = pillAtBottom ? work.Bottom - H - (int)(18 * scale) : work.Y + (int)(14 * scale);
+
+                using (var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    var body = new RectangleF(0.5f, 0.5f, W - 1, H - 1);
+                    using (var path = Rounded(body, (H - 1) / 2f))
+                    {
+                        using (var brush = new SolidBrush(Color.FromArgb(242, 31, 30, 29))) g.FillPath(brush, path);
+                        using (var pen = new Pen(Color.FromArgb(200, Accent), Math.Max(1f, 1.2f * scale))) g.DrawPath(pen, path);
+                    }
+                    var iconRect = new RectangleF(pad, (H - iconSize) / 2f, iconSize, iconSize);
+                    if (icon != null) g.DrawImage(icon, iconRect);
+                    else using (var brush = new SolidBrush(Accent)) g.FillEllipse(brush, RectangleF.Inflate(iconRect, -5 * scale, -5 * scale));
+                    float tx = pad + iconSize + gap;
+                    using (var b = new SolidBrush(Color.FromArgb(250, 250, 249))) g.DrawString(main, fMain, b, tx, (H - mainSize.Height) / 2f, fmt);
+                    tx += mainSize.Width + gap;
+                    using (var pen = new Pen(Color.FromArgb(90, 255, 255, 255), Math.Max(1f, scale))) g.DrawLine(pen, tx, H * 0.3f, tx, H * 0.7f);
+                    tx += 1 * scale + gap;
+                    using (var b = new SolidBrush(Color.FromArgb(175, 172, 168))) g.DrawString(sub, fSub, b, tx, (H - subSize.Height) / 2f, fmt);
+                    tx += subSize.Width + gap;
+                    buttons.Clear();
+                    for (int i = 0; i < captions.Length; i++)
+                    {
+                        float bw = btnSizes[i].Width + 22 * scale;
+                        var btn = new RectangleF(tx, (H - btnH) / 2f, bw, btnH);
+                        bool primary = i == 0;
+                        using (var path = Rounded(btn, btnH / 2f))
+                        using (var brush = new SolidBrush(primary ? Accent : Color.FromArgb(70, 68, 66))) g.FillPath(brush, path);
+                        using (var b = new SolidBrush(Color.White)) g.DrawString(captions[i], fBtn, b, btn.X + (bw - btnSizes[i].Width) / 2f, btn.Y + (btnH - btnSizes[i].Height) / 2f, fmt);
+                        buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(btn), actions[i]));
+                        tx += bw + btnGap;
+                    }
+                    pill.SetBitmap(bmp, new Rectangle(x, y, W, H), 255);
+                }
+                lock (RectLock) pillRect = new Rectangle(x, y, W, H);
+            }
+            pill.KeepOnTop();
+        }
+
+        static void InstallHook()
+        {
+            if (hook == IntPtr.Zero)
+            {
+                hookProc = HookCallback;
+                hook = Native.SetWindowsHookEx(13, hookProc, Native.GetModuleHandle(null), 0);
+            }
+            if (mouseHook == IntPtr.Zero)
+            {
+                mouseHookProc = MouseHookCallback;
+                mouseHook = Native.SetWindowsHookEx(14, mouseHookProc, Native.GetModuleHandle(null), 0);
+            }
+        }
+
+        static void RemoveHook()
+        {
+            if (hook != IntPtr.Zero)
+            {
+                Native.UnhookWindowsHookEx(hook);
+                hook = IntPtr.Zero;
+            }
+            if (mouseHook != IntPtr.Zero)
+            {
+                Native.UnhookWindowsHookEx(mouseHook);
+                mouseHook = IntPtr.Zero;
+            }
+        }
+
+        static bool IsOnOwnUi(int x, int y)
+        {
+            lock (RectLock)
+            {
+                if (!pillRect.IsEmpty && pillRect.Contains(x, y)) return true;
+                if (pet != null) { Rectangle pr = pet.Physical; if (!pr.IsEmpty && pr.Contains(x, y)) return true; }
+                if (!inputBounds.IsEmpty && inputBounds.Contains(x, y)) return true;
+            }
+            IntPtr card = CardLayer.Hwnd;
+            if (card != IntPtr.Zero && Native.IsWindow(card))
+            {
+                Native.RECT rc;
+                if (Native.GetWindowRect(card, out rc) && x >= rc.Left && x < rc.Right && y >= rc.Top && y < rc.Bottom)
+                    return true;
+            }
+            return false;
+        }
+
+        static void RecordUserMouseAsync(string kind, string button, string direction, int x, int y)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    var win = Windows.At(x, y);
+                    string exe = win.ContainsKey("exe") ? Convert.ToString(win["exe"]) ?? "" : "";
+                    string title = win.ContainsKey("title") ? Convert.ToString(win["title"]) ?? "" : "";
+                    string exeLower = exe.ToLowerInvariant();
+                    // Clicking the DSH chat window itself is the user reading/chatting, not taking over target apps.
+                    if (exeLower == "cu-helper.exe" || exeLower == "deepseek harness.exe") return;
+                    string role = "", name = "";
+                    bool isPassword = false;
+                    if (kind == "click" || kind == "double_click")
+                        Uia.DescribeAtPoint(x, y, out role, out name, out isPassword);
+                    var data = new Dictionary<string, object>();
+                    data["kind"] = kind;
+                    if (!string.IsNullOrEmpty(button)) data["button"] = button;
+                    if (!string.IsNullOrEmpty(direction)) data["direction"] = direction;
+                    data["x"] = x;
+                    data["y"] = y;
+                    if (exe.Length > 0) data["exe"] = exe;
+                    if (title.Length > 0) data["title"] = title.Length > 80 ? title.Substring(0, 80) + "…" : title;
+                    if (role.Length > 0) data["role"] = role;
+                    if (name.Length > 0) data["name"] = name;
+                    if (isPassword) data["password"] = true;
+                    Program.EmitDataEvent("user_action", data);
+                }
+                catch (Exception) { }
+            });
+        }
+
+        static void RecordUserKeyAsync(int count)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    IntPtr fg = Native.GetForegroundWindow();
+                    var win = Windows.Describe(fg);
+                    string exe = win.ContainsKey("exe") ? Convert.ToString(win["exe"]) ?? "" : "";
+                    string title = win.ContainsKey("title") ? Convert.ToString(win["title"]) ?? "" : "";
+                    string exeLower = exe.ToLowerInvariant();
+                    if (exeLower == "cu-helper.exe" || exeLower == "deepseek harness.exe") return;
+                    string role, name;
+                    bool isPassword;
+                    Uia.DescribeFocused(out role, out name, out isPassword);
+                    var data = new Dictionary<string, object>();
+                    data["kind"] = "type";
+                    data["keys"] = count;
+                    if (exe.Length > 0) data["exe"] = exe;
+                    if (title.Length > 0) data["title"] = title.Length > 80 ? title.Substring(0, 80) + "…" : title;
+                    if (role.Length > 0) data["role"] = role;
+                    if (name.Length > 0) data["name"] = name;
+                    if (isPassword) data["password"] = true;
+                    Program.EmitDataEvent("user_action", data);
+                }
+                catch (Exception) { }
+            });
+        }
+
+        static IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && visible)
+            {
+                int msg = wParam.ToInt32();
+                // Deliberately ignore WM_MOUSEMOVE (0x0200): nudging the mouse never triggers takeover.
+                bool isClick = msg == 0x0201 || msg == 0x0204 || msg == 0x0207;
+                bool isWheel = msg == 0x020A || msg == 0x020E;
+                if (isClick || isWheel)
+                {
+                    var ms = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                    // Ignore synthetic clicks injected by our own SendInput (LLMHF_INJECTED = 0x01, lower IL = 0x02).
+                    if ((ms.flags & 0x03) == 0 && ms.dwExtraInfo != Native.Marker && !IsOnOwnUi(ms.pt.X, ms.pt.Y))
+                    {
+                        int now = Environment.TickCount;
+                        lastTyping = now;
+                        if (isClick)
+                        {
+                            string button = msg == 0x0204 ? "right" : msg == 0x0207 ? "middle" : "left";
+                            string kind = "click";
+                            lock (UserActionLock)
+                            {
+                                if (button == "left" && unchecked(now - lastClickTick) <= 500
+                                    && Math.Abs(ms.pt.X - lastClickX) <= 6 && Math.Abs(ms.pt.Y - lastClickY) <= 6)
+                                {
+                                    kind = "double_click";
+                                    lastClickTick = int.MinValue / 2;
+                                }
+                                else
+                                {
+                                    lastClickTick = now;
+                                    lastClickX = ms.pt.X;
+                                    lastClickY = ms.pt.Y;
+                                }
+                            }
+                            RecordUserMouseAsync(kind, button, "", ms.pt.X, ms.pt.Y);
+                        }
+                        else
+                        {
+                            bool shouldEmit = false;
+                            lock (UserActionLock)
+                            {
+                                if (unchecked(now - lastScrollTick) > 600) { lastScrollTick = now; shouldEmit = true; }
+                            }
+                            if (shouldEmit)
+                            {
+                                short delta = (short)((ms.mouseData >> 16) & 0xFFFF);
+                                string dir = msg == 0x020E ? (delta >= 0 ? "right" : "left") : (delta >= 0 ? "up" : "down");
+                                RecordUserMouseAsync("scroll", "", dir, ms.pt.X, ms.pt.Y);
+                            }
+                        }
+                    }
+                }
+            }
+            return Native.CallNextHookEx(mouseHook, nCode, wParam, lParam);
+        }
+
+        static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && visible)
+            {
+                int msg = wParam.ToInt32();
+                var kb = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                // Only physical keys count: our own SendInput sets LLKHF_INJECTED (0x10).
+                if ((kb.flags & 0x10) == 0 && !(InputHwnd != IntPtr.Zero && Native.GetForegroundWindow() == InputHwnd))
+                {
+                    bool down = msg == 0x100 || msg == 0x104;
+                    if (kb.vkCode == 0x1B)
+                    {
+                        // Esc toggles pause and is swallowed, so the focused app
+                        // (DeepSeek Harness included) never turns it into "stop".
+                        if (down) invoker.BeginInvoke((MethodInvoker)delegate { Press(paused ? "resume" : "pause"); });
+                        return new IntPtr(1);
+                    }
+                    // Modifier-only presses (Shift to switch the IME, Ctrl, Alt, Win)
+                    // and synthetic packets are not typing.
+                    int vk = (int)kb.vkCode;
+                    bool modifier = vk == 0x10 || vk == 0x11 || vk == 0x12 || (vk >= 0xA0 && vk <= 0xA5) || vk == 0x5B || vk == 0x5C || vk == 0x14 || vk == 0xE7 || vk == 0xFF;
+                    if (down && !modifier)
+                    {
+                        // The user is typing: the host waits. Mouse movement is
+                        // deliberately ignored (too easy to nudge).
+                        int now = Environment.TickCount;
+                        lastTyping = now;
+                        if (unchecked(now - lastEmit) > 250) { lastEmit = now; Program.EmitEvent("user_input", "vk=0x" + vk.ToString("X2")); }
+                        int emitCount = 0;
+                        lock (UserActionLock)
+                        {
+                            keyBurstCount++;
+                            if (unchecked(now - lastKeySummaryTick) > 900)
+                            {
+                                lastKeySummaryTick = now;
+                                emitCount = keyBurstCount;
+                                keyBurstCount = 0;
+                            }
+                        }
+                        if (emitCount > 0) RecordUserKeyAsync(emitCount);
+                    }
+                }
+            }
+            return Native.CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+    }
+}

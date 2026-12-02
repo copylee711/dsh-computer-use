@@ -1,0 +1,244 @@
+// JSON-RPC stdio entry point, argument helpers, and command dispatch (C# 5).
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace DshComputerUse
+{
+    internal static class Args
+    {
+        public static bool Has(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v != null; }
+        public static int Int(Dictionary<string, object> d, string k, int def)
+        {
+            object v; if (!d.TryGetValue(k, out v) || v == null) return def;
+            return (int)Math.Round(Convert.ToDouble(v));
+        }
+        public static double Double(Dictionary<string, object> d, string k, double def)
+        {
+            object v;
+            return d.TryGetValue(k, out v) && v != null ? Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) : def;
+        }
+        public static string Str(Dictionary<string, object> d, string k, string def)
+        {
+            object v; if (!d.TryGetValue(k, out v) || v == null) return def;
+            return Convert.ToString(v);
+        }
+        public static bool Bool(Dictionary<string, object> d, string k, bool def)
+        {
+            object v; if (!d.TryGetValue(k, out v) || v == null) return def;
+            return Convert.ToBoolean(v);
+        }
+        public static List<string> Strs(Dictionary<string, object> d, string k)
+        {
+            var list = new List<string>(); object v;
+            if (d.TryGetValue(k, out v) && v is IEnumerable && !(v is string))
+                foreach (var item in (IEnumerable)v) list.Add(Convert.ToString(item));
+            return list;
+        }
+        public static List<int> Ints(Dictionary<string, object> d, string k)
+        {
+            var list = new List<int>(); object v;
+            if (d.TryGetValue(k, out v) && v is IEnumerable && !(v is string))
+                foreach (var item in (IEnumerable)v) list.Add((int)Math.Round(Convert.ToDouble(item)));
+            return list;
+        }
+        public static List<List<int>> IntLists(Dictionary<string, object> d, string k)
+        {
+            var list = new List<List<int>>(); object v;
+            if (d.TryGetValue(k, out v) && v is IEnumerable && !(v is string))
+                foreach (var row in (IEnumerable)v)
+                {
+                    var inner = new List<int>();
+                    foreach (var item in (IEnumerable)row) inner.Add((int)Math.Round(Convert.ToDouble(item)));
+                    list.Add(inner);
+                }
+            return list;
+        }
+    }
+
+    internal static class Program
+    {
+        static readonly object OutLock = new object();
+        static TextWriter Out;
+        public const string Version = "1";
+
+        [STAThread]
+        static int Main(string[] argv)
+        {
+            // Must precede every GDI / WinForms call, or the process is stuck in
+            // DPI-virtualised coordinates.
+            try { if (!Native.SetProcessDpiAwarenessContext(new IntPtr(-4))) Native.SetProcessDPIAware(); }
+            catch (Exception) { try { Native.SetProcessDPIAware(); } catch (Exception) { } }
+
+            var utf8 = new UTF8Encoding(false);
+            var writer = new StreamWriter(Console.OpenStandardOutput(), utf8);
+            writer.AutoFlush = true;
+            Out = writer;
+            var input = new StreamReader(Console.OpenStandardInput(), utf8);
+            var parser = new JavaScriptSerializer();
+            parser.MaxJsonLength = int.MaxValue;
+            Apps.Warm();
+            Windows.RecoverCards(false);
+
+            var hello = new Dictionary<string, object>();
+            hello["event"] = "ready"; hello["version"] = Version; hello["pid"] = Process.GetCurrentProcess().Id;
+            Emit(hello);
+
+            try {
+            string line;
+            while ((line = input.ReadLine()) != null)
+            {
+                if (line.Trim().Length == 0) continue;
+                object id = null;
+                var reply = new Dictionary<string, object>();
+                try
+                {
+                    var req = (Dictionary<string, object>)parser.DeserializeObject(line);
+                    if (req.ContainsKey("id")) id = req["id"];
+                    reply["id"] = id;
+                    reply["result"] = Commands.Run(req);
+                    reply["ok"] = true;
+                }
+                catch (Exception ex)
+                {
+                    reply["id"] = id;
+                    reply["ok"] = false;
+                    reply["error"] = ex.Message;
+                }
+                Emit(reply);
+            }
+            }
+            finally { Windows.RecoverCards(true); Overlay.Shutdown(); }
+            return 0;
+        }
+
+        public static void Emit(Dictionary<string, object> msg)
+        {
+            lock (OutLock)
+            {
+                var s = new JavaScriptSerializer();
+                s.MaxJsonLength = int.MaxValue;
+                Out.Write(s.Serialize(msg));
+                Out.Write('\n');
+                Out.Flush();
+            }
+        }
+
+        public static void EmitEvent(string name, string reason)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var e = new Dictionary<string, object>();
+                e["event"] = name; e["reason"] = reason;
+                try { Emit(e); } catch (Exception) { }
+            });
+        }
+
+        public static void EmitDataEvent(string name, Dictionary<string, object> data)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var e = new Dictionary<string, object>();
+                e["event"] = name;
+                e["data"] = data;
+                try { Emit(e); } catch (Exception) { }
+            });
+        }
+    }
+
+    internal static class Commands
+    {
+        public static object Run(Dictionary<string, object> r)
+        {
+            string cmd = Args.Str(r, "cmd", "");
+            switch (cmd)
+            {
+                case "ping": { var d = new Dictionary<string, object>(); d["version"] = Program.Version; return d; }
+                case "displays": return Screen2.Displays();
+                case "screenshot": return Screen2.Capture(r);
+                case "settle": return Screen2.Settle(r);
+                case "cursor": { Native.POINT p; Native.GetCursorPos(out p); return Pt(p.X, p.Y); }
+                case "move":
+                    using (new PassThrough())
+                    {
+                        int mx = Args.Int(r, "x", 0), my = Args.Int(r, "y", 0);
+                        Overlay.Dodge(mx, my);
+                        Input.Move(mx, my);
+                        if (Overlay.ShowClickTarget) Overlay.MarkPointer(mx, my, "DSH", 900);
+                    }
+                    return null;
+                case "click":
+                    Native.POINT clickPoint;
+                    if (Args.Has(r, "x")) clickPoint = new Native.POINT(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
+                    else if (!Native.GetCursorPos(out clickPoint)) throw new Exception("Cannot read cursor position");
+                    using (CardLayer.UncoverClick(clickPoint))
+                    using (new PassThrough()) return Input.Click(r);
+                case "button": using (new PassThrough()) return Input.Button(r);
+                case "drag": using (new PassThrough()) return Input.Drag(r);
+                case "scroll": using (new PassThrough()) return Input.Scroll(r);
+                case "keys": return Input.Keys(r);
+                case "key_state": return Input.KeyState(r);
+                case "type": return Input.Type(Args.Str(r, "text", ""), Args.Int(r, "chunkDelay", 8), Args.Int(r, "charDelay", 0));
+                case "clipboard_hold": Clip.Hold(); return null;
+                case "clipboard_release": Clip.Release(); return null;
+                case "paste": return Input.Paste(Args.Str(r, "text", ""), Args.Bool(r, "restore", true), Args.Int(r, "waitMs", 250));
+                case "windows": return Windows.List();
+                case "window_recover": Windows.RecoverCards(false); return null;
+                case "background": return Windows.Background(Args.Bool(r, "tray", true));
+                case "tray_restore": return Tray.Restore(Args.Str(r, "exe", ""));
+                case "card_opacity": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return null;
+                case "foreground": return Windows.Describe(Native.GetForegroundWindow());
+                case "window_at": return Windows.At(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
+                case "focus":
+                    var focusHwnd = new IntPtr(Convert.ToInt64(r["hwnd"]));
+                    uint focusPid;
+                    if (Args.Has(r, "pid") && (Native.GetWindowThreadProcessId(focusHwnd, out focusPid) == 0 || focusPid != Convert.ToUInt32(r["pid"])))
+                        throw new Exception("window no longer belongs to the original process");
+                    return Windows.Focus(focusHwnd);
+                case "window_cmd": return Windows.Command(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Str(r, "op", ""));
+                case "apps": return Apps.Search(Args.Str(r, "query", ""), Args.Int(r, "limit", 8));
+                case "launch": return Apps.Launch(r);
+                case "open_url": return Apps.OpenUrl(Args.Str(r, "url", ""));
+                case "browser_tab": return Uia.BrowserTab(r);
+                case "browser_open_tab": return Uia.OpenBrowserTab(r);
+                case "act": return Uia.Act(r);
+                case "clipboard_get": { var d = new Dictionary<string, object>(); d["text"] = Clip.Get(); return d; }
+                case "clipboard_set": if (Args.Bool(r, "agent", false)) Clip.AgentSet(Args.Str(r, "text", "")); else Clip.Set(Args.Str(r, "text", ""), false); return null;
+                case "clipboard_restore": { var d = new Dictionary<string, object>(); d["restored"] = Clip.RestoreAgent(); return d; }
+                case "ui": return Uia.Elements(r);
+                case "text": return Uia.Text(r);
+                case "ocr": return Ocr.Read(r);
+                case "marks": return Uia.Marks(r);
+                case "password_focus": return Uia.PasswordFocus();
+                case "ui_point_click": return Uia.ClickAtPoint(r);
+                case "overlay_show": Overlay.ExcludeFromCapture = Args.Bool(r, "excludeFromCapture", true); Overlay.Show(r); return null;
+                case "overlay_pause": Overlay.SetPaused(Args.Bool(r, "paused", false)); return null;
+                case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));
+                case "window_uncard": return Windows.Uncard(new IntPtr(Convert.ToInt64(r["hwnd"])));
+                case "overlay_status": Overlay.Status(Args.Str(r, "status", "")); return null;
+                case "pet_update": Overlay.PetUpdate(Args.Str(r, "thinking", ""), Args.Strs(r, "steps")); return null;
+                case "pet_finish": Overlay.Finish(Args.Int(r, "holdMs", 4000)); return null;
+                case "overlay_hide": Overlay.Hide(); return null;
+                default: throw new Exception("unknown command: " + cmd);
+            }
+        }
+
+        public static Dictionary<string, object> Pt(int x, int y) { var d = new Dictionary<string, object>(); d["x"] = x; d["y"] = y; return d; }
+    }
+
+}

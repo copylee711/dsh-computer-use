@@ -1,0 +1,682 @@
+// Display enumeration, BitBlt/Magnification screenshots, settle detection, and Windows WinRT OCR (C# 5).
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace DshComputerUse
+{
+    internal static class Screen2
+    {
+        public static List<object> Displays()
+        {
+            var list = new List<object>();
+            Native.MonitorEnumProc cb = delegate (IntPtr h, IntPtr hdc, ref Native.RECT rc, IntPtr data)
+            {
+                var info = new Native.MONITORINFOEX();
+                info.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFOEX));
+                Native.GetMonitorInfo(h, ref info);
+                uint dx = 96, dy = 96;
+                try { Native.GetDpiForMonitor(h, 0, out dx, out dy); } catch (Exception) { }
+                var d = new Dictionary<string, object>();
+                d["x"] = info.rcMonitor.Left; d["y"] = info.rcMonitor.Top;
+                d["width"] = info.rcMonitor.Right - info.rcMonitor.Left; d["height"] = info.rcMonitor.Bottom - info.rcMonitor.Top;
+                d["workX"] = info.rcWork.Left; d["workY"] = info.rcWork.Top;
+                d["workWidth"] = info.rcWork.Right - info.rcWork.Left; d["workHeight"] = info.rcWork.Bottom - info.rcWork.Top;
+                d["primary"] = (info.dwFlags & 1) != 0;
+                d["dpi"] = (int)dx;
+                d["name"] = info.szDevice;
+                list.Add(d);
+                return true;
+            };
+            Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, cb, IntPtr.Zero);
+            GC.KeepAlive(cb);
+            return list;
+        }
+
+        /** Sample every 8th pixel of a screen rectangle (BGR bytes). */
+        /** Sample the screen for settle detection; the card area is blanked (no flicker). */
+        static byte[] Sample(int x, int y, int w, int h)
+        {
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    IntPtr dst = g.GetHdc();
+                    IntPtr src = Native.GetDC(IntPtr.Zero);
+                    try { Native.BitBlt(dst, 0, 0, w, h, src, x, y, 0x00CC0020 | 0x40000000); }
+                    finally { Native.ReleaseDC(IntPtr.Zero, src); g.ReleaseHdc(dst); }
+                    CardLayer.Blank(g, x, y);
+                }
+                return SampleBitmap(bmp);
+            }
+        }
+
+        /** Every 8th pixel of a 24-bit bitmap (BGR bytes). */
+        static byte[] SampleBitmap(Bitmap bmp)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int sx = (w + 7) / 8, sy = (h + 7) / 8;
+                var row = new byte[data.Stride];
+                var outp = new byte[sx * sy * 3];
+                int k = 0;
+                for (int j = 0; j < sy; j++)
+                {
+                    Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)j * 8 * data.Stride), row, 0, data.Stride);
+                    for (int i = 0; i < sx; i++) { int o = i * 8 * 3; outp[k++] = row[o]; outp[k++] = row[o + 1]; outp[k++] = row[o + 2]; }
+                }
+                return outp;
+            }
+            finally { bmp.UnlockBits(data); }
+        }
+
+        /** What the screen looked like in the last screenshot the model was shown (per slot: full vs zoom). */
+        sealed class MarkedFrame
+        {
+            public string Rect;
+            public byte[] Sample;
+            public long OutPixels;
+            public int Quality;
+        }
+        static readonly Dictionary<string, MarkedFrame> markedBySlot = new Dictionary<string, MarkedFrame>();
+
+        static string RectKey(int x, int y, int w, int h) { return x + "," + y + "," + w + "," + h; }
+
+        static double Changed(byte[] a, byte[] b)
+        {
+            int n = a.Length / 3, diff = 0;
+            for (int i = 0; i < a.Length; i += 3)
+                if (Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]) > 30) diff++;
+            return n == 0 ? 0 : (double)diff / n;
+        }
+
+        /**
+         * Wait until the screen stops changing: at least minMs, then until two
+         * consecutive samples (quietMs apart in total) differ in under 0.2% of
+         * the sampled pixels, or maxMs passes (videos, spinners).
+         */
+        public static Dictionary<string, object> Settle(Dictionary<string, object> r)
+        {
+            int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
+            int minMs = Args.Int(r, "minMs", 300), maxMs = Args.Int(r, "maxMs", 2500), interval = Args.Int(r, "intervalMs", 120), quietMs = Args.Int(r, "quietMs", 240);
+            if (w <= 0 || h <= 0) throw new Exception("invalid settle rect");
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            byte[] prev = Sample(x, y, w, h);
+            long quietSince = -1;
+            bool stable = false;
+            while (true)
+            {
+                Thread.Sleep(interval);
+                byte[] cur = Sample(x, y, w, h);
+                long now = watch.ElapsedMilliseconds;
+                if (Changed(prev, cur) < 0.002) { if (quietSince < 0) quietSince = now - interval; }
+                else quietSince = -1;
+                prev = cur;
+                if (now >= minMs && quietSince >= 0 && now - quietSince >= quietMs) { stable = true; break; }
+                if (now >= maxMs) break;
+            }
+            var d = new Dictionary<string, object>();
+            d["ms"] = (int)watch.ElapsedMilliseconds;
+            d["stable"] = stable;
+            return d;
+        }
+
+        static ImageCodecInfo jpegCodec;
+
+        public static Bitmap Grab(int x, int y, int w, int h, out string via)
+        {
+            via = "blt";
+            var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+            try
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    IntPtr dst = g.GetHdc();
+                    IntPtr src = Native.GetDC(IntPtr.Zero);
+                    // The DSH card is for the user only: capture what is under it.
+                    // Preferred: the Magnification API renders the screen without
+                    // the card (no flicker). Fallback: hide the card for one BitBlt.
+                    bool done = false;
+                    var area = new Rectangle(x, y, w, h);
+                    if (CardLayer.Covers(area))
+                    {
+                        g.ReleaseHdc(dst);
+                        dst = IntPtr.Zero;
+                        using (var mag = MagCapture.Capture(area, CardLayer.Hwnd))
+                        {
+                            if (mag != null) { g.DrawImageUnscaled(mag, 0, 0); done = true; via = "mag"; }
+                        }
+                        if (!done) dst = g.GetHdc();
+                    }
+                    if (!done)
+                    {
+                        using (CardLayer.Hide(area))
+                        {
+                            try { Native.BitBlt(dst, 0, 0, w, h, src, x, y, 0x00CC0020 | 0x40000000); }
+                            finally { g.ReleaseHdc(dst); }
+                        }
+                    }
+                    Native.ReleaseDC(IntPtr.Zero, src);
+                }
+                return bmp;
+            }
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
+        }
+
+        public static Dictionary<string, object> Capture(Dictionary<string, object> r)
+        {
+            int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
+            int ow = Args.Int(r, "outWidth", w), oh = Args.Int(r, "outHeight", h);
+            int quality = Args.Int(r, "quality", 80);
+            if (w <= 0 || h <= 0 || ow <= 0 || oh <= 0) throw new Exception("invalid capture size");
+            string via;
+            using (var bmp = Grab(x, y, w, h, out via))
+            {
+                // compare: report "unchanged" instead of an identical image; mark: remember for next time.
+                bool compare = Args.Bool(r, "compare", false), mark = Args.Bool(r, "mark", false) || compare;
+                if (mark)
+                {
+                    string slot = Args.Str(r, "slot", "full");
+                    if (slot.Length == 0) slot = "full";
+                    string key = RectKey(x, y, w, h);
+                    byte[] sample = SampleBitmap(bmp);
+                    long outPixels = (long)ow * oh;
+                    MarkedFrame prev;
+                    if (compare && markedBySlot.TryGetValue(slot, out prev) && prev.Rect == key
+                        && outPixels <= prev.OutPixels && quality <= prev.Quality
+                        && Changed(prev.Sample, sample) < Args.Double(r, "threshold", 0.0005))
+                    {
+                        var same = new Dictionary<string, object>();
+                        same["unchanged"] = true;
+                        return same;
+                    }
+                    var next = new MarkedFrame();
+                    next.Rect = key;
+                    next.Sample = sample;
+                    next.OutPixels = outPixels;
+                    next.Quality = quality;
+                    markedBySlot[slot] = next;
+                }
+                Bitmap output = bmp;
+                Bitmap scaled = null;
+                try
+                {
+                    if (ow != w || oh != h)
+                    {
+                        scaled = new Bitmap(ow, oh, PixelFormat.Format24bppRgb);
+                        using (var g2 = Graphics.FromImage(scaled))
+                        using (var attrs = new ImageAttributes())
+                        {
+                            attrs.SetWrapMode(WrapMode.TileFlipXY);
+                            g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g2.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g2.CompositingQuality = CompositingQuality.HighQuality;
+                            g2.DrawImage(bmp, new Rectangle(0, 0, ow, oh), 0, 0, w, h, GraphicsUnit.Pixel, attrs);
+                        }
+                        output = scaled;
+                    }
+                    if (jpegCodec == null)
+                        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpegCodec = c;
+                    using (var ms = new MemoryStream())
+                    using (var ep = new EncoderParameters(1))
+                    {
+                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                        output.Save(ms, jpegCodec, ep);
+                        var d = new Dictionary<string, object>();
+                        d["data"] = Convert.ToBase64String(ms.ToArray());
+                        d["via"] = via == "blt" && MagCapture.Why.Length > 0 ? "blt (" + MagCapture.Why + ")" : via;
+                        d["width"] = ow; d["height"] = oh;
+                        return d;
+                    }
+                }
+                finally { if (scaled != null) scaled.Dispose(); }
+            }
+        }
+    }
+
+    /**
+     * Built-in Windows 10/11 OCR via WinRT reflection (Windows.Media.Ocr).
+     * Zero extra compile references or native DLLs: falls back cleanly if the
+     * host OS has no WinRT OCR language pack installed.
+     */
+    internal static class Ocr
+    {
+        static Type tEngine, tDecoder, tStream, tWriter, tAsyncInfo;
+        static object cachedEngine;
+        static string cachedLanguage = "";
+        static int cachedMaxDim = 2600;
+        static bool initTried;
+
+        static void EnsureTypes()
+        {
+            if (initTried) return;
+            initTried = true;
+            tEngine = Type.GetType("Windows.Media.Ocr.OcrEngine, Windows.Media, ContentType=WindowsRuntime", false);
+            tDecoder = Type.GetType("Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime", false);
+            tStream = Type.GetType("Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage, ContentType=WindowsRuntime", false);
+            tWriter = Type.GetType("Windows.Storage.Streams.DataWriter, Windows.Storage, ContentType=WindowsRuntime", false);
+            tAsyncInfo = Type.GetType("Windows.Foundation.IAsyncInfo, Windows.Foundation, ContentType=WindowsRuntime", false);
+            if (tEngine == null || tDecoder == null || tStream == null || tWriter == null || tAsyncInfo == null) return;
+            try
+            {
+                var create = tEngine.GetMethod("TryCreateFromUserProfileLanguages", BindingFlags.Public | BindingFlags.Static);
+                if (create != null) cachedEngine = create.Invoke(null, null);
+                if (cachedEngine != null)
+                {
+                    object lang = GetProp(cachedEngine, "RecognizerLanguage");
+                    if (lang != null) cachedLanguage = Convert.ToString(GetProp(lang, "LanguageTag")) ?? "";
+                    var maxProp = tEngine.GetProperty("MaxImageDimension", BindingFlags.Public | BindingFlags.Static);
+                    if (maxProp != null)
+                    {
+                        int dim = Convert.ToInt32(maxProp.GetValue(null, null));
+                        if (dim >= 512) cachedMaxDim = dim;
+                    }
+                }
+            }
+            catch (Exception) { cachedEngine = null; }
+        }
+
+        static MethodInfo FindMethod(Type t, string name, int argCount)
+        {
+            if (t == null) return null;
+            foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                if (m.Name == name && m.GetParameters().Length == argCount) return m;
+            foreach (var iface in t.GetInterfaces())
+                foreach (var m in iface.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                    if (m.Name == name && m.GetParameters().Length == argCount) return m;
+            return null;
+        }
+
+        static object Invoke(object target, string name, params object[] args)
+        {
+            var m = FindMethod(target.GetType(), name, args == null ? 0 : args.Length);
+            if (m == null) throw new Exception("WinRT method not found: " + name);
+            return m.Invoke(target, args);
+        }
+
+        static object InvokeAsync(object target, string name, int timeoutMs, params object[] args)
+        {
+            var m = FindMethod(target.GetType(), name, args == null ? 0 : args.Length);
+            if (m == null) throw new Exception("WinRT method not found: " + name);
+            object op = m.Invoke(target, args);
+            return AwaitWinRt(op, m.ReturnType, timeoutMs);
+        }
+
+        static object GetProp(object target, string name)
+        {
+            var t = target.GetType();
+            var p = t.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (p != null) return p.GetValue(target, null);
+            foreach (var iface in t.GetInterfaces())
+            {
+                p = iface.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                if (p != null) return p.GetValue(target, null);
+            }
+            return null;
+        }
+
+        static object AwaitWinRt(object asyncOp, Type asyncType, int timeoutMs)
+        {
+            if (asyncOp == null) return null;
+            var statusProp = tAsyncInfo.GetProperty("Status");
+            var errProp = tAsyncInfo.GetProperty("ErrorCode");
+            var watch = Stopwatch.StartNew();
+            while (true)
+            {
+                int status = Convert.ToInt32(statusProp.GetValue(asyncOp, null));
+                if (status == 1) // Completed
+                {
+                    var getResults = FindMethod(asyncType, "GetResults", 0) ?? FindMethod(asyncOp.GetType(), "GetResults", 0);
+                    return getResults != null ? getResults.Invoke(asyncOp, null) : null;
+                }
+                if (status == 2) throw new Exception("Windows OCR operation was cancelled");
+                if (status == 3)
+                {
+                    object err = errProp != null ? errProp.GetValue(asyncOp, null) : null;
+                    throw new Exception("Windows OCR failed: " + (err != null ? err.ToString() : "unknown error"));
+                }
+                if (watch.ElapsedMilliseconds >= timeoutMs)
+                {
+                    try { var cancel = tAsyncInfo.GetMethod("Cancel"); if (cancel != null) cancel.Invoke(asyncOp, null); } catch (Exception) { }
+                    throw new Exception("Windows OCR timed out");
+                }
+                Thread.Sleep(5);
+            }
+        }
+
+        static bool IsCjk(char c)
+        {
+            return (c >= '\u4E00' && c <= '\u9FFF') || (c >= '\u3400' && c <= '\u4DBF')
+                || (c >= '\u3000' && c <= '\u303F') || (c >= '\uFF00' && c <= '\uFFEF');
+        }
+
+        /** Collapse spaces Windows.Media.Ocr inserts between adjacent CJK characters. */
+        static string CleanLineText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == ' ' && sb.Length > 0 && i + 1 < s.Length && IsCjk(sb[sb.Length - 1]) && IsCjk(s[i + 1]))
+                    continue;
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        static void TryDispose(object obj)
+        {
+            var d = obj as IDisposable;
+            if (d != null) { try { d.Dispose(); } catch (Exception) { } }
+        }
+
+        public static Dictionary<string, object> Read(Dictionary<string, object> r)
+        {
+            EnsureTypes();
+            if (cachedEngine == null)
+                throw new Exception("Windows OCR is not available on this system (no OCR language pack found).");
+
+            int x, y, w, h;
+            var meta = new Dictionary<string, object>();
+            if (Args.Has(r, "width") && Args.Has(r, "height"))
+            {
+                x = Args.Int(r, "x", 0);
+                y = Args.Int(r, "y", 0);
+                w = Args.Int(r, "width", 0);
+                h = Args.Int(r, "height", 0);
+            }
+            else
+            {
+                IntPtr hwnd = Args.Has(r, "hwnd") ? new IntPtr(Convert.ToInt64(r["hwnd"])) : Native.GetForegroundWindow();
+                var desc = Windows.Describe(hwnd);
+                if (desc.Count == 0) throw new Exception("No target window found for OCR.");
+                foreach (var kv in desc) meta[kv.Key] = kv.Value;
+                var vs = SystemInformation.VirtualScreen;
+                int rx = Convert.ToInt32(desc["x"]), ry = Convert.ToInt32(desc["y"]);
+                int rw = Convert.ToInt32(desc["width"]), rh = Convert.ToInt32(desc["height"]);
+                int left = Math.Max(vs.Left, rx);
+                int top = Math.Max(vs.Top, ry);
+                int right = Math.Min(vs.Right, rx + rw);
+                int bottom = Math.Min(vs.Bottom, ry + rh);
+                x = left; y = top; w = right - left; h = bottom - top;
+            }
+            if (w <= 2 || h <= 2) throw new Exception("Target area is too small for OCR.");
+
+            string via;
+            using (var rawBmp = Screen2.Grab(x, y, w, h, out via))
+            {
+                double scale = 1.0;
+                int maxSide = Math.Max(w, h);
+                if (maxSide > cachedMaxDim) scale = (double)cachedMaxDim / maxSide;
+                Bitmap work = rawBmp;
+                Bitmap resized = null;
+                byte[] pngBytes;
+                try
+                {
+                    if (scale < 1.0)
+                    {
+                        int nw = Math.Max(1, (int)Math.Round(w * scale));
+                        int nh = Math.Max(1, (int)Math.Round(h * scale));
+                        resized = new Bitmap(nw, nh, PixelFormat.Format24bppRgb);
+                        using (var g = Graphics.FromImage(resized))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.DrawImage(rawBmp, 0, 0, nw, nh);
+                        }
+                        work = resized;
+                    }
+                    using (var ms = new MemoryStream())
+                    {
+                        work.Save(ms, ImageFormat.Png);
+                        pngBytes = ms.ToArray();
+                    }
+                }
+                finally { if (resized != null) resized.Dispose(); }
+
+                object ras = null, writer = null, softwareBitmap = null;
+                try
+                {
+                    ras = Activator.CreateInstance(tStream);
+                    writer = Activator.CreateInstance(tWriter, new object[] { ras });
+                    Invoke(writer, "WriteBytes", new object[] { pngBytes });
+                    InvokeAsync(writer, "StoreAsync", 8000);
+                    InvokeAsync(writer, "FlushAsync", 8000);
+                    Invoke(writer, "DetachStream");
+                    TryDispose(writer); writer = null;
+                    Invoke(ras, "Seek", new object[] { (ulong)0 });
+
+                    MethodInfo createDecoder = null;
+                    foreach (var m in tDecoder.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                        if (m.Name == "CreateAsync" && m.GetParameters().Length == 1) { createDecoder = m; break; }
+                    if (createDecoder == null) throw new Exception("BitmapDecoder.CreateAsync not found");
+                    object decoder = AwaitWinRt(createDecoder.Invoke(null, new object[] { ras }), createDecoder.ReturnType, 8000);
+                    if (decoder == null) throw new Exception("BitmapDecoder returned null");
+                    softwareBitmap = InvokeAsync(decoder, "GetSoftwareBitmapAsync", 8000);
+                    if (softwareBitmap == null) throw new Exception("GetSoftwareBitmapAsync returned null");
+                    object ocrResult = InvokeAsync(cachedEngine, "RecognizeAsync", 10000, new object[] { softwareBitmap });
+                    if (ocrResult == null) throw new Exception("OcrEngine.RecognizeAsync returned null");
+
+                    var linesOut = new List<object>();
+                    var allLines = new List<string>();
+                    double invScale = 1.0 / scale;
+                    var rawLines = GetProp(ocrResult, "Lines") as IEnumerable;
+                    if (rawLines != null)
+                    {
+                        foreach (var line in rawLines)
+                        {
+                            string lineText = CleanLineText(Convert.ToString(GetProp(line, "Text")) ?? "");
+                            if (lineText.Trim().Length == 0) continue;
+                            var wordsOut = new List<object>();
+                            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+                            var rawWords = GetProp(line, "Words") as IEnumerable;
+                            if (rawWords != null)
+                            {
+                                foreach (var word in rawWords)
+                                {
+                                    string wt = Convert.ToString(GetProp(word, "Text")) ?? "";
+                                    object rect = GetProp(word, "BoundingRect");
+                                    if (rect == null) continue;
+                                    double wx = Convert.ToDouble(GetProp(rect, "X")) * invScale;
+                                    double wy = Convert.ToDouble(GetProp(rect, "Y")) * invScale;
+                                    double ww = Convert.ToDouble(GetProp(rect, "Width")) * invScale;
+                                    double wh = Convert.ToDouble(GetProp(rect, "Height")) * invScale;
+                                    if (wx < minX) minX = wx;
+                                    if (wy < minY) minY = wy;
+                                    if (wx + ww > maxX) maxX = wx + ww;
+                                    if (wy + wh > maxY) maxY = wy + wh;
+                                    var wd = new Dictionary<string, object>();
+                                    wd["text"] = wt;
+                                    wd["x"] = x + (int)Math.Round(wx);
+                                    wd["y"] = y + (int)Math.Round(wy);
+                                    wd["width"] = Math.Max(1, (int)Math.Round(ww));
+                                    wd["height"] = Math.Max(1, (int)Math.Round(wh));
+                                    wordsOut.Add(wd);
+                                }
+                            }
+                            if (minX == double.MaxValue) continue;
+                            var ld = new Dictionary<string, object>();
+                            ld["text"] = lineText;
+                            ld["x"] = x + (int)Math.Round(minX);
+                            ld["y"] = y + (int)Math.Round(minY);
+                            ld["width"] = Math.Max(1, (int)Math.Round(maxX - minX));
+                            ld["height"] = Math.Max(1, (int)Math.Round(maxY - minY));
+                            ld["words"] = wordsOut;
+                            linesOut.Add(ld);
+                            allLines.Add(lineText);
+                        }
+                    }
+
+                    meta["language"] = cachedLanguage;
+                    meta["x"] = x;
+                    meta["y"] = y;
+                    meta["width"] = w;
+                    meta["height"] = h;
+                    meta["text"] = string.Join("\n", allLines.ToArray());
+                    meta["lines"] = linesOut;
+                    return meta;
+                }
+                finally
+                {
+                    TryDispose(softwareBitmap);
+                    TryDispose(writer);
+                    TryDispose(ras);
+                }
+            }
+        }
+    }
+
+
+    /**
+     * Screen capture through the Windows Magnification API, which can leave
+     * out windows of other processes (MagSetWindowFilterList). The magnifier
+     * control lives in a never-shown host window; MagSetWindowSource renders
+     * synchronously into the scaling callback. Any failure disables it for the
+     * rest of the run and callers fall back to BitBlt.
+     */
+    internal static class MagCapture
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MAGIMAGEHEADER { public uint width; public uint height; public Guid format; public uint stride; public uint offset; public UIntPtr cbSize; }
+
+        delegate bool ScalingCallback(IntPtr hwnd, IntPtr srcdata, MAGIMAGEHEADER srcheader, IntPtr destdata, MAGIMAGEHEADER destheader, Native.RECT unclipped, Native.RECT clipped, IntPtr dirty);
+
+        [DllImport("Magnification.dll")] static extern bool MagInitialize();
+        [DllImport("Magnification.dll")] static extern bool MagSetWindowSource(IntPtr hwnd, Native.RECT rect);
+        [DllImport("Magnification.dll")] static extern bool MagSetWindowFilterList(IntPtr hwnd, int mode, int count, IntPtr[] list);
+        [DllImport("Magnification.dll")] static extern bool MagSetImageScalingCallback(IntPtr hwnd, ScalingCallback cb);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateWindowEx(int ex, string cls, string name, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+
+        static bool broken;
+        public static string Why = "";
+        static Form host;
+        static IntPtr magnifier = IntPtr.Zero;
+        static ScalingCallback callback;
+        static Bitmap frame;
+
+        static bool Ready()
+        {
+            if (broken) return false;
+            if (magnifier != IntPtr.Zero) return true;
+            try
+            {
+                if (!MagInitialize()) { broken = true; Why = "init"; return false; }
+                host = new Form { FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(0, 0), Size = new Size(16, 16) };
+                IntPtr parent = host.Handle; // created, never shown
+                magnifier = CreateWindowEx(0, "Magnifier", "cu-magnifier", 0x40000000 | 0x10000000, 0, 0, 16, 16, parent, IntPtr.Zero, Native.GetModuleHandle(null), IntPtr.Zero);
+                callback = OnImage;
+                if (magnifier == IntPtr.Zero || !MagSetImageScalingCallback(magnifier, callback)) { broken = true; Why = "callback"; return false; }
+                return true;
+            }
+            catch (Exception e) { broken = true; Why = "ready: " + e.Message; return false; }
+        }
+
+        /** The screen rectangle without the `exclude` window, or null when unavailable. */
+        public static Bitmap Capture(Rectangle area, IntPtr exclude)
+        {
+            if (!Ready()) return null;
+            Bitmap result = null;
+            try
+            {
+                // The never-shown host must be as large as the capture, or the control is clipped.
+                Native.SetWindowPos(host.Handle, IntPtr.Zero, 0, 0, area.Width, area.Height, 0x0004 | 0x0010);
+                Native.SetWindowPos(magnifier, IntPtr.Zero, 0, 0, area.Width, area.Height, 0x0004 | 0x0010); // NOZORDER | NOACTIVATE
+                if (!MagSetWindowFilterList(magnifier, 0 /* MW_FILTERMODE_EXCLUDE */, 1, new[] { exclude })) { broken = true; Why = "filter"; return null; }
+                frame = null;
+                var rc = new Native.RECT { Left = area.Left, Top = area.Top, Right = area.Right, Bottom = area.Bottom };
+                if (!MagSetWindowSource(magnifier, rc)) { broken = true; Why = "source"; return null; }
+                result = frame;
+                frame = null;
+                if (result == null || result.Width != area.Width || result.Height != area.Height)
+                {
+                    Why = result == null ? "no frame" : "size " + result.Width + "x" + result.Height;
+                    if (result != null) result.Dispose();
+                    broken = true;
+                    return null;
+                }
+                if (!HasVisiblePixels(result))
+                {
+                    result.Dispose();
+                    broken = true;
+                    Why = "black magnifier frame";
+                    Console.Error.WriteLine("Magnification capture returned a black frame; using BitBlt for the rest of this helper process.");
+                    return null;
+                }
+                return result;
+            }
+            catch (Exception e)
+            {
+                if (result != null) result.Dispose();
+                broken = true;
+                Why = "capture: " + e.Message;
+                return null;
+            }
+        }
+
+        internal static bool HasVisiblePixels(Bitmap bitmap)
+        {
+            var data = bitmap.LockBits(new Rectangle(0, 0, bitmap.Width, bitmap.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                var row = new byte[bitmap.Width * 4];
+                for (int y = 0; y < bitmap.Height; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
+                    for (int x = 0; x < row.Length; x += 4)
+                    {
+                        // Ignore the padding byte and allow black-level noise.
+                        if (row[x] > 3 || row[x + 1] > 3 || row[x + 2] > 3) return true;
+                    }
+                }
+                return false;
+            }
+            finally { bitmap.UnlockBits(data); }
+        }
+
+        static bool OnImage(IntPtr hwnd, IntPtr srcdata, MAGIMAGEHEADER h, IntPtr destdata, MAGIMAGEHEADER dh, Native.RECT unclipped, Native.RECT clipped, IntPtr dirty)
+        {
+            try
+            {
+                var bmp = new Bitmap((int)h.width, (int)h.height, PixelFormat.Format32bppRgb);
+                var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+                try
+                {
+                    int rowBytes = (int)h.width * 4;
+                    var row = new byte[rowBytes];
+                    for (int y = 0; y < h.height; y++)
+                    {
+                        Marshal.Copy(new IntPtr(srcdata.ToInt64() + h.offset + (long)y * h.stride), row, 0, rowBytes);
+                        Marshal.Copy(row, 0, new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), rowBytes);
+                    }
+                }
+                finally { bmp.UnlockBits(data); }
+                frame = bmp;
+            }
+            catch (Exception) { frame = null; }
+            return true;
+        }
+    }
+
+}

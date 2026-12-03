@@ -823,11 +823,13 @@ namespace DshComputerUse
         {
             bool readable = false;
             string value = "", role = "", name = "";
+            System.Windows.Rect bounds = System.Windows.Rect.Empty;
             var worker = new Thread(delegate ()
             {
                 try
                 {
                     var focused = AutomationElement.FocusedElement;
+                    if (focused != null) { try { bounds = focused.Current.BoundingRectangle; } catch (Exception) { } }
                     if (focused == null || IsPasswordElement(focused)) return;
                     role = focused.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
                     name = focused.Current.Name ?? "";
@@ -850,6 +852,11 @@ namespace DshComputerUse
             d["value"] = readable ? value : "";
             d["role"] = role;
             d["name"] = name.Length > 60 ? name.Substring(0, 60) : name;
+            if (!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
+            {
+                d["x"] = (int)Math.Round(bounds.X); d["y"] = (int)Math.Round(bounds.Y);
+                d["width"] = (int)Math.Round(bounds.Width); d["height"] = (int)Math.Round(bounds.Height);
+            }
             return d;
         }
 

@@ -205,8 +205,10 @@ namespace DshComputerUse
             var noGo = new List<object>();
             for (int i = 0; i < strokeNoGo.Count; i++) if (strokeNoGo[i]) noGo.Add(i);
             data["nogo"] = noGo;
-            CloseSketch(true);
+            // The feedback first, then the resume: the host holds the agent from the first event
+            // until it has the note and the no-go zones, so nothing runs in between.
             Program.EmitDataEvent("sketch", data);
+            CloseSketch(true);
         }
 
         /** sent: the strokes go to the agent, so it resumes even if the person had paused it first. */

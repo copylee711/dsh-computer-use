@@ -13,7 +13,7 @@ import { DesktopLease } from './lease.js'
 import { matchTarget, parseTarget, type UiElement } from './target.js'
 import { splitBlocks, typingPieces } from './text.js'
 import { UiDiffTracker } from './ui-diff.js'
-import { strokeBounds, type SketchCircle } from './collab.js'
+import { insideZone, noGoRects, ocrTextIn, strokeBounds, type NoGoZone, type SketchCircle } from './collab.js'
 import { CONTROL_STOPPED_MESSAGE, type CancellableAgent, type HostWindowMode, type OverlayController, type PetCardSize, type UserActionEvent, type WaitHandle } from './overlay.js'
 
 export type AutoScreenshotDetail = 'standard' | 'compact'
@@ -708,29 +708,74 @@ export class Computer {
   }
 
   /** Physical rectangles of the strokes the user drew with the no-go pen. */
-  static noGoRects(sketch: { strokes: readonly (readonly number[])[]; noGo?: readonly number[] | undefined }): Array<{ x: number; y: number; width: number; height: number }> {
-    const rects: Array<{ x: number; y: number; width: number; height: number }> = []
-    for (const index of sketch.noGo ?? []) {
-      const flat = sketch.strokes[index]
-      if (!flat || flat.length < 2) continue
-      const b = strokeBounds(flat)
-      // A tap or a thin line still marks an area around it.
-      const padX = Math.max(0, (40 - b.width) / 2), padY = Math.max(0, (40 - b.height) / 2)
-      rects.push({ x: Math.round(b.x - padX), y: Math.round(b.y - padY), width: Math.round(b.width + 2 * padX), height: Math.round(b.height + 2 * padY) })
+  static noGoRects(sketch: { strokes: readonly (readonly number[])[]; noGo?: readonly number[] | undefined }): NoGoZone[] {
+    return noGoRects(sketch)
+  }
+
+  /**
+   * Tie each new no-go zone to the window under it, so it follows that window
+   * when it moves (the DSH card, the desktop and the taskbar stay screen zones).
+   */
+  async bindNoGo(): Promise<void> {
+    const zones = this.overlay.noGoZones ?? []
+    for (const zone of zones) {
+      if (zone.hwnd !== undefined) continue
+      const win = await this.windowAt({ x: zone.x + zone.width / 2, y: zone.y + zone.height / 2 }).catch(() => undefined)
+      if (!win || isHostWindow(win) || isTransientShell(win) || /^(explorer|shellexperiencehost|searchhost)\.exe$/i.test(win.exe)) continue
+      zone.hwnd = win.hwnd
+      zone.dx = zone.x - win.x
+      zone.dy = zone.y - win.y
     }
-    return rects
+  }
+
+  /** Move window-bound zones to where their window is now; drop those whose window closed. */
+  private async liveNoGo(): Promise<NoGoZone[]> {
+    const zones = this.overlay.noGoZones ?? []
+    if (!zones.some(z => z.hwnd !== undefined)) return zones
+    const rows = await this.windows().catch(() => undefined)
+    if (!rows) return zones
+    let changed = false
+    const live: NoGoZone[] = []
+    for (const zone of zones) {
+      if (zone.hwnd === undefined) { live.push(zone); continue }
+      const win = rows.find(w => w.hwnd === zone.hwnd)
+      if (!win) { changed = true; continue }
+      if (win.minimized) { live.push(zone); continue }
+      const x = win.x + (zone.dx ?? 0), y = win.y + (zone.dy ?? 0)
+      if (x !== zone.x || y !== zone.y) { changed = true; zone.x = x; zone.y = y }
+      live.push(zone)
+    }
+    if (changed) await this.overlay.setNoGo(live)
+    return live
   }
 
   /** Refuse input aimed inside an area the user marked off-limits this turn. */
-  private guardNoGo(point: Point): void {
-    const zones = this.overlay.noGoZones ?? []
-    if (zones.some(z => point.x >= z.x && point.x < z.x + z.width && point.y >= z.y && point.y < z.y + z.height))
+  private async guardNoGo(point: Point): Promise<void> {
+    if ((this.overlay.noGoZones ?? []).length === 0) return
+    const zones = await this.liveNoGo()
+    if (zones.some(z => insideZone(point, z)))
       throw new Error('Blocked: the user marked this area off-limits (a red "禁区" outline) for the rest of this turn. Do not click, type or scroll there; find another way or ask the user in chat.')
+  }
+
+  /** Keys go to the focused control: refuse them when it lies in a no-go zone. */
+  private async guardNoGoFocus(): Promise<void> {
+    if ((this.overlay.noGoZones ?? []).length === 0) return
+    const field = await this.helper.call<{ x?: number; y?: number; width?: number; height?: number } | null>('focused_value', { maxChars: 64 }, 1500).catch(() => null)
+    if (typeof field?.x !== 'number' || typeof field.y !== 'number' || typeof field.width !== 'number' || typeof field.height !== 'number') return
+    const f = { x: field.x, y: field.y, width: field.width, height: field.height }
+    const area = Math.max(1, f.width * f.height)
+    // Only a control that is mostly inside a zone: a focused page or editor spans far more than the zone.
+    const covered = (await this.liveNoGo()).some(z => {
+      const w = Math.min(f.x + f.width, z.x + z.width) - Math.max(f.x, z.x)
+      const h = Math.min(f.y + f.height, z.y + z.height) - Math.max(f.y, z.y)
+      return w > 0 && h > 0 && w * h >= area / 2
+    })
+    if (covered) throw new Error('Blocked: the focused control is inside an area the user marked off-limits (a red "禁区" outline) for the rest of this turn. Do not send keys to it; find another way or ask the user in chat.')
   }
 
   private async checkPointer(call: CallContext, point: Point | undefined, verb: string): Promise<WindowInfo | undefined> {
     const target = point ?? await this.cursor()
-    this.guardNoGo(target)
+    await this.guardNoGo(target)
     const hit = await this.windowAt(target)
     this.checkWebContent(await this.assertAllowed(call, hit, verb), target)
     if (point && this.settings().windowChangeGuard && this.lastShotWindow) {
@@ -752,6 +797,7 @@ export class Computer {
   }
 
   private async checkKeyboard(call: CallContext, verb: string): Promise<WindowInfo | undefined> {
+    await this.guardNoGoFocus()
     const window = await this.foreground()
     const tab = await this.assertAllowed(call, window, verb)
     if (tab && !tab.contentFocused) throw new Error('Focus a control in the work tab’s page before sending keyboard input.')
@@ -1028,7 +1074,7 @@ export class Computer {
   }
 
   private async checkNamedPoint(call: CallContext, point: Point, window: WindowInfo, element: UiElement): Promise<WindowInfo> {
-    this.guardNoGo(point)
+    await this.guardNoGo(point)
     this.checkWebContent(await this.checkNamed(call, window), point)
     const hit = await this.windowAt(point)
     if (!hit || hit.pid !== window.pid || hit.hwnd !== (element.windowHwnd ?? window.hwnd))
@@ -1228,13 +1274,16 @@ export class Computer {
       await this.overlay.begin(call.agent, Computer.statusOf(input))
       const drained = s.reportUserActions ? (this.overlay.drainUserActions?.() ?? []) : []
       const userNotes = await this.formatUserActions(drained)
-      const why = wasPaused
+      const feedback = this.overlay.takeFeedbackNote?.() ?? ''
+      const why = feedback
+        ? 'you waited while the user gave you feedback on the screen'
+        : wasPaused
         ? 'the user paused computer use (Esc) and has now resumed'
         : drained.some(a => a.kind === 'click' || a.kind === 'double_click' || a.kind === 'scroll')
           ? 'the user took over with mouse/keyboard, so you waited until they finished'
           : 'the user was typing on the keyboard, so you were paused until they stopped'
       return {
-        text: `Not done: ${why}. ${action} was NOT performed.${userNotes}\nLook at the new screenshot and re-plan before acting.`,
+        text: `Not done: ${why}. ${action} was NOT performed.${feedback ? ` ${feedback}` : ''}${userNotes}\nLook at the new screenshot and re-plan before acting.`,
         ...(call.vision ? { image: await this.screenshot() } : {}),
         skipped: true,
       }
@@ -1401,13 +1450,14 @@ export class Computer {
         const to = await this.point(input.coordinate)
         await this.checkPointer(call, from, 'drag in')
         if (this.settings().harnessUrl) await this.checkPointer(call, to, 'drag to')
+        else await this.guardNoGo(to)
         await this.helper.call('drag', { x1: from.x, y1: from.y, x2: to.x, y2: to.y, button: 'left' })
         return { text: `Dragged from (${input.start_coordinate!.join(', ')}) to (${input.coordinate!.join(', ')}).` }
       }
       case 'left_mouse_down': case 'left_mouse_up': {
         const p = input.coordinate ? await this.point(input.coordinate) : undefined
         if (action === 'left_mouse_down') {
-          this.guardNoGo(p ?? await this.cursor())
+          await this.guardNoGo(p ?? await this.cursor())
           const window = await this.windowAt(p ?? await this.cursor())
           if (window && this.overlay.isRememberedWebWindow(window))
             throw new Error('Use a single drag action within the work page instead of holding the mouse button in this browser window.')
@@ -1646,26 +1696,49 @@ export class Computer {
     this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
     this.invalidateMarks()
     await this.remember()
-    const circles: SketchCircle[] = []
-    for (const flat of strokes) {
+    const marks = strokes.map(flat => {
       const b = strokeBounds(flat)
       const dot = b.width < 12 && b.height < 12
       const center = { x: b.x + b.width / 2, y: b.y + b.height / 2 }
-      const a = toScreenshot({ x: b.x, y: b.y }, display, shot)
-      const z = toScreenshot({ x: b.x + b.width, y: b.y + b.height }, display, shot)
-      let text = ''
-      if (contains(display, center)) {
-        // A dot points at something: read a little around it. A circle: read what it encloses.
-        const pad = dot ? Math.round(60 * display.dpi / 96) : 4
-        const rect = { x: Math.round(b.x - pad), y: Math.round(b.y - pad), width: Math.round(b.width + 2 * pad), height: Math.round(b.height + 2 * pad) }
-        if (rect.width >= 8 && rect.height >= 8) {
-          const ocr = await this.helper.call<{ text?: string }>('ocr', rect, 8000).catch(() => undefined)
-          text = (ocr?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)
-        }
-      }
-      circles.push({ box: [a.x, a.y, z.x, z.y], dot, offscreen: !contains(display, center), text })
-    }
+      // A dot points at something: read a little around it. A circle: read what it encloses.
+      const pad = dot ? Math.round(60 * display.dpi / 96) : 4
+      const rect = { x: Math.round(b.x - pad), y: Math.round(b.y - pad), width: Math.round(b.width + 2 * pad), height: Math.round(b.height + 2 * pad) }
+      const readable = contains(display, center) && rect.width >= 8 && rect.height >= 8
+      return { b, dot, center, rect, readable }
+    })
+    const texts = await this.readMarks(marks.map(m => m.readable ? m.rect : undefined), display)
+    const circles: SketchCircle[] = marks.map((m, i) => {
+      const a = toScreenshot({ x: m.b.x, y: m.b.y }, display, shot)
+      const z = toScreenshot({ x: m.b.x + m.b.width, y: m.b.y + m.b.height }, display, shot)
+      return { box: [a.x, a.y, z.x, z.y], dot: m.dot, offscreen: !contains(display, m.center), text: (texts[i] ?? '').slice(0, 300) }
+    })
     return { shot, circles }
+  }
+
+  /**
+   * The text inside each rectangle. One or two marks: OCR each. More: one OCR
+   * over the area they span, its lines handed out by position (one pass instead
+   * of up to 12, and every mark reads the same moment of the screen).
+   */
+  private async readMarks(rects: ReadonlyArray<{ x: number; y: number; width: number; height: number } | undefined>, display: Display): Promise<string[]> {
+    const tidy = (text: string | undefined) => (text ?? '').replace(/\s+/g, ' ').trim()
+    const wanted = rects.filter((r): r is NonNullable<typeof r> => r !== undefined)
+    if (wanted.length <= 2) {
+      const out: string[] = []
+      for (const rect of rects) {
+        if (!rect) { out.push(''); continue }
+        const ocr = await this.helper.call<{ text?: string }>('ocr', rect, 8000).catch(() => undefined)
+        out.push(tidy(ocr?.text))
+      }
+      return out
+    }
+    const x1 = Math.max(display.x, Math.min(...wanted.map(r => r.x)))
+    const y1 = Math.max(display.y, Math.min(...wanted.map(r => r.y)))
+    const x2 = Math.min(display.x + display.width, Math.max(...wanted.map(r => r.x + r.width)))
+    const y2 = Math.min(display.y + display.height, Math.max(...wanted.map(r => r.y + r.height)))
+    const ocr = await this.helper.call<{ lines?: OcrLine[] }>('ocr', { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }, 12_000).catch(() => undefined)
+    const lines = ocr?.lines ?? []
+    return rects.map(rect => rect ? tidy(ocrTextIn(lines, rect)) : '')
   }
 
   /**

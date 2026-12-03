@@ -9,7 +9,7 @@
 import { isHostWindow } from './access.js'
 import { isBrowser, isHarnessAddress, readBrowserTab } from './browser-host.js'
 import type { HelperLike } from './helper-client.js'
-import { parseSketch, sketchStep, type Sketch } from './collab.js'
+import { noGoRects, parseSketch, sketchStep, type NoGoZone, type Sketch } from './collab.js'
 
 export interface CancellableAgent {
   cancel(cause: { kind: 'user' }): void
@@ -36,6 +36,8 @@ export interface UserActionEvent {
 
 const MAX_USER_ACTIONS = 20
 const MAX_DEMO_ACTIONS = 60
+/** Longest the agent waits for the user's feedback to be delivered (screenshot + OCR). */
+const HOLD_MAX_MS = 20_000
 
 function parseUserAction(raw: Record<string, unknown>): UserActionEvent | undefined {
   const kind = raw.kind
@@ -188,11 +190,15 @@ export class OverlayController {
   /** An instruction the user typed into the progress card. */
   onMessage: ((agent: CancellableAgent, text: string) => void) | undefined
   /** Marks the user drew on the ink layer (with their note). */
-  onSketch: ((agent: CancellableAgent, sketch: Sketch) => void) | undefined
+  onSketch: ((agent: CancellableAgent, sketch: Sketch) => void | Promise<void>) | undefined
   /** The user finished demonstrating a step: their actions, in order. */
-  onDemo: ((agent: CancellableAgent, actions: UserActionEvent[]) => void) | undefined
+  onDemo: ((agent: CancellableAgent, actions: UserActionEvent[]) => void | Promise<void>) | undefined
   /** Areas (physical px) the user marked off-limits for the rest of this turn. */
-  noGoZones: Array<{ x: number; y: number; width: number; height: number }> = []
+  noGoZones: NoGoZone[] = []
+  /** Feedback being delivered: the agent waits as if paused until it is in its queue. */
+  private holds = 0
+  /** Said to the agent by the action that waited for that feedback. */
+  private feedbackNote = ''
   /** Recording of a demonstration in progress (undefined when none). */
   private demoActions: UserActionEvent[] | undefined
   /** The user's answer to the last pick layer. */
@@ -246,20 +252,24 @@ export class OverlayController {
       }
       else if (event.event === 'demo_done') {
         const agent = this.agent
-        // Clicks are described on a worker thread in the helper: let the last one land.
-        setTimeout(() => {
+        this.holdWhile(async () => {
+          // Clicks are described on a worker thread in the helper: let the last one land.
+          await new Promise(resolve => setTimeout(resolve, 400))
           const actions = this.demoActions ?? []
           this.demoActions = undefined
           this.step(`你示范了 ${actions.length} 步`)
-          if (agent) this.onDemo?.(agent, actions)
-        }, 400)
+          if (agent) await this.onDemo?.(agent, actions)
+        }, 'The user demonstrated this step; the demonstration follows as a user message: continue their way.')
       }
       else if (event.event === 'sketch') {
         const agent = this.agent
         const sketch = parseSketch(event.data)
         if (!agent || !sketch) return
         this.step(sketchStep(sketch))
-        this.onSketch?.(agent, sketch)
+        // The zones apply at once; the agent waits until the note is in its queue.
+        const zones = noGoRects(sketch)
+        if (zones.length > 0) void this.setNoGo([...this.noGoZones, ...zones])
+        this.holdWhile(() => this.onSketch?.(agent, sketch), 'The user sent on-screen feedback; it follows as a user message: act on it first.')
       }
       else if (event.event === 'message' && event.reason) {
         const agent = this.agent
@@ -393,10 +403,10 @@ export class OverlayController {
   async yieldToUser(signal: AbortSignal, waitForTyping: boolean): Promise<boolean> {
     const idleMs = this.settings().userIdleMs
     const typing = (): boolean => waitForTyping && Date.now() - this.lastUserInput < idleMs
-    if (!this.paused && !typing()) return false
+    if (!this.paused && this.holds === 0 && !typing()) return false
     if (!this.paused) this.log(`computer use waits: the user is typing (${this.lastUserKey})`)
     const started = Date.now()
-    while (this.paused || typing()) {
+    while (this.paused || this.holds > 0 || typing()) {
       if (signal.aborted) throw new Error('Cancelled.')
       if (this.controlAbort?.signal.aborted || this.isControlStopped(this.agent)) {
         throw new Error(CONTROL_STOPPED_MESSAGE)
@@ -449,8 +459,36 @@ export class OverlayController {
     return { ...answer, ms: Date.now() - started }
   }
 
+  /**
+   * Hold the agent (as if paused) while `work` delivers the user's feedback, so
+   * no action of the old plan runs before the agent has it. Bounded by HOLD_MAX_MS.
+   */
+  private holdWhile(work: () => void | Promise<void>, note: string): void {
+    this.holds++
+    this.feedbackNote = note
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      clearTimeout(timer)
+      this.holds = Math.max(0, this.holds - 1)
+    }
+    const timer = setTimeout(release, HOLD_MAX_MS)
+    timer.unref?.()
+    let running: void | Promise<void>
+    try { running = work() } catch (error) { running = Promise.reject(error) }
+    void Promise.resolve(running).catch(error => this.log(`feedback: ${String(error)}`)).finally(release)
+  }
+
+  /** What the agent should know about feedback that arrived while it waited (read once). */
+  takeFeedbackNote(): string {
+    const note = this.feedbackNote
+    this.feedbackNote = ''
+    return note
+  }
+
   /** Outline the user's no-go zones on screen and keep them for the action guard (until this turn ends). */
-  async setNoGo(zones: ReadonlyArray<{ x: number; y: number; width: number; height: number }>): Promise<void> {
+  async setNoGo(zones: readonly NoGoZone[]): Promise<void> {
     this.noGoZones = zones.map(z => ({ ...z }))
     if (this.noGoZones.length === 0) await this.helper.call('nogo_clear', {}).catch(() => {})
     else await this.helper.call('nogo_show', { rects: this.noGoZones.map(z => [z.x, z.y, z.width, z.height]) }).catch(() => {})
@@ -672,6 +710,8 @@ export class OverlayController {
     this.agent = undefined
     this.paused = false
     this.demoActions = undefined
+    this.holds = 0
+    this.feedbackNote = ''
     if (this.noGoZones.length > 0) {
       this.noGoZones = []
       void this.helper.call('nogo_clear', {}).catch(() => {})

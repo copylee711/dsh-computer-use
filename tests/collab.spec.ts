@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { AccessControl } from '../src/access.js'
-import { demoMessage, parseSketch, pickResult, sketchContent, sketchMessage, sketchStep, strokeBounds } from '../src/collab.js'
+import { demoMessage, ocrTextIn, parseSketch, pickResult, sketchContent, sketchMessage, sketchStep, strokeBounds } from '../src/collab.js'
 import { parseInteractiveCommand } from '../src/index.js'
 import { promptText } from '../src/prompt.js'
 import { Computer, type Settings } from '../src/computer.js'
@@ -17,9 +17,12 @@ const WIN = { hwnd: 11, exe: 'msedge.exe', title: 'Login', pid: 1, className: 'C
 class FakeHelper implements HelperLike {
   calls: Array<{ cmd: string; args: Record<string, unknown> }> = []
   elements: unknown[] = []
+  /** Per-test answers that win over the defaults below. */
+  extra: Record<string, unknown> = {}
   private listeners = new Set<(event: HelperEvent) => void>()
   async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
     this.calls.push({ cmd, args })
+    if (cmd in this.extra) { const v = this.extra[cmd]; return (typeof v === 'function' ? v(args) : v) as T }
     if (cmd === 'ui') return { ...WIN, elements: this.elements } as T
     const answers: Record<string, unknown> = {
       displays: [{ x: 0, y: 0, width: 2560, height: 1600, primary: true, dpi: 192, name: 'D1' }],
@@ -306,5 +309,113 @@ describe('demonstration', () => {
     expect(parseInteractiveCommand('off')).toBe('off')
     expect(parseInteractiveCommand('status')).toBe('status')
     expect(parseInteractiveCommand('what')).toBe('invalid')
+  })
+})
+
+describe('review fixes: feedback is in before the agent moves on', () => {
+  it('holds a waiting action until the sketch has been turned into a message', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    let deliver!: () => void
+    const delivered = new Promise<void>(resolve => { deliver = resolve })
+    t.overlay.onSketch = () => delivered
+    t.helper.emit({ event: 'pause', reason: 'sketch' })
+    const action = t.run('computer', { action: 'left_click', coordinate: [100, 100] })
+    let settled = false
+    void action.then(() => { settled = true }, () => { settled = true })
+    // The helper sends the feedback first, then resumes.
+    t.helper.emit({ event: 'sketch', data: { note: '别点这个', strokes: [[1, 2, 3, 4]], nogo: [0] } })
+    t.helper.emit({ event: 'resume', reason: 'sketch' })
+    await new Promise(resolve => setTimeout(resolve, 450))
+    expect(settled).toBe(false)
+    expect(t.overlay.noGoZones).toHaveLength(1)
+    deliver()
+    const out = await action
+    expect(out.text).toContain('was NOT performed')
+    expect(out.text).toContain('you waited while the user gave you feedback on the screen')
+    expect(out.text).toContain('it follows as a user message')
+    expect(t.helper.calls.some(c => c.cmd === 'click')).toBe(false)
+  })
+})
+
+describe('review fixes: no-go zones as a boundary', () => {
+  it('follows the window the zone was drawn on', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.window_at = { ...WIN, hwnd: 77, exe: 'excel.exe', x: 0, y: 0, width: 1000, height: 800 }
+    await t.overlay.setNoGo([{ x: 100, y: 100, width: 100, height: 100 }])
+    await t.computer.bindNoGo()
+    expect(t.overlay.noGoZones[0]).toMatchObject({ hwnd: 77, dx: 100, dy: 100 })
+    // The window moved 500 px right: the zone goes with it.
+    t.helper.extra.windows = [{ ...WIN, hwnd: 77, exe: 'excel.exe', x: 500, y: 0, width: 1000, height: 800, minimized: false }]
+    t.helper.extra.window_at = { ...WIN, hwnd: 77, exe: 'excel.exe', x: 500, y: 0 }
+    await expect(t.run('computer', { action: 'left_click', coordinate: [325, 75] })).rejects.toThrow(/off-limits/)
+    expect(t.overlay.noGoZones[0]).toMatchObject({ x: 600, y: 100 })
+    expect(t.helper.calls.filter(c => c.cmd === 'nogo_show').at(-1)!.args.rects).toEqual([[600, 100, 100, 100]])
+  })
+
+  it('drops a zone whose window closed', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    await t.overlay.setNoGo([{ x: 0, y: 0, width: 2560, height: 1600, hwnd: 99, dx: 0, dy: 0 }])
+    t.helper.extra.windows = [WIN]
+    t.helper.extra.window_at = WIN
+    await t.run('computer', { action: 'left_click', coordinate: [10, 10] }).catch(() => undefined)
+    expect(t.overlay.noGoZones).toEqual([])
+  })
+
+  it('blocks keys when the focused control is in a zone, and the end of a drag', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    await t.overlay.setNoGo([{ x: 1000, y: 1000, width: 200, height: 100 }])
+    t.helper.extra.focused_value = { readable: true, value: '', role: 'Button', name: '删除', x: 1050, y: 1020, width: 60, height: 40 }
+    await expect(t.run('computer', { action: 'key', text: 'Return' })).rejects.toThrow(/off-limits/)
+    // A focused page spanning the zone is not "in" it.
+    t.helper.extra.focused_value = { readable: true, value: '', role: 'Document', name: '页', x: 0, y: 0, width: 2560, height: 1600 }
+    await expect(t.run('computer', { action: 'key', text: 'Return' })).resolves.toBeDefined()
+    t.helper.extra.focused_value = { readable: true, value: '', role: 'Edit', name: '标题', x: 10, y: 10, width: 60, height: 40 }
+    t.helper.extra.window_at = WIN
+    await expect(t.run('computer', { action: 'left_click_drag', start_coordinate: [10, 10], coordinate: [550, 525] })).rejects.toThrow(/off-limits/)
+    expect(t.helper.calls.some(c => c.cmd === 'drag')).toBe(false)
+  })
+})
+
+describe('review fixes: one OCR pass for many marks', () => {
+  const lines = [
+    { text: '优先级 P2', x: 100, y: 100, width: 200, height: 40, words: [] },
+    { text: '负责人 林夕 截止 周五', x: 100, y: 300, width: 600, height: 40, words: [
+      { text: '负责人', x: 100, y: 300, width: 120, height: 40 }, { text: '林夕', x: 240, y: 300, width: 80, height: 40 },
+      { text: '截止', x: 400, y: 300, width: 80, height: 40 }, { text: '周五', x: 500, y: 300, width: 80, height: 40 },
+    ] },
+  ]
+
+  it('hands lines and words to the mark they fall in', () => {
+    expect(ocrTextIn(lines, { x: 90, y: 90, width: 230, height: 60 })).toBe('优先级 P2')
+    expect(ocrTextIn(lines, { x: 380, y: 290, width: 220, height: 60 })).toBe('截止周五')
+    expect(ocrTextIn(lines, { x: 1000, y: 1000, width: 50, height: 50 })).toBe('')
+  })
+
+  it('reads three marks with a single OCR call', async () => {
+    const t = setup()
+    t.helper.extra.ocr = { language: 'zh', text: '', lines }
+    const view = await t.computer.sketchView([[100, 100, 300, 140], [400, 300, 580, 340], [1000, 1000, 1040, 1040]])
+    expect(t.helper.calls.filter(c => c.cmd === 'ocr')).toHaveLength(1)
+    expect(view.circles.map(c => c.text)).toEqual(['优先级 P2', '截止周五', ''])
+  })
+})
+
+describe('review fixes: the picked candidate is checked again', () => {
+  it('says so when the picked control is gone after the choice', async () => {
+    const t = setup()
+    t.helper.elements = [
+      { role: 'ListItem', name: '甲.docx', runtimeId: '1', x: 100, y: 100, width: 400, height: 40 },
+      { role: 'ListItem', name: '乙.docx', runtimeId: '2', x: 100, y: 160, width: 400, height: 40 },
+    ]
+    const pending = t.run('show_user', { text: '哪一份？', choices: ['甲.docx', '乙.docx'] })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    t.helper.elements = [{ role: 'ListItem', name: '乙.docx', runtimeId: '2', x: 100, y: 400, width: 400, height: 40 }]
+    t.helper.emit({ event: 'pick', data: { index: 1, label: '「乙.docx」', note: '' } })
+    t.helper.emit({ event: 'resume', reason: 'pick' })
+    expect((await pending).text).toContain('It has moved since it was circled')
   })
 })

@@ -566,10 +566,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   overlay.onSketch = (agent, sketch) => {
     const steer = (agent as unknown as { steer?: (message: unknown) => void }).steer
     if (typeof steer !== 'function') { log('sketch: this agent cannot take steering'); return }
-    void (async () => {
+    return (async () => {
       const vision = await supportsVision(agent as AgentLike, new AbortController().signal).catch(() => true)
-      const zones = Computer.noGoRects(sketch)
-      if (zones.length > 0) await overlay.setNoGo([...overlay.noGoZones, ...zones])
+      if ((sketch.noGo ?? []).length > 0) await computer.bindNoGo().catch(error => log(`no-go: ${String(error)}`))
       const content = await sketchContent({
         sketchView: (strokes, noGo) => computer.sketchView(strokes, noGo),
         saveImage: async shot => {
@@ -586,7 +585,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   overlay.onDemo = (agent, actions) => {
     const steer = (agent as unknown as { steer?: (message: unknown) => void }).steer
     if (typeof steer !== 'function') { log('demo: this agent cannot take steering'); return }
-    void (async () => {
+    return (async () => {
       const vision = await supportsVision(agent as AgentLike, new AbortController().signal).catch(() => true)
       const lines = await computer.userActionLines(actions)
       let image: unknown

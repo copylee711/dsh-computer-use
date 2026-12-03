@@ -785,7 +785,16 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           }
           const answer = await computer.overlay.pick(rects, rects.map(r => r.label), text, call.signal)
           await computer.drainUserActionNotes()
-          return { text: pickResult(answer, rects.map(r => r.label), choices, answer.ms) }
+          let check = ''
+          const picked = rects[answer.index]
+          if (picked && picked.label !== '') {
+            // The screen may have changed while the user chose: is the control still there?
+            const now = await computer.calloutRect({ target: choices[answer.index]! }, call.signal).catch(() => undefined)
+            const moved = now && (Math.abs(now.x + now.width / 2 - (picked.x + picked.width / 2)) > Math.max(24, picked.width / 2)
+              || Math.abs(now.y + now.height / 2 - (picked.y + picked.height / 2)) > Math.max(24, picked.height / 2))
+            check = !now ? ' It is no longer found on screen: take a screenshot before acting.' : moved ? ' It has moved since it was circled: take a screenshot before acting.' : ''
+          }
+          return { text: pickResult(answer, rects.map(r => r.label), choices, answer.ms) + check }
         }
         const rect = await computer.calloutRect(input, call.signal)
         const blocker = input.wait === true ? computer.overlay.handOffBlocker() : undefined

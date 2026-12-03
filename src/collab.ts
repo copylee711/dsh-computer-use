@@ -144,6 +144,62 @@ export async function sketchContent(host: SketchHost, sketch: Sketch, vision: bo
   return content
 }
 
+/**
+ * An area the user marked off-limits for the rest of the turn, in physical px.
+ * With `hwnd` it belongs to that window and follows it when the window moves.
+ */
+export interface NoGoZone {
+  x: number
+  y: number
+  width: number
+  height: number
+  hwnd?: number
+  /** Offset of the zone from the window's top-left when it was drawn. */
+  dx?: number
+  dy?: number
+}
+
+/** Physical rectangles of the strokes drawn with the no-go pen (a tap or thin line still covers an area). */
+export function noGoRects(sketch: { strokes: readonly (readonly number[])[]; noGo?: readonly number[] | undefined }): NoGoZone[] {
+  const rects: NoGoZone[] = []
+  for (const index of sketch.noGo ?? []) {
+    const flat = sketch.strokes[index]
+    if (!flat || flat.length < 2) continue
+    const b = strokeBounds(flat)
+    const padX = Math.max(0, (40 - b.width) / 2), padY = Math.max(0, (40 - b.height) / 2)
+    rects.push({ x: Math.round(b.x - padX), y: Math.round(b.y - padY), width: Math.round(b.width + 2 * padX), height: Math.round(b.height + 2 * padY) })
+  }
+  return rects
+}
+
+export function insideZone(point: { x: number; y: number }, zone: { x: number; y: number; width: number; height: number }): boolean {
+  return point.x >= zone.x && point.x < zone.x + zone.width && point.y >= zone.y && point.y < zone.y + zone.height
+}
+
+interface OcrBox { x: number; y: number; width: number; height: number; text: string }
+export interface OcrLine extends OcrBox { words?: OcrBox[] }
+
+const CJK = /[　-鿿＀-￯]/
+
+/**
+ * The text one OCR pass over a larger area found inside `rect`: whole lines
+ * whose box lies in it, and of the lines crossing its edge only the words
+ * whose centre is inside.
+ */
+export function ocrTextIn(lines: readonly OcrLine[], rect: { x: number; y: number; width: number; height: number }): string {
+  const out: string[] = []
+  const centre = (b: OcrBox) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 })
+  for (const line of lines) {
+    const whole = line.x >= rect.x && line.y >= rect.y && line.x + line.width <= rect.x + rect.width && line.y + line.height <= rect.y + rect.height
+    if (whole) { out.push(line.text); continue }
+    if (!insideZone({ x: centre(line).x, y: centre(line).y }, { x: rect.x - line.width, y: rect.y, width: rect.width + 2 * line.width, height: rect.height })) continue
+    const words = (line.words ?? []).filter(w => insideZone(centre(w), rect)).map(w => w.text)
+    if (words.length === 0) continue
+    out.push(words.join(words.some(w => CJK.test(w)) ? '' : ' '))
+  }
+  return out.join(' ').replace(/\s+/g, ' ').trim()
+}
+
 /** The steering message after the user demonstrated a step (an image block follows it when the model has vision). */
 export function demoMessage(actions: readonly string[], vision: boolean, size?: { width: number; height: number }): string {
   const lines = ['[Demonstration] The user paused you and showed you how to do this step themselves.']

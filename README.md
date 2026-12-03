@@ -1,15 +1,19 @@
-# dsh-computer-use
+<p align="center"><img src="assets/icon.svg" width="96" height="96" alt="dsh-computer-use 图标"></p>
 
-[![Awesome DSH Plugin](https://awesome-dsh-plugin.com/badge.svg)](https://awesome-dsh-plugin.com)
-[![npm](https://img.shields.io/npm/v/@copylee/dsh-computer-use)](https://www.npmjs.com/package/@copylee/dsh-computer-use)
+<h1 align="center">dsh-computer-use</h1>
+
+<p align="center">
+  <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin"></a>
+  <a href="https://www.npmjs.com/package/@copylee/dsh-computer-use"><img src="https://img.shields.io/npm/v/@copylee/dsh-computer-use" alt="npm"></a>
+</p>
 
 在 DeepSeek Harness 里交代一个任务，让模型用你已经安装的 Windows 应用完成它。它可以打开应用、读界面、点击和输入，也可以在操作后检查结果。你可以在屏幕上看着它做，随时暂停或接手。
 
 > **可以这样说**：「打开记事本，把下面三条待办写进去，保存到桌面，最后告诉我文件名。」
 
-![Computer Use 按控件名填写测试报名表，暂停后继续提交，进度卡片显示完成结果](assets/demo-form.gif)
+![顶部进度胶囊实时显示思考和步骤，光标滑行点击填写报销单，提交后展开思考与步骤并交还控制](assets/demo-bar.gif)
 
-*演示 1：按控件名填写表单，中途按 Esc 暂停，继续后提交并读出确认文字（右下角迷你进度卡片实时展示思考与操作时间线）。*
+*演示：模型填写一张报销单。顶部胶囊滚动显示思考（思考时图标冒出 … 气泡）和最近两步；光标沿缓动曲线滑到目标，点击时有涟漪动效；提交后自动等待页面、读出单号；点步骤即可展开完整思考与步骤，结束时交还电脑控制。画面由真实的 helper 渲染，镜头跟随鼠标。*
 
 ## 典型场景与核心特色
 

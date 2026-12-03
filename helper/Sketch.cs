@@ -28,6 +28,10 @@ namespace DshComputerUse
         static Rectangle sketchBounds;
         static readonly List<List<Point>> strokes = new List<List<Point>>();
         static List<Point> liveStroke;
+        /** Parallel to strokes: drawn with the no-go pen (an area the agent must not touch). */
+        static readonly List<bool> strokeNoGo = new List<bool>();
+        static bool noGoPen;
+        static readonly Color NoGoRed = Color.FromArgb(214, 64, 69);
         static bool pausedBySketch;
         static IntPtr beforeSketch = IntPtr.Zero;
         static InputBox sketchNote;
@@ -51,12 +55,12 @@ namespace DshComputerUse
         public static void PressFromHost(string action)
         {
             if (thread == null) return;
-            if (action != "resume" && action != "pause" && action != "sketch" && action != "expand") throw new Exception("overlay_press: unsupported action " + action);
+            if (action != "resume" && action != "pause" && action != "sketch" && action != "expand" && action != "demo") throw new Exception("overlay_press: unsupported action " + action);
             Ui(delegate { if (visible) Press(action); });
         }
 
         /** Draws sent strokes (screen px) into a captured bitmap whose top-left is `origin`, so the agent sees them. */
-        public static void PaintInk(Graphics g, List<List<Point>> ink, Point origin)
+        public static void PaintInk(Graphics g, List<List<Point>> ink, Point origin, HashSet<int> noGo)
         {
             if (ink.Count == 0 || ink[0].Count == 0) return;
             Rectangle area; float s;
@@ -66,9 +70,10 @@ namespace DshComputerUse
             for (int i = 0; i < ink.Count; i++)
             {
                 if (ink[i].Count == 0) continue;
-                DrawStroke(g, ink[i], origin, s, Accent, 4.5f * s);
+                bool red = noGo != null && noGo.Contains(i);
+                DrawStroke(g, ink[i], origin, s, red ? NoGoRed : Accent, 4.5f * s);
                 var first = ink[i][0];
-                NumberBadge(g, i + 1, new PointF(first.X - origin.X - 16f * s, first.Y - origin.Y - 16f * s), s);
+                NumberBadge(g, i + 1, new PointF(first.X - origin.X - 16f * s, first.Y - origin.Y - 16f * s), s, red ? NoGoRed : Accent);
             }
         }
 
@@ -80,7 +85,7 @@ namespace DshComputerUse
             if (input != null) CloseInput(false);
             beforeSketch = Native.GetForegroundWindow();
             if (!paused) { paused = true; pausedBySketch = true; HideMark(); RestoreSystemCursor(false); Program.EmitEvent("pause", "sketch"); }
-            strokes.Clear(); liveStroke = null; sketchHover = "";
+            strokes.Clear(); strokeNoGo.Clear(); noGoPen = false; liveStroke = null; sketchHover = "";
             sketchBounds = SystemInformation.VirtualScreen;
             Rectangle area; float s;
             Native.POINT cp; Native.GetCursorPos(out cp);
@@ -147,6 +152,7 @@ namespace DshComputerUse
             }
             liveStroke = new List<Point> { p };
             strokes.Add(liveStroke);
+            strokeNoGo.Add(noGoPen);
             sketchDirty = true;
         }
 
@@ -175,8 +181,9 @@ namespace DshComputerUse
 
         static void SketchAction(string act)
         {
-            if (act == "undo") { if (strokes.Count > 0) strokes.RemoveAt(strokes.Count - 1); liveStroke = null; sketchDirty = true; }
-            else if (act == "clear") { strokes.Clear(); liveStroke = null; sketchDirty = true; }
+            if (act == "undo") { if (strokes.Count > 0) { strokes.RemoveAt(strokes.Count - 1); strokeNoGo.RemoveAt(strokeNoGo.Count - 1); } liveStroke = null; sketchDirty = true; }
+            else if (act == "clear") { strokes.Clear(); strokeNoGo.Clear(); liveStroke = null; sketchDirty = true; }
+            else if (act == "nogo") { noGoPen = !noGoPen; sketchDirty = true; if (sketchNote != null) sketchNote.Box.Focus(); }
             else if (act == "cancel") CloseSketch(false);
             else if (act == "send") SendSketch(sketchNote != null ? sketchNote.Box.Text : "");
         }
@@ -195,6 +202,9 @@ namespace DshComputerUse
             var data = new Dictionary<string, object>();
             data["note"] = note;
             data["strokes"] = list;
+            var noGo = new List<object>();
+            for (int i = 0; i < strokeNoGo.Count; i++) if (strokeNoGo[i]) noGo.Add(i);
+            data["nogo"] = noGo;
             CloseSketch(true);
             Program.EmitDataEvent("sketch", data);
         }
@@ -211,7 +221,7 @@ namespace DshComputerUse
             if (note != null) note.Close();
             layer.Close();
             if (sketchBmp != null) { sketchBmp.Dispose(); sketchBmp = null; }
-            strokes.Clear(); liveStroke = null; sketchButtons.Clear();
+            strokes.Clear(); strokeNoGo.Clear(); liveStroke = null; sketchButtons.Clear();
             if (paused && (pausedBySketch || sent))
             {
                 paused = false; handoff = "";
@@ -246,11 +256,11 @@ namespace DshComputerUse
             }
         }
 
-        static void NumberBadge(Graphics g, int n, PointF c, float s)
+        static void NumberBadge(Graphics g, int n, PointF c, float s, Color ring)
         {
             float r = 11f * s;
             using (var b = new SolidBrush(Color.FromArgb(31, 30, 29))) g.FillEllipse(b, c.X - r, c.Y - r, 2 * r, 2 * r);
-            using (var p = new Pen(Accent, 2f * s)) g.DrawEllipse(p, c.X - r, c.Y - r, 2 * r, 2 * r);
+            using (var p = new Pen(ring, 2f * s)) g.DrawEllipse(p, c.X - r, c.Y - r, 2 * r, 2 * r);
             using (var f = new Font("Microsoft YaHei UI", 11f * s, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             using (var b = new SolidBrush(Color.White))
@@ -276,9 +286,10 @@ namespace DshComputerUse
                 }
                 for (int i = 0; i < strokes.Count; i++)
                 {
-                    DrawStroke(g, strokes[i], o, s, Accent, 4.5f * s);
+                    Color ink = strokeNoGo[i] ? NoGoRed : Accent;
+                    DrawStroke(g, strokes[i], o, s, ink, 4.5f * s);
                     var first = strokes[i][0];
-                    NumberBadge(g, i + 1, new PointF(first.X - o.X - 16f * s, first.Y - o.Y - 16f * s), s);
+                    NumberBadge(g, i + 1, new PointF(first.X - o.X - 16f * s, first.Y - o.Y - 16f * s), s, ink);
                 }
 
                 // The panel: hint, note field, undo / clear / cancel / send.
@@ -293,12 +304,13 @@ namespace DshComputerUse
                 using (var fb = new Font("Microsoft YaHei UI", 10.5f * s * 1.333f, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
-                    string[][] acts = { new[] { "send", "发送" }, new[] { "cancel", "取消" }, new[] { "clear", "清除" }, new[] { "undo", "撤销" } };
+                    string[][] acts = { new[] { "send", "发送" }, new[] { "cancel", "取消" }, new[] { "clear", "清除" }, new[] { "undo", "撤销" }, new[] { "nogo", "禁区笔" } };
                     float bx = panel.Right - 10f * s;
                     foreach (var a in acts)
                     {
                         bool primary = a[0] == "send";
-                        float bw = (primary ? 64f : 52f) * s, bh = 34f * s;
+                        bool toggle = a[0] == "nogo";
+                        float bw = (primary ? 64f : toggle ? 74f : 52f) * s, bh = 34f * s;
                         bx -= bw;
                         var r = new RectangleF(bx, cy - bh / 2f, bw, bh);
                         bool hover = sketchHover == a[0];
@@ -306,9 +318,11 @@ namespace DshComputerUse
                         using (var path = Rounded(r, bh / 2f))
                         {
                             if (primary) using (var b = new SolidBrush(hover ? AccentHi : Accent)) g.FillPath(b, path);
+                            else if (toggle && noGoPen) using (var b = new SolidBrush(NoGoRed)) g.FillPath(b, path);
+                            else if (toggle) using (var p = new Pen(Color.FromArgb(hover ? 255 : 180, NoGoRed), 1.5f * s)) g.DrawPath(p, path);
                             else if (hover && !disabled) using (var b = new SolidBrush(Color.FromArgb(36, 255, 255, 255))) g.FillPath(b, path);
                         }
-                        Color ink = primary ? Color.White : disabled ? Color.FromArgb(110, 244, 243, 241) : Color.FromArgb(232, 230, 226);
+                        Color ink = toggle ? (noGoPen ? Color.White : Color.FromArgb(240, 150, 150)) : primary ? Color.White : disabled ? Color.FromArgb(110, 244, 243, 241) : Color.FromArgb(232, 230, 226);
                         using (var b = new SolidBrush(ink)) g.DrawString(a[1], primary ? fb : f, b, r, fmt);
                         if (!disabled) sketchButtons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(new RectangleF(r.X + o.X, r.Y + o.Y, r.Width, r.Height)), a[0]));
                         bx -= 4f * s;
@@ -318,7 +332,9 @@ namespace DshComputerUse
                     sketchField = Rectangle.Round(new RectangleF(field.X + o.X, field.Y + o.Y, field.Width, field.Height));
 
                     // The hint above the panel.
-                    string hint = strokes.Count == 0
+                    string hint = noGoPen
+                        ? "禁区笔：圈出的区域 AI 本轮不会点击、输入或滚动 · 再点「禁区笔」换回普通笔"
+                        : strokes.Count == 0
                         ? "按住鼠标圈出要 AI 看的地方 · 右键撤销上一笔 · Esc 取消"
                         : "已圈 " + strokes.Count + " 处 · 备注里可以写「圈 1」「圈 2」 · Enter 发送";
                     using (var fs = new Font("Microsoft YaHei UI", 9.5f * s * 1.333f, FontStyle.Regular, GraphicsUnit.Pixel))

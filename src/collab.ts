@@ -12,6 +12,8 @@ export interface Sketch {
   note: string
   /** Each stroke as flat [x, y, x, y, ...] physical screen pixels. */
   strokes: number[][]
+  /** Indices of strokes drawn with the no-go pen: areas the agent must not touch this turn. */
+  noGo?: number[]
 }
 
 export interface SketchCircle {
@@ -41,7 +43,10 @@ export function parseSketch(data: Record<string, unknown> | undefined): Sketch |
     }
   }
   if (note === '' && strokes.length === 0) return undefined
-  return { note, strokes }
+  const noGo = Array.isArray(data.nogo)
+    ? [...new Set(data.nogo.map(Number).filter(i => Number.isInteger(i) && i >= 0 && i < strokes.length))]
+    : []
+  return noGo.length > 0 ? { note, strokes, noGo } : { note, strokes }
 }
 
 /** Physical bounding box of one flat stroke. */
@@ -59,20 +64,36 @@ export function strokeBounds(flat: readonly number[]): { x: number; y: number; w
 
 /** The card's one-line summary of what the user sent. */
 export function sketchStep(sketch: Sketch): string {
-  const what = sketch.strokes.length > 0 ? `你圈了 ${sketch.strokes.length} 处` : '你'
+  const zones = sketch.noGo?.length ?? 0
+  const marks = sketch.strokes.length - zones
+  const parts: string[] = []
+  if (marks > 0) parts.push(`圈了 ${marks} 处`)
+  if (zones > 0) parts.push(`划了 ${zones} 个禁区`)
+  const what = parts.length > 0 ? `你${parts.join('、')}` : '你'
   return sketch.note ? `${what}：${sketch.note}` : what
 }
 
 /** The steering message the agent reads (an image block follows it when the model has vision). */
 export function sketchMessage(sketch: Sketch, circles: readonly SketchCircle[], vision: boolean, size?: { width: number; height: number }): string {
   const lines: string[] = []
+  const noGo = new Set(sketch.noGo ?? [])
   if (circles.length > 0) {
-    lines.push(`[On-screen feedback] The user paused computer use and drew ${circles.length} orange numbered mark${circles.length > 1 ? 's' : ''} on the screen to show you something.`)
+    const zones = circles.filter((_, i) => noGo.has(i)).length
+    const marks = circles.length - zones
+    const parts: string[] = []
+    if (marks > 0) parts.push(`${marks} orange numbered mark${marks > 1 ? 's' : ''}`)
+    if (zones > 0) parts.push(`${zones} red no-go zone${zones > 1 ? 's' : ''}`)
+    lines.push(`[On-screen feedback] The user paused computer use and drew ${parts.join(' and ')} on the screen to show you something.`)
   } else {
     lines.push('[On-screen feedback] The user paused computer use to tell you something.')
   }
   lines.push(sketch.note ? `Their note: "${sketch.note}"` : 'They wrote no note: the marked area is what they want you to look at or act on next.')
   for (const [index, c] of circles.entries()) {
+    if (noGo.has(index)) {
+      const where = c.offscreen ? 'on another display' : `[${c.box.join(', ')}]`
+      lines.push(`- Mark ${index + 1} (red, NO-GO zone): ${where}${c.text ? `; text inside: "${c.text}"` : ''}. Do not click, type or scroll there for the rest of this turn (such actions are blocked).`)
+      continue
+    }
     const kind = c.dot ? 'tap at' : 'circle around'
     const where = c.offscreen
       ? 'on another display (switch_display to see it)'
@@ -93,7 +114,7 @@ export function sketchMessage(sketch: Sketch, circles: readonly SketchCircle[], 
 
 /** What building the steering message needs from the plugin. */
 export interface SketchHost {
-  sketchView(strokes: readonly (readonly number[])[]): Promise<{ shot: { data: Uint8Array; width: number; height: number }; circles: SketchCircle[] }>
+  sketchView(strokes: readonly (readonly number[])[], noGo?: readonly number[]): Promise<{ shot: { data: Uint8Array; width: number; height: number }; circles: SketchCircle[] }>
   /** Store the image; returns the attachment ref for an image block. */
   saveImage(shot: { data: Uint8Array; width: number; height: number }): Promise<unknown>
   log(message: string): void
@@ -110,7 +131,7 @@ export async function sketchContent(host: SketchHost, sketch: Sketch, vision: bo
   let size: { width: number; height: number } | undefined
   if (sketch.strokes.length > 0) {
     try {
-      const view = await host.sketchView(sketch.strokes)
+      const view = await host.sketchView(sketch.strokes, sketch.noGo)
       circles = view.circles
       size = { width: view.shot.width, height: view.shot.height }
       if (vision) image = await host.saveImage(view.shot)
@@ -121,4 +142,32 @@ export async function sketchContent(host: SketchHost, sketch: Sketch, vision: bo
   const content: unknown[] = [{ type: 'text', text: sketchMessage(sketch, circles, vision && image !== undefined, size) }]
   if (image !== undefined) content.push({ type: 'image', attachment: image })
   return content
+}
+
+/** The steering message after the user demonstrated a step (an image block follows it when the model has vision). */
+export function demoMessage(actions: readonly string[], vision: boolean, size?: { width: number; height: number }): string {
+  const lines = ['[Demonstration] The user paused you and showed you how to do this step themselves.']
+  if (actions.length > 0) {
+    lines.push('What they did, in order (screenshot coordinates; typed text itself is not recorded):')
+    lines.push(...actions)
+  } else {
+    lines.push('No clicks were recorded (they may have used only the keyboard): look at the screen to see what changed.')
+  }
+  lines.push(vision && size
+    ? `The attached ${size.width}x${size.height} screenshot shows the screen after their demonstration and is now your latest screenshot.`
+    : 'Take a screenshot to see the screen after their demonstration.')
+  lines.push('Continue the task the way they showed (do not undo it). If it is a routine worth repeating, offer to save it with app_skill save_macro.')
+  return lines.join('\n')
+}
+
+/** What the agent reads after the user answered a show_user choice. */
+export function pickResult(answer: { index: number; note: string }, labels: readonly string[], choices: readonly string[], ms: number): string {
+  const secs = `after ${Math.max(1, Math.round(ms / 1000))} s`
+  const note = answer.note ? ` and wrote: "${answer.note}"` : ''
+  if (answer.index >= 0 && answer.index < choices.length) {
+    const label = labels[answer.index] ? ` ${labels[answer.index]}` : ''
+    return `The user picked choice ${answer.index + 1}${label} (${choices[answer.index]}) ${secs}${note}. Go on with that one.`
+  }
+  if (answer.note) return `The user picked none of the choices ${secs}${note}. Follow what they wrote.`
+  return `The user dismissed the choice ${secs} (none fits). Ask in chat what they want instead of guessing.`
 }

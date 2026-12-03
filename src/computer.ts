@@ -64,6 +64,8 @@ export interface Settings {
   protectPasswords: boolean
   /** Guard coordinate clicks/drags when the foreground window moved/resized or is occluded since the last screenshot. */
   windowChangeGuard: boolean
+  /** The agent may pause and wait for the user to act on screen (show_user wait, pick). Off for remote control. */
+  handOff: boolean
   /** Explicitly enable the optional local Chromium CDP browser fast-lane (off by default unless enabled or cdpPort > 0). */
   cdpEnabled: boolean
   /** Optional local Chromium remote debugging port for CDP fast-lane (0 = default port 9222 when cdpEnabled is true). */
@@ -431,7 +433,7 @@ export class Computer {
   private async capture(
     rect: { x: number; y: number; width: number; height: number },
     out: Size,
-    options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number; ink?: readonly (readonly number[])[] } = {},
+    options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number; ink?: readonly (readonly number[])[]; inkNoGo?: readonly number[] } = {},
   ): Promise<Shot | undefined> {
     const { quality, ...rest } = options
     const result = await this.helper.call<{ data?: string; width: number; height: number; unchanged?: boolean }>('screenshot', {
@@ -705,8 +707,30 @@ export class Computer {
       throw new Error('Only the work tab’s page content can be operated in the window containing DeepSeek Harness.')
   }
 
+  /** Physical rectangles of the strokes the user drew with the no-go pen. */
+  static noGoRects(sketch: { strokes: readonly (readonly number[])[]; noGo?: readonly number[] | undefined }): Array<{ x: number; y: number; width: number; height: number }> {
+    const rects: Array<{ x: number; y: number; width: number; height: number }> = []
+    for (const index of sketch.noGo ?? []) {
+      const flat = sketch.strokes[index]
+      if (!flat || flat.length < 2) continue
+      const b = strokeBounds(flat)
+      // A tap or a thin line still marks an area around it.
+      const padX = Math.max(0, (40 - b.width) / 2), padY = Math.max(0, (40 - b.height) / 2)
+      rects.push({ x: Math.round(b.x - padX), y: Math.round(b.y - padY), width: Math.round(b.width + 2 * padX), height: Math.round(b.height + 2 * padY) })
+    }
+    return rects
+  }
+
+  /** Refuse input aimed inside an area the user marked off-limits this turn. */
+  private guardNoGo(point: Point): void {
+    const zones = this.overlay.noGoZones ?? []
+    if (zones.some(z => point.x >= z.x && point.x < z.x + z.width && point.y >= z.y && point.y < z.y + z.height))
+      throw new Error('Blocked: the user marked this area off-limits (a red "禁区" outline) for the rest of this turn. Do not click, type or scroll there; find another way or ask the user in chat.')
+  }
+
   private async checkPointer(call: CallContext, point: Point | undefined, verb: string): Promise<WindowInfo | undefined> {
     const target = point ?? await this.cursor()
+    this.guardNoGo(target)
     const hit = await this.windowAt(target)
     this.checkWebContent(await this.assertAllowed(call, hit, verb), target)
     if (point && this.settings().windowChangeGuard && this.lastShotWindow) {
@@ -1004,6 +1028,7 @@ export class Computer {
   }
 
   private async checkNamedPoint(call: CallContext, point: Point, window: WindowInfo, element: UiElement): Promise<WindowInfo> {
+    this.guardNoGo(point)
     this.checkWebContent(await this.checkNamed(call, window), point)
     const hit = await this.windowAt(point)
     if (!hit || hit.pid !== window.pid || hit.hwnd !== (element.windowHwnd ?? window.hwnd))
@@ -1147,6 +1172,12 @@ export class Computer {
   /** Format physical user takeover actions into concise screenshot-coordinate context for the model. */
   private async formatUserActions(actions: readonly UserActionEvent[]): Promise<string> {
     if (actions.length === 0) return ''
+    const lines = await this.userActionLines(actions)
+    return `\nRecent user actions during takeover (screenshot coordinates):\n${lines.join('\n')}\nRespect what the user just did and adapt your plan accordingly (do not undo or overwrite their changes).`
+  }
+
+  /** One numbered line per physical user action, in screenshot coordinates. */
+  async userActionLines(actions: readonly UserActionEvent[]): Promise<string[]> {
     const lines: string[] = []
     for (const [index, a] of actions.entries()) {
       const coord = a.x !== undefined && a.y !== undefined
@@ -1173,7 +1204,7 @@ export class Computer {
       }
       lines.push(`${index + 1}. ${desc}`)
     }
-    return `\nRecent user actions during takeover (screenshot coordinates):\n${lines.join('\n')}\nRespect what the user just did and adapt your plan accordingly (do not undo or overwrite their changes).`
+    return lines
   }
 
   /** Compare the focused field with what was just typed (ValuePattern only; rich editors report 'sent'). */
@@ -1376,6 +1407,7 @@ export class Computer {
       case 'left_mouse_down': case 'left_mouse_up': {
         const p = input.coordinate ? await this.point(input.coordinate) : undefined
         if (action === 'left_mouse_down') {
+          this.guardNoGo(p ?? await this.cursor())
           const window = await this.windowAt(p ?? await this.cursor())
           if (window && this.overlay.isRememberedWebWindow(window))
             throw new Error('Use a single drag action within the work page instead of holding the mouse button in this browser window.')
@@ -1605,12 +1637,12 @@ export class Computer {
    * the current display with the strokes painted in (it becomes the model's
    * latest view), each stroke's box in its coordinates, and the text inside.
    */
-  async sketchView(strokes: readonly (readonly number[])[]): Promise<{ shot: Shot; circles: SketchCircle[] }> {
+  async sketchView(strokes: readonly (readonly number[])[], noGo: readonly number[] = []): Promise<{ shot: Shot; circles: SketchCircle[] }> {
     await this.refreshDisplays()
     const display = await this.display()
     const budget = this.shotBudget('high')
     const size = screenshotSize(display, budget)
-    const shot = (await this.capture(display, size, { mark: true, slot: 'full', quality: budget.jpegQuality, ink: strokes }))!
+    const shot = (await this.capture(display, size, { mark: true, slot: 'full', quality: budget.jpegQuality, ink: strokes, ...(noGo.length > 0 ? { inkNoGo: noGo } : {}) }))!
     this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
     this.invalidateMarks()
     await this.remember()

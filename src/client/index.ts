@@ -90,6 +90,7 @@ interface Draft {
   restorePointer: boolean
   protectPasswords: boolean
   windowChangeGuard: boolean
+  handOff: boolean
   cdpEnabled: boolean
   cdpPort: string
 }
@@ -123,6 +124,7 @@ function draftFrom(value: unknown): Draft {
     restorePointer: s.restorePointer,
     protectPasswords: s.protectPasswords,
     windowChangeGuard: s.windowChangeGuard,
+    handOff: s.handOff !== false,
     cdpEnabled: s.cdpEnabled,
     cdpPort: String(s.cdpPort),
   }
@@ -172,6 +174,7 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     restorePointer: d.restorePointer,
     protectPasswords: d.protectPasswords,
     windowChangeGuard: d.windowChangeGuard,
+    handOff: d.handOff,
     cdpEnabled: d.cdpEnabled,
     cdpPort: Math.round(Number(d.cdpPort)),
   }
@@ -524,6 +527,13 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
         checked: draft.windowChangeGuard,
         disabled,
         onChange: value => edit('windowChangeGuard', value),
+      }),
+      h(ToggleRow, {
+        title: '需要你动手时暂停等待',
+        hint: 'AI 圈出密码框、列出候选项时暂停，等你在这台电脑上操作后点 ▶ 继续。用远程控制、无法亲自点击时请关闭：AI 只圈出位置，改在对话里问你。',
+        checked: draft.handOff,
+        disabled,
+        onChange: value => edit('handOff', value),
       }),
       h('div', { className: 'dshcu-divider' }),
       h('label', { style: S.label },

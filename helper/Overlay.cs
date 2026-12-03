@@ -864,6 +864,9 @@ namespace DshComputerUse
                 CloseInput(false);
                 CloseSketch(false);
                 CloseCallout();
+                ClosePick(false, -1, "");
+                EndDemo(false);
+                CloseNoGo();
                 handoff = "";
                 petFinished = false;
                 barMenu = false;
@@ -1468,8 +1471,11 @@ namespace DshComputerUse
             barMenu = false;
             if (action == "steps") action = "expand";
             if (action == "open_host") { Program.EmitEvent("open_host", "button"); RenderPill(); return; }
-            if (action == "sketch") { if (sketch == null) OpenSketch(); else CloseSketch(false); return; }
-            if (action == "stop") { CloseSketch(false); CloseCallout(); handoff = ""; paused = false; petWaiting = false; SkipWaitRequested = true; RestoreSystemCursor(false); Program.EmitEvent("stop", "button"); }
+            if (action == "sketch") { if (pick != null || demo) return; if (sketch == null) OpenSketch(); else CloseSketch(false); return; }
+            if (action == "demo") { if (pick != null) return; if (demo) EndDemo(true); else StartDemo(); return; }
+            if (action == "resume" && demo) { EndDemo(true); return; }
+            if (action == "resume" && pick != null) { ClosePick(true, -1, ""); return; }
+            if (action == "stop") { CloseSketch(false); CloseCallout(); ClosePick(false, -1, ""); EndDemo(false); CloseNoGo(); handoff = ""; paused = false; petWaiting = false; SkipWaitRequested = true; RestoreSystemCursor(false); Program.EmitEvent("stop", "button"); }
             else if (action == "skip_wait") { petWaiting = false; SkipWaitRequested = true; Program.EmitEvent("skip_wait", "button"); }
             else if (action == "pause") { paused = true; HideMark(); RestoreSystemCursor(false); Program.EmitEvent("pause", "user"); }
             else if (action == "resume")
@@ -1649,9 +1655,9 @@ namespace DshComputerUse
         {
             if (paused)
             {
-                main = sketch != null ? "正在圈画" : handoff.Length > 0 ? "等你操作" : "已暂停";
-                sub = sketch != null ? "Enter 发送，Esc 取消" : handoff.Length > 0 ? handoff + " · 完成后点继续" : "按 Esc 继续";
-                actions = new[] { "resume", "stop" }; captions = new[] { "继续", "停止控制" };
+                main = demo ? "正在示范" : pick != null ? "等你选择" : sketch != null ? "正在圈画" : handoff.Length > 0 ? "等你操作" : "已暂停";
+                sub = demo ? "你来做一遍，AI 看着学" : pick != null ? pickQuestion + " · 点一个圈" : sketch != null ? "Enter 发送，Esc 取消" : handoff.Length > 0 ? handoff + " · 完成后点继续" : "按 Esc 继续";
+                actions = new[] { "resume", "stop" }; captions = new[] { demo ? "完成示范" : pick != null ? "都不是" : "继续", "停止控制" };
                 return;
             }
             main = label;
@@ -1668,7 +1674,7 @@ namespace DshComputerUse
         {
             string main, sub; string[] actions, captions;
             Content(out main, out sub, out actions, out captions);
-            return main + "|" + sub + "|" + string.Join(",", actions) + "|" + pillAtBottom + "|" + Typing() + "|" + petWaiting + "|" + (sketch != null) + "|" + handoff;
+            return main + "|" + sub + "|" + string.Join(",", actions) + "|" + pillAtBottom + "|" + Typing() + "|" + petWaiting + "|" + (sketch != null) + "|" + handoff + "|" + demo + "|" + (pick != null);
         }
 
         static bool DarkTheme()
@@ -1884,6 +1890,11 @@ namespace DshComputerUse
                         g.FillPolygon(brush, new[] { new PointF(12.2f, 1.6f), new PointF(14.4f, 3.8f), new PointF(8.2f, 10f), new PointF(5.4f, 10.6f), new PointF(6f, 7.8f) });
                         g.DrawCurve(pen, new[] { new PointF(1.8f, 13.2f), new PointF(4.2f, 11.8f), new PointF(6.4f, 14f), new PointF(9f, 12.6f), new PointF(11.6f, 14.2f), new PointF(14.2f, 13f) }, 0.5f);
                         break;
+                    case "hand":
+                        // An arrow pointer with a click burst: "do it, I watch".
+                        g.FillPolygon(brush, new[] { new PointF(5f, 4.5f), new PointF(5f, 14.5f), new PointF(7.6f, 12f), new PointF(9.4f, 15.6f), new PointF(11f, 14.8f), new PointF(9.3f, 11.3f), new PointF(12.8f, 11.1f) });
+                        g.DrawLine(pen, 2.2f, 2.2f, 3.6f, 3.6f); g.DrawLine(pen, 6.2f, 0.8f, 6.2f, 2.6f); g.DrawLine(pen, 0.8f, 6.4f, 2.6f, 6.4f);
+                        break;
                     case "pencil":
                         g.DrawPolygon(pen, new[] { new PointF(10.5f, 2.5f), new PointF(13.5f, 5.5f), new PointF(6, 13), new PointF(3, 13), new PointF(3, 10) });
                         break;
@@ -2004,7 +2015,8 @@ namespace DshComputerUse
                 menuItems.Add(new[] { "skip_wait", "skip", "跳过等待", petWaiting ? "" : "等待时可用", petWaiting && !paused ? "1" : "0" });
                 menuItems.Add(new[] { "expand", "expand", petExpanded ? "收起思考与步骤" : "展开思考与步骤", "", "1" });
                 menuItems.Add(new[] { "input", "pencil", input != null ? "关闭输入框" : "输入新指令", "", "1" });
-                menuItems.Add(new[] { "sketch", "ink", sketch != null ? "结束圈画" : "圈画屏幕告诉 AI", "", "1" });
+                menuItems.Add(new[] { "sketch", "ink", sketch != null ? "结束圈画" : "圈画屏幕告诉 AI", "", pick != null || demo ? "0" : "1" });
+                menuItems.Add(new[] { "demo", "hand", demo ? "示范完了，交给 AI" : "示范给 AI 看", "", pick != null ? "0" : "1" });
                 menuItems.Add(new[] { "open_host", "window", "打开 DeepSeek Harness 窗口", "", "1" });
                 menuItems.Add(new[] { "-", "", "", "", "0" });
                 menuItems.Add(new[] { "stop", "stop", "停止控制并回到 DSH", "", "1" });
@@ -2155,6 +2167,8 @@ namespace DshComputerUse
                 string tickPrefix = "", tickText = "";
                 if (petFinished) { lead = "已交还电脑控制"; leadColor = BarInk; rest = " · 共 " + stepsTotal + " 步，用时 " + Elapsed(finishedAt - shownAt); }
                 else if (petExpanded) { rest = "第 " + stepsTotal + " 步 · " + Elapsed(now - shownAt); }
+                else if (paused && demo) { lead = "正在示范"; rest = " · 你来做一遍，AI 看着学 · 做完点 ▶ 完成"; }
+                else if (paused && pick != null) { lead = "等你选择"; rest = " · " + pickQuestion + " · 点一个圈"; }
                 else if (paused && sketch != null) { lead = "正在圈画"; rest = " · 圈出地方再写一句，Enter 发送"; }
                 else if (paused && handoff.Length > 0) { lead = "等你操作"; leadColor = BarOrange; rest = " · " + handoff + " · 完成后点 ▶ 继续"; }
                 else if (paused) { lead = input != null ? "正在输入新指令" : "已暂停"; rest = input != null ? " · Enter 发送，Esc 取消" : " · 按 Esc 或点 ▶ 继续"; }
@@ -2417,7 +2431,7 @@ namespace DshComputerUse
             if (act == "menu") return "更多操作";
             if (act == "sketch") return sketch != null ? "结束圈画" : "圈画屏幕告诉 AI";
             if (act == "skip_wait") return "跳过等待，立即继续";
-            if (act == "resume") return "继续操控 · Esc";
+            if (act == "resume") return demo ? "示范完了，交给 AI · Esc" : pick != null ? "都不是 · Esc" : "继续操控 · Esc";
             if (act == "expand") return "收起详情";
             if (act == "steps") return petExpanded ? "" : "展开思考与步骤";
             if (act == "close") return "关闭";
@@ -2882,6 +2896,7 @@ namespace DshComputerUse
 
         static bool IsOnOwnUi(int x, int y)
         {
+            if (pick != null) return true; // choosing on the pick layer is answering the agent
             if (sketch != null) return true; // drawing on the ink layer is talking to the agent, not using the desktop
             lock (RectLock)
             {

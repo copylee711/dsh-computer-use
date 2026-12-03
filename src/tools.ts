@@ -14,6 +14,7 @@ import type { UiElement } from './target.js'
 import type { ScreenshotDetail } from './coords.js'
 import { ACTIONS, Computer, UNCHANGED_TEXT, type ActionInput, type CallContext, type Shot, type WindowInfo } from './computer.js'
 import { CONTROL_STOPPED_MESSAGE } from './overlay.js'
+import { pickResult } from './collab.js'
 
 type ToolDefinition = ReturnType<typeof defineTool>
 
@@ -757,22 +758,41 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       region: { type: 'array', items: { type: 'number' }, description: 'Or [x1, y1, x2, y2] in screenshot pixels.' },
       coordinate: { ...coordinate, description: 'Or [x, y] in screenshot pixels.' },
       wait: { type: 'boolean', description: 'Wait for the user to press continue.' },
+      choices: { type: 'array', items: { type: 'string' }, description: 'Or 2-8 candidates to ring (names, "#12" or "x1,y1,x2,y2"); the user clicks one and you get which. text is the question.' },
     },
     output,
     timeoutMs: 30 * 60_000,
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
-      const input = args as { text?: string; target?: string; region?: number[]; coordinate?: number[]; wait?: boolean }
+      const input = args as { text?: string; target?: string; region?: number[]; coordinate?: number[]; wait?: boolean; choices?: unknown[] }
       const text = String(input.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)
       if (text === '') throw new Error('show_user needs text: what the user should look at or do.')
+      const choices = Array.isArray(input.choices) ? input.choices.map(c => String(c ?? '').trim()).filter(c => c !== '') : []
+      if (Array.isArray(input.choices) && (choices.length < 2 || choices.length > 8)) throw new Error('choices needs 2 to 8 candidates.')
       return computer.lease.withLease(call.session, call.signal, async () => {
         await computer.overlay.begin(call.agent, `圈给你看：${text}`)
+        if (choices.length > 0) {
+          const rects: Array<{ x: number; y: number; width: number; height: number; label: string }> = []
+          for (const choice of choices) {
+            const nums = /^\s*-?\d+(\.\d+)?\s*(,\s*-?\d+(\.\d+)?\s*){3}$/.test(choice) ? choice.split(',').map(Number) : undefined
+            const rect = await computer.calloutRect(nums ? { region: nums } : { target: choice }, call.signal)
+            rects.push({ ...rect, label: nums ? '' : rect.label })
+          }
+          const blocker = computer.overlay.handOffBlocker()
+          if (blocker) {
+            const list = choices.map((c, i) => `${i + 1}. ${c}`).join('; ')
+            return { text: `${blocker} Offer these options there: ${list}.` }
+          }
+          const answer = await computer.overlay.pick(rects, rects.map(r => r.label), text, call.signal)
+          await computer.drainUserActionNotes()
+          return { text: pickResult(answer, rects.map(r => r.label), choices, answer.ms) }
+        }
         const rect = await computer.calloutRect(input, call.signal)
-        const wait = input.wait === true && computer.overlay.canHandOff()
+        const blocker = input.wait === true ? computer.overlay.handOffBlocker() : undefined
+        const wait = input.wait === true && blocker === undefined
         await computer.helper.call('callout', { x: rect.x, y: rect.y, width: rect.width, height: rect.height, text, holdMs: wait ? 0 : 8000 })
         if (!wait) {
-          const why = input.wait === true ? ' The progress card is hidden, so the user cannot continue you from the screen: ask them in chat instead.' : ''
-          return { text: `Circled ${rect.label} for the user with the note "${text}" (shown for 8 s).${why}` }
+          return { text: `Circled ${rect.label} for the user with the note "${text}" (shown for 8 s).${blocker ? ` ${blocker}` : ''}` }
         }
         let ms: number
         try {

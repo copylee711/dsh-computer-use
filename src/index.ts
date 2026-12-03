@@ -21,7 +21,7 @@ import { MacroStore } from './macros.js'
 import { NativeHelper } from './native/native-helper.js'
 import { OverlayController, type CancellableAgent, type HostWindowMode, type PetCardSize, type StreamFrame } from './overlay.js'
 import { promptText } from './prompt.js'
-import { sketchContent } from './collab.js'
+import { demoMessage, sketchContent } from './collab.js'
 import { SkillStore } from './skills.js'
 import { resolveConfig } from './settings.js'
 import { isOperating, lowestEffort, retryMalformed } from './effort.js'
@@ -54,6 +54,15 @@ export function parseCuCommand(rawInput: string): 'on' | 'off' | 'toggle' | 'sta
   if (token === 'reset' || token === 'default') return 'reset'
   if (token === 'stop' || token === 'cancel' || token === 'abort') return 'stop'
   if (token === 'revoke' || token === 'ungrant') return 'revoke'
+  return 'invalid'
+}
+
+/** Parse `/interactive [on|off|status]` (no argument turns it on). */
+export function parseInteractiveCommand(rawInput: string): 'on' | 'off' | 'status' | 'invalid' {
+  const token = (rawInput.trim().split(/ +/)[0] ?? '').toLowerCase()
+  if (token === '' || token === 'on' || token === 'enable' || token === 'start') return 'on'
+  if (token === 'off' || token === 'disable' || token === 'stop') return 'off'
+  if (token === 'status') return 'status'
   return 'invalid'
 }
 
@@ -100,6 +109,7 @@ export interface Config {
   restorePointer?: boolean
   protectPasswords?: boolean
   windowChangeGuard?: boolean
+  handOff?: boolean
   cdpEnabled?: boolean
   cdpPort?: number
 }
@@ -242,6 +252,10 @@ export const Config: z<Config> = z.object({
   windowChangeGuard: z.boolean().default(true).volatile().i18n({
     'zh-CN': { $description: '窗口位移或被新弹窗遮挡时阻止盲点坐标并提示模型先重新看屏' },
     'en-US': { $description: 'Guard coordinate clicks when the foreground window moved/resized or is occluded since the last screenshot' },
+  }),
+  handOff: z.boolean().default(true).volatile().i18n({
+    'zh-CN': { $description: '允许 AI 暂停等你在屏幕上操作：圈出密码框等你输入、标出候选项等你点选，你点 ▶ 继续后它再接着做。用远程控制、不在电脑前时关闭：AI 只圈出位置提示，改在对话里问你' },
+    'en-US': { $description: 'Let the agent pause and wait for you to act on screen (circle a password field for you to fill, mark options for you to pick) until you press continue. Turn off when you drive DSH remotely and cannot click on this screen: the agent then only points and asks in chat' },
   }),
   cdpEnabled: z.boolean().default(false).volatile().i18n({
     'zh-CN': { $description: '启用可选本机 Chromium CDP 浏览器快车道（仅连接 127.0.0.1 调试端口且严格按当前标签标题匹配，匹配失败自动回退 UIA/OCR）' },
@@ -390,6 +404,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Per-session on/off toggle: hide schemas with tools.restrict({ deny }), block
   // stale history calls with tools.guard(), and skip the system-prompt guide when off.
   const sessionGate = new SessionGate(undefined, log)
+  /** Sessions in collaboration mode (/interactive): the prompt asks for on-screen confirmation. */
+  const interactiveSessions = new Set<string>()
   const agentsRegistry = (): AgentRegistryLike | undefined => (ctx as unknown as { get(name: string): unknown }).get('agents') as AgentRegistryLike | undefined
   const restricted = new Map<AgentLike, () => void>()
   const isSessionEnabled = (agent: AgentLike): boolean => {
@@ -552,8 +568,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (typeof steer !== 'function') { log('sketch: this agent cannot take steering'); return }
     void (async () => {
       const vision = await supportsVision(agent as AgentLike, new AbortController().signal).catch(() => true)
+      const zones = Computer.noGoRects(sketch)
+      if (zones.length > 0) await overlay.setNoGo([...overlay.noGoZones, ...zones])
       const content = await sketchContent({
-        sketchView: strokes => computer.sketchView(strokes),
+        sketchView: (strokes, noGo) => computer.sketchView(strokes, noGo),
         saveImage: async shot => {
           const ref = await attachments().saveImage({ data: shot.data, mediaType: 'image/jpeg', name: 'sketch.jpg' })
           screenshots.record(String(ref.attachmentId))
@@ -563,6 +581,31 @@ export function apply(ctx: Context, config: Config = {}): void {
       }, sketch, vision)
       steer.call(agent, Object.freeze({ id: randomUUID(), role: 'user', content, source: { kind: 'user' } }))
     })().catch(error => log(`sketch: ${String(error)}`))
+  }
+
+  overlay.onDemo = (agent, actions) => {
+    const steer = (agent as unknown as { steer?: (message: unknown) => void }).steer
+    if (typeof steer !== 'function') { log('demo: this agent cannot take steering'); return }
+    void (async () => {
+      const vision = await supportsVision(agent as AgentLike, new AbortController().signal).catch(() => true)
+      const lines = await computer.userActionLines(actions)
+      let image: unknown
+      let size: { width: number; height: number } | undefined
+      if (vision) {
+        try {
+          const shot = await computer.screenshot()
+          size = { width: shot.width, height: shot.height }
+          const ref = await attachments().saveImage({ data: shot.data, mediaType: 'image/jpeg', name: 'demo.jpg' })
+          screenshots.record(String(ref.attachmentId))
+          image = ref
+        } catch (error) {
+          log(`demo: screenshot failed, sending the steps only: ${String(error)}`)
+        }
+      }
+      const content: unknown[] = [{ type: 'text', text: demoMessage(lines, image !== undefined, size) }]
+      if (image !== undefined) content.push({ type: 'image', attachment: image })
+      steer.call(agent, Object.freeze({ id: randomUUID(), role: 'user', content, source: { kind: 'user' } }))
+    })().catch(error => log(`demo: ${String(error)}`))
   }
 
   // Hide the overlay when the controlling agent stops running.
@@ -691,6 +734,31 @@ export function apply(ctx: Context, config: Config = {}): void {
         return { kind: 'success', text: `当前会话已${nextEnabled ? '开启' : '关闭'}电脑控制（立即生效，子代理将自动继承）。` }
       },
     }), 'computer-use: /cu command')
+    cmdCtx.effect(() => commands.register({
+      name: 'interactive',
+      description: '协作模式：AI 拿不准时在屏幕上圈出候选让你点选，你也可以圈画、划禁区或示范：/interactive [on|off|status]',
+      handler: invocation => {
+        const agent = invocation.agent
+        const sessionId = agent?.session?.id ?? agent?.session?.header?.id
+        const action = parseInteractiveCommand(invocation.rawInput ?? '')
+        if (action === 'invalid') return { kind: 'error', text: '用法：/interactive [on | off | status]' }
+        if (!sessionId) return { kind: 'error', text: '无法识别当前会话 ID。' }
+        if (action === 'status') {
+          return { kind: 'success', text: `协作模式：${interactiveSessions.has(sessionId) ? '已开启' : '未开启'}。` }
+        }
+        if (action === 'off') {
+          interactiveSessions.delete(sessionId)
+          return { kind: 'success', text: '已关闭协作模式（电脑控制保持原状，可用 /cu off 关闭）。' }
+        }
+        interactiveSessions.add(sessionId)
+        if (settings().sessionMode !== 'always') {
+          sessionGate.set(sessionId, true)
+          syncAllAgents()
+        }
+        const remote = settings().handOff === false ? '\n注意：设置里关闭了「需要你动手时暂停等待」，AI 会改为在聊天里问你。' : ''
+        return { kind: 'success', text: `已开启协作模式，本会话的电脑控制也已打开：\n- AI 拿不准选哪个时，会在屏幕上圈出候选，你点一个就行；\n- 不可撤销的步骤会先圈出来等你确认；\n- 你随时可以在进度条上圈画、用「禁区笔」划出不许碰的区域，或在 ⋯ 里选「示范给 AI 看」。${remote}` }
+      },
+    }), 'computer-use: /interactive command')
   })
 
   ctx.inject(['systemPrompt'], (promptCtx: Context) => {
@@ -706,7 +774,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         } else if (!s.defaultSessionEnabled) {
           return ''
         }
-        return promptText(s.accessMode, { hasOfficePlugin: hasOfficePlugin() })
+        const sessionId = agent ? (agent as { session?: { id?: string } }).session?.id : undefined
+        return promptText(s.accessMode, { hasOfficePlugin: hasOfficePlugin(), handOff: s.handOff !== false, interactive: sessionId !== undefined && interactiveSessions.has(sessionId) })
       },
     }), 'computer-use: prompt')
   })

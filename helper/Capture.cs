@@ -265,7 +265,10 @@ namespace DshComputerUse
                         for (int i = 0; i + 1 < nums.Count; i += 2) pts.Add(new Point(nums[i], nums[i + 1]));
                         ink.Add(pts);
                     }
-                    using (var gi = Graphics.FromImage(bmp)) Overlay.PaintInk(gi, ink, new Point(x, y));
+                    var noGo = new HashSet<int>();
+                    if (r.ContainsKey("inkNoGo") && r["inkNoGo"] is System.Collections.IEnumerable)
+                        foreach (var v in (System.Collections.IEnumerable)r["inkNoGo"]) noGo.Add(Convert.ToInt32(v));
+                    using (var gi = Graphics.FromImage(bmp)) Overlay.PaintInk(gi, ink, new Point(x, y), noGo);
                 }
                 // compare: report "unchanged" instead of an identical image; mark: remember for next time.
                 bool compare = Args.Bool(r, "compare", false), mark = Args.Bool(r, "mark", false) || compare;

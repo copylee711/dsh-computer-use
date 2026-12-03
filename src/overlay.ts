@@ -35,6 +35,7 @@ export interface UserActionEvent {
 }
 
 const MAX_USER_ACTIONS = 20
+const MAX_DEMO_ACTIONS = 60
 
 function parseUserAction(raw: Record<string, unknown>): UserActionEvent | undefined {
   const kind = raw.kind
@@ -109,6 +110,8 @@ export interface OverlaySettings {
   petSize: PetCardSize
   cardOpacity: number
   userIdleMs: number
+  /** false: never block waiting for the user on screen (they may be away or on remote control). */
+  handOff?: boolean | undefined
 }
 
 interface WindowRow { hwnd: number; pid: number; exe: string; title: string; minimized: boolean; maximized?: boolean; foreground?: boolean; x: number; y: number; width: number; height: number }
@@ -186,6 +189,14 @@ export class OverlayController {
   onMessage: ((agent: CancellableAgent, text: string) => void) | undefined
   /** Marks the user drew on the ink layer (with their note). */
   onSketch: ((agent: CancellableAgent, sketch: Sketch) => void) | undefined
+  /** The user finished demonstrating a step: their actions, in order. */
+  onDemo: ((agent: CancellableAgent, actions: UserActionEvent[]) => void) | undefined
+  /** Areas (physical px) the user marked off-limits for the rest of this turn. */
+  noGoZones: Array<{ x: number; y: number; width: number; height: number }> = []
+  /** Recording of a demonstration in progress (undefined when none). */
+  private demoActions: UserActionEvent[] | undefined
+  /** The user's answer to the last pick layer. */
+  private lastPick: { index: number; label: string; note: string } | undefined
   /** Called when control starts (before the first action), e.g. to remember the window layout. */
   onStart: (() => Promise<void>) | undefined
   onRelease: (() => Promise<void>) | undefined
@@ -221,6 +232,27 @@ export class OverlayController {
         this.lastUserKey = parsed.kind
         this.recordUserAction(parsed)
         this.step(userActionCardSummary(parsed))
+      }
+      else if (event.event === 'pick') {
+        const d = event.data ?? {}
+        const index = Number.isInteger(Number(d.index)) ? Number(d.index) : -1
+        this.lastPick = { index, label: typeof d.label === 'string' ? d.label : '', note: typeof d.note === 'string' ? d.note.trim().slice(0, 500) : '' }
+        this.step(index >= 0 ? `你选了 ${index + 1}${this.lastPick.label ? ` ${this.lastPick.label}` : ''}` : this.lastPick.note ? `你：${this.lastPick.note}` : '你选了「都不是」')
+      }
+      else if (event.event === 'demo_start') {
+        this.userActions = []
+        this.demoActions = []
+        this.step('你开始示范')
+      }
+      else if (event.event === 'demo_done') {
+        const agent = this.agent
+        // Clicks are described on a worker thread in the helper: let the last one land.
+        setTimeout(() => {
+          const actions = this.demoActions ?? []
+          this.demoActions = undefined
+          this.step(`你示范了 ${actions.length} 步`)
+          if (agent) this.onDemo?.(agent, actions)
+        }, 400)
       }
       else if (event.event === 'sketch') {
         const agent = this.agent
@@ -311,7 +343,9 @@ export class OverlayController {
   }
 
   private recordUserAction(action: UserActionEvent): void {
-    const prev = this.userActions.at(-1)
+    const buffer = this.demoActions ?? this.userActions
+    const limit = this.demoActions ? MAX_DEMO_ACTIONS : MAX_USER_ACTIONS
+    const prev = buffer.at(-1)
     // Coalesce consecutive typing bursts in the same window/control into one clean entry.
     if (action.kind === 'type' && prev?.kind === 'type' && prev.exe === action.exe && prev.role === action.role && prev.name === action.name && action.at - prev.at < 8000) {
       prev.keys = (prev.keys ?? 1) + (action.keys ?? 1)
@@ -322,11 +356,11 @@ export class OverlayController {
     if (action.kind === 'double_click' && prev?.kind === 'click' && prev.button === 'left' && action.at - prev.at <= 700
       && prev.x !== undefined && action.x !== undefined && Math.abs(prev.x - action.x) <= 8
       && prev.y !== undefined && action.y !== undefined && Math.abs(prev.y - action.y) <= 8) {
-      this.userActions[this.userActions.length - 1] = action
+      buffer[buffer.length - 1] = action
       return
     }
-    this.userActions.push(action)
-    if (this.userActions.length > MAX_USER_ACTIONS) this.userActions.shift()
+    buffer.push(action)
+    if (buffer.length > limit) buffer.shift()
   }
 
   /** Whether the user has performed physical mouse/keyboard actions not yet reported to the model. */
@@ -378,10 +412,48 @@ export class OverlayController {
     return true
   }
 
+  /** Why the agent cannot wait for the user on screen right now (undefined: it can). */
+  handOffBlocker(): string | undefined {
+    const s = this.settings()
+    if (s.handOff === false) return 'Waiting for the user on screen is turned off in settings (they may be away or using remote control): ask them in chat instead.'
+    if (!this.visible || !(s.overlay || s.hostWindow === 'pet')) return 'The progress card is hidden, so the user cannot continue you from the screen: ask them in chat instead.'
+    return undefined
+  }
+
   /** Whether the user can see the card or border right now (so a hand-off can show and be continued). */
   canHandOff(): boolean {
-    const s = this.settings()
-    return this.visible && (s.overlay || s.hostWindow === 'pet')
+    return this.handOffBlocker() === undefined
+  }
+
+  /**
+   * Ring candidates (physical px) and wait until the user clicks one, writes a
+   * note instead, or dismisses it (index -1). Computer use stays paused meanwhile.
+   */
+  async pick(rects: ReadonlyArray<{ x: number; y: number; width: number; height: number }>, labels: readonly string[], text: string, signal: AbortSignal): Promise<{ index: number; label: string; note: string; ms: number }> {
+    const started = Date.now()
+    this.lastPick = undefined
+    this.paused = true
+    try {
+      await this.helper.call('pick_show', { rects: rects.map(r => [r.x, r.y, r.width, r.height]), labels, text: text.slice(0, 60) })
+      await this.yieldToUser(signal, false)
+    } catch (error) {
+      await this.helper.call('pick_clear', {}).catch(() => {})
+      if (this.paused) {
+        this.paused = false
+        await this.helper.call('overlay_pause', { paused: false }).catch(() => {})
+      }
+      throw error
+    }
+    const answer = this.lastPick ?? { index: -1, label: '', note: '' }
+    this.lastPick = undefined
+    return { ...answer, ms: Date.now() - started }
+  }
+
+  /** Outline the user's no-go zones on screen and keep them for the action guard (until this turn ends). */
+  async setNoGo(zones: ReadonlyArray<{ x: number; y: number; width: number; height: number }>): Promise<void> {
+    this.noGoZones = zones.map(z => ({ ...z }))
+    if (this.noGoZones.length === 0) await this.helper.call('nogo_clear', {}).catch(() => {})
+    else await this.helper.call('nogo_show', { rects: this.noGoZones.map(z => [z.x, z.y, z.width, z.height]) }).catch(() => {})
   }
 
   /**
@@ -599,6 +671,11 @@ export class OverlayController {
     this.cancelReplyHandoff()
     this.agent = undefined
     this.paused = false
+    this.demoActions = undefined
+    if (this.noGoZones.length > 0) {
+      this.noGoZones = []
+      void this.helper.call('nogo_clear', {}).catch(() => {})
+    }
     if (this.waitSkippers.size > 0) {
       this.waitSkippers.clear()
       void this.helper.call('overlay_waiting', { waiting: false }).catch(() => {})

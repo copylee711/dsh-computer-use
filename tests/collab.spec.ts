@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { AccessControl } from '../src/access.js'
-import { parseSketch, sketchContent, sketchMessage, sketchStep, strokeBounds } from '../src/collab.js'
+import { demoMessage, parseSketch, pickResult, sketchContent, sketchMessage, sketchStep, strokeBounds } from '../src/collab.js'
+import { parseInteractiveCommand } from '../src/index.js'
+import { promptText } from '../src/prompt.js'
 import { Computer, type Settings } from '../src/computer.js'
 import type { HelperEvent, HelperLike } from '../src/helper-client.js'
 import { OverlayController } from '../src/overlay.js'
@@ -8,8 +10,8 @@ import { createTools } from '../src/tools.js'
 
 const SETTINGS: Settings = {
   accessMode: 'allow-all', defaultSessionEnabled: false, blockedApps: [], overlay: true, overlayLabel: 'DeepSeek Harness', hostWindow: 'keep', cardOpacity: 80,
-  maxLongEdge: 1280, maxPixels: 1_150_000, jpegQuality: 80, autoScreenshot: true, autoScreenshotDetail: 'standard', settleMs: 0, pauseOnUserInput: true, userIdleMs: 50, typingMode: 'paste', quickSteps: false, nativeHelper: true,
-}
+  maxLongEdge: 1280, maxPixels: 1_150_000, jpegQuality: 80, autoScreenshot: true, autoScreenshotDetail: 'standard', settleMs: 0, pauseOnUserInput: true, userIdleMs: 50, typingMode: 'paste', quickSteps: false, nativeHelper: true, handOff: true,
+} as Settings
 const WIN = { hwnd: 11, exe: 'msedge.exe', title: 'Login', pid: 1, className: 'Chrome_WidgetWin_1', path: '', x: 0, y: 0, width: 2560, height: 1600, minimized: false, maximized: true }
 
 class FakeHelper implements HelperLike {
@@ -151,5 +153,158 @@ describe('show_user circles things for the user', () => {
     const t = setup()
     await expect(t.run('show_user', { coordinate: [1, 1] })).rejects.toThrow(/text/)
     await expect(t.run('show_user', { text: 'x' })).rejects.toThrow(/target, region or coordinate/)
+  })
+})
+
+describe('no-go zones', () => {
+  it('parses the no-go strokes, names them on the card and in the message', () => {
+    const sketch = parseSketch({ note: '', strokes: [[1, 2, 3, 4], [5, 6, 7, 8]], nogo: [1, 7, 'x'] })!
+    expect(sketch.noGo).toEqual([1])
+    expect(sketchStep(sketch)).toBe('你圈了 1 处、划了 1 个禁区')
+    const text = sketchMessage(sketch, [
+      { box: [1, 2, 3, 4], dot: false, offscreen: false, text: '' },
+      { box: [10, 20, 30, 40], dot: false, offscreen: false, text: '删除' },
+    ], false)
+    expect(text).toContain('Mark 2 (red, NO-GO zone): [10, 20, 30, 40]; text inside: "删除"')
+    expect(parseSketch({ note: 'x', strokes: [[1, 2]] })).toEqual({ note: 'x', strokes: [[1, 2]] })
+  })
+
+  it('turns no-go strokes into rectangles (a tap still covers an area)', () => {
+    expect(Computer.noGoRects({ strokes: [[0, 0, 100, 0, 100, 80], [500, 500]], noGo: [0, 1] })).toEqual([
+      { x: 0, y: 0, width: 100, height: 80 },
+      { x: 480, y: 480, width: 40, height: 40 },
+    ])
+  })
+
+  it('blocks input aimed inside a zone and clears the zones when the turn ends', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    await t.overlay.setNoGo([{ x: 0, y: 0, width: 2560, height: 1600 }])
+    expect(t.helper.calls.some(c => c.cmd === 'nogo_show')).toBe(true)
+    await expect(t.run('computer', { action: 'left_click', coordinate: [10, 10] })).rejects.toThrow(/off-limits/)
+    await expect(t.run('computer', { action: 'scroll', coordinate: [10, 10], scroll_direction: 'down' })).rejects.toThrow(/off-limits/)
+    await t.overlay.end(t.agent as never)
+    expect(t.overlay.noGoZones).toEqual([])
+    expect(t.helper.calls.some(c => c.cmd === 'nogo_clear')).toBe(true)
+  })
+
+  it('paints no-go strokes red in the sketch screenshot', async () => {
+    const t = setup()
+    await t.computer.sketchView([[1, 2, 3, 4]], [0])
+    expect(t.helper.calls.find(c => c.cmd === 'screenshot')!.args.inkNoGo).toEqual([0])
+  })
+})
+
+describe('show_user choices: the user clicks the one they mean', () => {
+  const files = [
+    { role: 'ListItem', name: '报告-初稿.docx', runtimeId: '1', x: 100, y: 100, width: 400, height: 40 },
+    { role: 'ListItem', name: '报告-终稿.docx', runtimeId: '2', x: 100, y: 160, width: 400, height: 40 },
+  ]
+
+  it('rings each candidate and returns the pick', async () => {
+    const t = setup()
+    t.helper.elements = files
+    const pending = t.run('show_user', { text: '是哪一份？', choices: ['报告-初稿.docx', '报告-终稿.docx'] })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    const show = t.helper.calls.find(c => c.cmd === 'pick_show')!
+    expect(show.args.rects).toEqual([[100, 100, 400, 40], [100, 160, 400, 40]])
+    expect(show.args.text).toBe('是哪一份？')
+    expect(t.overlay.paused).toBe(true)
+    t.helper.emit({ event: 'pick', data: { index: 1, label: '「报告-终稿.docx」', note: '' } })
+    t.helper.emit({ event: 'resume', reason: 'pick' })
+    const out = await pending
+    expect(out.text).toContain('picked choice 2 「报告-终稿.docx」 (报告-终稿.docx)')
+  })
+
+  it('passes on a note written instead of a pick', async () => {
+    const t = setup()
+    t.helper.elements = files
+    const pending = t.run('show_user', { text: '是哪一份？', choices: ['报告-初稿.docx', '0,0,10,10'] })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    t.helper.emit({ event: 'pick', data: { index: -1, label: '', note: '都不是，用桌面上那份' } })
+    t.helper.emit({ event: 'resume', reason: 'pick' })
+    expect((await pending).text).toContain('picked none of the choices')
+  })
+
+  it('needs 2 to 8 candidates', async () => {
+    const t = setup()
+    await expect(t.run('show_user', { text: '哪个', choices: ['a'] })).rejects.toThrow(/2 to 8/)
+  })
+})
+
+describe('the hand-off switch (remote control)', () => {
+  function offSetup() {
+    const helper = new FakeHelper()
+    const settings = { ...SETTINGS, handOff: false }
+    const overlay = new OverlayController(helper, () => settings, () => {})
+    const computer = new Computer(helper, new AccessControl(), overlay, () => settings)
+    const agent = { cancel: () => {} }
+    const tools = createTools({
+      computer,
+      saveImage: async shot => ({ attachmentId: 'att-1', mediaType: 'image/jpeg', bytes: 4, width: shot.width, height: shot.height }) as never,
+      context: async () => ({ session: 's1', agent, signal: new AbortController().signal, vision: true }),
+    })
+    const run = (name: string, args: unknown) => tools.find(t => t.name === name)!.execute(args, {} as never) as Promise<{ text: string }>
+    return { helper, run }
+  }
+
+  it('circles without waiting and tells the agent to ask in chat', async () => {
+    const t = offSetup()
+    const out = await t.run('show_user', { coordinate: [640, 400], text: '请输入密码', wait: true })
+    expect(out.text).toContain('turned off in settings')
+    expect(t.helper.calls.some(c => c.cmd === 'overlay_handoff')).toBe(false)
+    expect(t.helper.calls.find(c => c.cmd === 'callout')!.args.holdMs).toBe(8000)
+  })
+
+  it('offers the choices in chat instead of the pick layer', async () => {
+    const t = offSetup()
+    t.helper.elements = [{ role: 'Button', name: '甲', runtimeId: '1', x: 1, y: 1, width: 10, height: 10 }, { role: 'Button', name: '乙', runtimeId: '2', x: 30, y: 1, width: 10, height: 10 }]
+    const out = await t.run('show_user', { text: '哪个', choices: ['甲', '乙'] })
+    expect(out.text).toContain('Offer these options there: 1. 甲; 2. 乙.')
+    expect(t.helper.calls.some(c => c.cmd === 'pick_show')).toBe(false)
+  })
+
+  it('switches the prompt guidance', () => {
+    expect(promptText('allow-all', { handOff: false })).toContain('Waiting for the user on screen is turned off')
+    expect(promptText('allow-all')).not.toContain('Waiting for the user on screen is turned off')
+    expect(promptText('allow-all', { interactive: true })).toContain('Collaboration mode is on')
+  })
+})
+
+describe('demonstration', () => {
+  it('records the user actions between start and done and hands them to onDemo', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    const got: unknown[][] = []
+    t.overlay.onDemo = (_agent, actions) => got.push(actions)
+    t.helper.emit({ event: 'user_action', data: { kind: 'click', button: 'left', x: 5, y: 5 } })
+    t.helper.emit({ event: 'demo_start', reason: 'button' })
+    t.helper.emit({ event: 'pause', reason: 'demo' })
+    t.helper.emit({ event: 'user_action', data: { kind: 'click', button: 'left', x: 400, y: 300, role: 'Button', name: '新建' } })
+    t.helper.emit({ event: 'user_action', data: { kind: 'type', keys: 6, role: 'Edit', name: '标题' } })
+    t.helper.emit({ event: 'demo_done', reason: 'button' })
+    t.helper.emit({ event: 'resume', reason: 'demo' })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(got).toHaveLength(1)
+    expect(got[0]!.map(a => (a as { name?: string }).name)).toEqual(['新建', '标题'])
+    expect(t.overlay.hasUserActions()).toBe(false)
+    const lines = await t.computer.userActionLines(got[0] as never)
+    expect(lines[0]).toMatch(/^1\. Left-clicked Button "新建" at \(\d+, \d+\)/)
+  })
+
+  it('words the demonstration and pick results for the agent', () => {
+    const text = demoMessage(['1. Left-clicked Button "新建"'], true, { width: 1280, height: 800 })
+    expect(text).toContain('[Demonstration]')
+    expect(text).toContain('1280x800 screenshot')
+    expect(text).toContain('app_skill save_macro')
+    expect(demoMessage([], false)).toContain('No clicks were recorded')
+    expect(pickResult({ index: -1, note: '' }, [], ['a', 'b'], 3000)).toContain('dismissed the choice after 3 s')
+  })
+
+  it('parses /interactive', () => {
+    expect(parseInteractiveCommand('')).toBe('on')
+    expect(parseInteractiveCommand('off')).toBe('off')
+    expect(parseInteractiveCommand('status')).toBe('status')
+    expect(parseInteractiveCommand('what')).toBe('invalid')
   })
 })

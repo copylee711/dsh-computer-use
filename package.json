@@ -1,7 +1,7 @@
 {
   "name": "@copylee/dsh-computer-use",
-  "version": "0.18.0",
-  "description": "DeepSeek Harness Computer Use 插件（Windows）：让 AI 看屏幕、点鼠标、敲键盘操控电脑；控制时屏幕泛起橙色光晕并显示“DeepSeek Harness 正在操控你的电脑”，按 Esc 暂停 / 继续；可以在屏幕上圈画告诉 AI 怎么做，AI 也会圈出需要你本人完成的步骤。",
+  "version": "0.19.0",
+  "description": "DeepSeek Harness Computer Use 插件（Windows）：让 AI 看屏幕、点鼠标、敲键盘操控电脑；控制时屏幕泛起橙色光晕并显示“DeepSeek Harness 正在操控你的电脑”，按 Esc 暂停 / 继续；可以在屏幕上圈画告诉 AI 怎么做，AI 也会圈出需要你本人完成的步骤、让你点选候选；还能划禁区、示范给 AI 看。",
   "icon": "assets/icon.svg",
   "type": "module",
   "author": "copylee",

@@ -253,6 +253,20 @@ namespace DshComputerUse
             string via;
             using (var bmp = Grab(x, y, w, h, out via))
             {
+                // ink: strokes the person drew ([[x, y, x, y, ...], ...] in screen px), painted in so the agent sees them.
+                if (r.ContainsKey("ink") && r["ink"] is System.Collections.IEnumerable)
+                {
+                    var ink = new List<List<Point>>();
+                    foreach (var st in (System.Collections.IEnumerable)r["ink"])
+                    {
+                        var pts = new List<Point>();
+                        var nums = new List<int>();
+                        if (st is System.Collections.IEnumerable) foreach (var v in (System.Collections.IEnumerable)st) nums.Add(Convert.ToInt32(v));
+                        for (int i = 0; i + 1 < nums.Count; i += 2) pts.Add(new Point(nums[i], nums[i + 1]));
+                        ink.Add(pts);
+                    }
+                    using (var gi = Graphics.FromImage(bmp)) Overlay.PaintInk(gi, ink, new Point(x, y));
+                }
                 // compare: report "unchanged" instead of an identical image; mark: remember for next time.
                 bool compare = Args.Bool(r, "compare", false), mark = Args.Bool(r, "mark", false) || compare;
                 if (mark)

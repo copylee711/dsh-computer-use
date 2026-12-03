@@ -21,6 +21,7 @@ import { MacroStore } from './macros.js'
 import { NativeHelper } from './native/native-helper.js'
 import { OverlayController, type CancellableAgent, type HostWindowMode, type PetCardSize, type StreamFrame } from './overlay.js'
 import { promptText } from './prompt.js'
+import { sketchContent } from './collab.js'
 import { SkillStore } from './skills.js'
 import { resolveConfig } from './settings.js'
 import { isOperating, lowestEffort, retryMalformed } from './effort.js'
@@ -543,6 +544,25 @@ export function apply(ctx: Context, config: Config = {}): void {
     const steer = (agent as unknown as { steer?: (message: unknown) => void }).steer
     if (typeof steer !== 'function') { log('progress card: this agent cannot take steering'); return }
     steer.call(agent, Object.freeze({ id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }))
+  }
+
+  // Marks the user drew on the screen: a screenshot with them painted in, plus their note, steer the agent.
+  overlay.onSketch = (agent, sketch) => {
+    const steer = (agent as unknown as { steer?: (message: unknown) => void }).steer
+    if (typeof steer !== 'function') { log('sketch: this agent cannot take steering'); return }
+    void (async () => {
+      const vision = await supportsVision(agent as AgentLike, new AbortController().signal).catch(() => true)
+      const content = await sketchContent({
+        sketchView: strokes => computer.sketchView(strokes),
+        saveImage: async shot => {
+          const ref = await attachments().saveImage({ data: shot.data, mediaType: 'image/jpeg', name: 'sketch.jpg' })
+          screenshots.record(String(ref.attachmentId))
+          return ref
+        },
+        log,
+      }, sketch, vision)
+      steer.call(agent, Object.freeze({ id: randomUUID(), role: 'user', content, source: { kind: 'user' } }))
+    })().catch(error => log(`sketch: ${String(error)}`))
   }
 
   // Hide the overlay when the controlling agent stops running.

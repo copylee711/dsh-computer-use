@@ -749,6 +749,47 @@ export function createTools(host: ToolHost): ToolDefinition[] {
   }))
 
   tools.push(defineTool({
+    name: 'show_user',
+    description: 'Circle something on the user\'s screen with a short note: a password or code only they may enter, a choice that is theirs, a CAPTCHA, or the item you mean. wait: true pauses until they press continue and returns a fresh screenshot; prefer it to stopping and asking in chat.',
+    parameters: {
+      text: { type: 'string', required: true, description: 'Short note in the user\'s language, e.g. "请在这里输入密码，输完点继续".' },
+      target: { type: 'string', description: 'Control to circle: visible name or "#12".' },
+      region: { type: 'array', items: { type: 'number' }, description: 'Or [x1, y1, x2, y2] in screenshot pixels.' },
+      coordinate: { ...coordinate, description: 'Or [x, y] in screenshot pixels.' },
+      wait: { type: 'boolean', description: 'Wait for the user to press continue.' },
+    },
+    output,
+    timeoutMs: 30 * 60_000,
+    async execute(args, exec): Promise<Value> {
+      const call = await host.context(exec)
+      const input = args as { text?: string; target?: string; region?: number[]; coordinate?: number[]; wait?: boolean }
+      const text = String(input.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)
+      if (text === '') throw new Error('show_user needs text: what the user should look at or do.')
+      return computer.lease.withLease(call.session, call.signal, async () => {
+        await computer.overlay.begin(call.agent, `圈给你看：${text}`)
+        const rect = await computer.calloutRect(input, call.signal)
+        const wait = input.wait === true && computer.overlay.canHandOff()
+        await computer.helper.call('callout', { x: rect.x, y: rect.y, width: rect.width, height: rect.height, text, holdMs: wait ? 0 : 8000 })
+        if (!wait) {
+          const why = input.wait === true ? ' The progress card is hidden, so the user cannot continue you from the screen: ask them in chat instead.' : ''
+          return { text: `Circled ${rect.label} for the user with the note "${text}" (shown for 8 s).${why}` }
+        }
+        let ms: number
+        try {
+          ms = await computer.overlay.handOff(text, call.signal)
+        } finally {
+          await computer.helper.call('callout_clear', {}).catch(() => {})
+        }
+        const notes = await computer.drainUserActionNotes()
+        const result = `The user pressed continue after ${Math.max(1, Math.round(ms / 1000))} s.${notes} Check the screen before going on.`
+        if (!call.vision) return { text: result }
+        return withShot(host, result, await computer.screenshot(), call)
+      })
+    },
+    presentCall: args => card(`圈给你看 · ${String((args as { text?: unknown }).text ?? '').slice(0, 40)}`),
+  }))
+
+  tools.push(defineTool({
     name: 'switch_display',
     description: 'List displays or switch which display screenshots and coordinates refer to (multi-monitor setups).',
     parameters: {

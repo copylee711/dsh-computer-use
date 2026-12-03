@@ -232,6 +232,11 @@ namespace DshComputerUse
                 case "ui_point_click": return Uia.ClickAtPoint(r);
                 case "overlay_show": Overlay.ExcludeFromCapture = Args.Bool(r, "excludeFromCapture", true); Overlay.Show(r); return null;
                 case "overlay_pause": Overlay.SetPaused(Args.Bool(r, "paused", false)); return null;
+                case "overlay_handoff": Overlay.SetHandoff(Args.Str(r, "text", "")); return null;
+                case "callout": Overlay.Callout(Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0), Args.Str(r, "text", ""), Args.Int(r, "holdMs", 0)); return null;
+                case "callout_clear": Overlay.ClearCallout(); return null;
+                case "sketch_open": Overlay.OpenSketchFromHost(); return null;
+                case "overlay_press": Overlay.PressFromHost(Args.Str(r, "action", "")); return null;
                 case "overlay_waiting": Overlay.SetWaiting(Args.Bool(r, "waiting", false)); return null;
                 case "overlay_phase": Overlay.SetPhase(Args.Str(r, "phase", "")); return null;
                 case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));

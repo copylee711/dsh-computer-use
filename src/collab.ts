@@ -1,0 +1,124 @@
+/**
+ * Collaboration on the screen itself:
+ * - sketch: the user circles things on an ink layer and adds a note; the agent
+ *   gets a screenshot with the strokes painted in, each stroke's box in that
+ *   screenshot's coordinates, and the text inside it.
+ * - show_user: the agent circles something for the user with a short note and,
+ *   if the step is the user's (a password, a choice, a CAPTCHA), waits for them.
+ */
+
+/** What the helper sends when the user presses 发送 on the ink layer. */
+export interface Sketch {
+  note: string
+  /** Each stroke as flat [x, y, x, y, ...] physical screen pixels. */
+  strokes: number[][]
+}
+
+export interface SketchCircle {
+  /** [x1, y1, x2, y2] in the attached screenshot's pixels. */
+  box: [number, number, number, number]
+  /** A single tap rather than a drawn shape. */
+  dot: boolean
+  /** Not on the display the screenshot shows. */
+  offscreen: boolean
+  /** Text read inside the box (UIA-free: Windows OCR), when any. */
+  text: string
+}
+
+const MAX_STROKES = 12
+const MAX_POINTS = 4000
+
+export function parseSketch(data: Record<string, unknown> | undefined): Sketch | undefined {
+  if (!data) return undefined
+  const note = typeof data.note === 'string' ? data.note.trim().slice(0, 2000) : ''
+  const strokes: number[][] = []
+  if (Array.isArray(data.strokes)) {
+    for (const raw of data.strokes.slice(0, MAX_STROKES)) {
+      if (!Array.isArray(raw)) continue
+      const flat = raw.slice(0, MAX_POINTS * 2).map(Number)
+      if (flat.length < 2 || flat.some(n => !Number.isFinite(n))) continue
+      strokes.push(flat.length % 2 === 0 ? flat : flat.slice(0, -1))
+    }
+  }
+  if (note === '' && strokes.length === 0) return undefined
+  return { note, strokes }
+}
+
+/** Physical bounding box of one flat stroke. */
+export function strokeBounds(flat: readonly number[]): { x: number; y: number; width: number; height: number } {
+  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    const x = flat[i]!, y = flat[i + 1]!
+    if (x < x1) x1 = x
+    if (y < y1) y1 = y
+    if (x > x2) x2 = x
+    if (y > y2) y2 = y
+  }
+  return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
+}
+
+/** The card's one-line summary of what the user sent. */
+export function sketchStep(sketch: Sketch): string {
+  const what = sketch.strokes.length > 0 ? `你圈了 ${sketch.strokes.length} 处` : '你'
+  return sketch.note ? `${what}：${sketch.note}` : what
+}
+
+/** The steering message the agent reads (an image block follows it when the model has vision). */
+export function sketchMessage(sketch: Sketch, circles: readonly SketchCircle[], vision: boolean, size?: { width: number; height: number }): string {
+  const lines: string[] = []
+  if (circles.length > 0) {
+    lines.push(`[On-screen feedback] The user paused computer use and drew ${circles.length} orange numbered mark${circles.length > 1 ? 's' : ''} on the screen to show you something.`)
+  } else {
+    lines.push('[On-screen feedback] The user paused computer use to tell you something.')
+  }
+  lines.push(sketch.note ? `Their note: "${sketch.note}"` : 'They wrote no note: the marked area is what they want you to look at or act on next.')
+  for (const [index, c] of circles.entries()) {
+    const kind = c.dot ? 'tap at' : 'circle around'
+    const where = c.offscreen
+      ? 'on another display (switch_display to see it)'
+      : c.dot
+        ? `[${Math.round((c.box[0] + c.box[2]) / 2)}, ${Math.round((c.box[1] + c.box[3]) / 2)}]`
+        : `[${c.box.join(', ')}]`
+    const text = c.text ? `; text inside: "${c.text}"` : ''
+    lines.push(`- Mark ${index + 1}: ${kind} ${where}${text}`)
+  }
+  if (circles.length > 0) {
+    lines.push(vision && size
+      ? `The attached ${size.width}x${size.height} screenshot (with their marks painted in) is now your latest screenshot: its pixel coordinates are valid for your next actions. Marks are not on the real screen.`
+      : 'Coordinates are pixels of your screenshot space; take a screenshot before clicking if you need to see the area.')
+  }
+  lines.push('Follow this before continuing your plan; if it is unclear, ask in chat.')
+  return lines.join('\n')
+}
+
+/** What building the steering message needs from the plugin. */
+export interface SketchHost {
+  sketchView(strokes: readonly (readonly number[])[]): Promise<{ shot: { data: Uint8Array; width: number; height: number }; circles: SketchCircle[] }>
+  /** Store the image; returns the attachment ref for an image block. */
+  saveImage(shot: { data: Uint8Array; width: number; height: number }): Promise<unknown>
+  log(message: string): void
+}
+
+/**
+ * The content blocks of the user message a sketch becomes: the text (always,
+ * even if the screenshot fails, so the note is never lost) and, for vision
+ * models, the screenshot with the marks painted in.
+ */
+export async function sketchContent(host: SketchHost, sketch: Sketch, vision: boolean): Promise<unknown[]> {
+  let circles: SketchCircle[] = []
+  let image: unknown
+  let size: { width: number; height: number } | undefined
+  if (sketch.strokes.length > 0) {
+    try {
+      const view = await host.sketchView(sketch.strokes)
+      circles = view.circles
+      size = { width: view.shot.width, height: view.shot.height }
+      if (vision) image = await host.saveImage(view.shot)
+    } catch (error) {
+      host.log(`sketch: screenshot failed, sending the note only: ${String(error)}`)
+    }
+  }
+  const content: unknown[] = [{ type: 'text', text: sketchMessage(sketch, circles, vision && image !== undefined, size) }]
+  if (image !== undefined) content.push({ type: 'image', attachment: image })
+  return content
+}

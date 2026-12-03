@@ -113,4 +113,5 @@ describe('tool schema size baseline', () => {
   })
 })
 // 13,057 at 0.16.1; raise deliberately, with a reason, never just to make this pass.
-const BUDGET = 13_800
+// 14_300 since show_user (the agent circling things for the user) joined the tool list.
+const BUDGET = 14_300

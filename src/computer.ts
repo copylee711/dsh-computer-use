@@ -13,6 +13,7 @@ import { DesktopLease } from './lease.js'
 import { matchTarget, parseTarget, type UiElement } from './target.js'
 import { splitBlocks, typingPieces } from './text.js'
 import { UiDiffTracker } from './ui-diff.js'
+import { strokeBounds, type SketchCircle } from './collab.js'
 import { CONTROL_STOPPED_MESSAGE, type CancellableAgent, type HostWindowMode, type OverlayController, type PetCardSize, type UserActionEvent, type WaitHandle } from './overlay.js'
 
 export type AutoScreenshotDetail = 'standard' | 'compact'
@@ -430,7 +431,7 @@ export class Computer {
   private async capture(
     rect: { x: number; y: number; width: number; height: number },
     out: Size,
-    options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number } = {},
+    options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number; ink?: readonly (readonly number[])[] } = {},
   ): Promise<Shot | undefined> {
     const { quality, ...rest } = options
     const result = await this.helper.call<{ data?: string; width: number; height: number; unchanged?: boolean }>('screenshot', {
@@ -1402,7 +1403,7 @@ export class Computer {
           // Click the field first: that is what gives it the keyboard.
           const { point, label, named } = await this.aim(input, call)
           if (s.protectPasswords && named?.element.password) {
-            throw new Error(`Refused to type into password field "${named.element.name || 'password'}". Ask the user to enter the password themselves.`)
+            throw new Error(`Refused to type into password field "${named.element.name || 'password'}". Circle the field for the user with show_user (wait: true) so they type it themselves, then continue.`)
           }
           let p = point
           const focused = named && await this.semanticAction(call, named, 'focus')
@@ -1419,7 +1420,7 @@ export class Computer {
         if (s.protectPasswords) {
           const pwd = await this.helper.call<{ password?: boolean; name?: string } | null>('password_focus', {}, 1500).catch(() => null)
           if (pwd?.password) {
-            throw new Error(`Refused to type into a password input${pwd.name ? ` ("${pwd.name.slice(0, 40)}")` : ''}. Ask the user to enter the password themselves.`)
+            throw new Error(`Refused to type into a password input${pwd.name ? ` ("${pwd.name.slice(0, 40)}")` : ''}. Circle the field for the user with show_user (wait: true) so they type it themselves, then continue.`)
           }
         }
         if (input.replace === true) {
@@ -1453,7 +1454,7 @@ export class Computer {
           throw new Error(`Control "${element.name}" has no UIA runtimeId for ui_action "${op}". Use coordinate or left_click instead.`)
         }
         if (op === 'set_value' && this.settings().protectPasswords && element.password) {
-          throw new Error(`Refused to set value on password field "${element.name.slice(0, 40)}". Ask the user to enter the password themselves.`)
+          throw new Error(`Refused to set value on password field "${element.name.slice(0, 40)}". Circle the field for the user with show_user (wait: true) so they type it themselves, then continue.`)
         }
         const desiredChecked = input.checked !== false
         const desiredValue = input.value ?? input.text ?? ''
@@ -1595,5 +1596,66 @@ export class Computer {
     const a = await this.toModel({ x: win.x, y: win.y })
     const b = await this.toModel({ x: win.x + win.width, y: win.y + win.height })
     return `(${a.x}, ${a.y})-(${b.x}, ${b.y})${a.offscreen && b.offscreen ? ' other display' : ''}`
+  }
+
+  // ------------------------------------------------------- collaboration
+
+  /**
+   * The user's marks as the model should see them: a fresh full screenshot of
+   * the current display with the strokes painted in (it becomes the model's
+   * latest view), each stroke's box in its coordinates, and the text inside.
+   */
+  async sketchView(strokes: readonly (readonly number[])[]): Promise<{ shot: Shot; circles: SketchCircle[] }> {
+    await this.refreshDisplays()
+    const display = await this.display()
+    const budget = this.shotBudget('high')
+    const size = screenshotSize(display, budget)
+    const shot = (await this.capture(display, size, { mark: true, slot: 'full', quality: budget.jpegQuality, ink: strokes }))!
+    this.lastShot = { displayKey: displayKey(display), size: { width: shot.width, height: shot.height } }
+    this.invalidateMarks()
+    await this.remember()
+    const circles: SketchCircle[] = []
+    for (const flat of strokes) {
+      const b = strokeBounds(flat)
+      const dot = b.width < 12 && b.height < 12
+      const center = { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+      const a = toScreenshot({ x: b.x, y: b.y }, display, shot)
+      const z = toScreenshot({ x: b.x + b.width, y: b.y + b.height }, display, shot)
+      let text = ''
+      if (contains(display, center)) {
+        // A dot points at something: read a little around it. A circle: read what it encloses.
+        const pad = dot ? Math.round(60 * display.dpi / 96) : 4
+        const rect = { x: Math.round(b.x - pad), y: Math.round(b.y - pad), width: Math.round(b.width + 2 * pad), height: Math.round(b.height + 2 * pad) }
+        if (rect.width >= 8 && rect.height >= 8) {
+          const ocr = await this.helper.call<{ text?: string }>('ocr', rect, 8000).catch(() => undefined)
+          text = (ocr?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)
+        }
+      }
+      circles.push({ box: [a.x, a.y, z.x, z.y], dot, offscreen: !contains(display, center), text })
+    }
+    return { shot, circles }
+  }
+
+  /**
+   * The physical rectangle `show_user` should circle: a named control, a
+   * screenshot region, or a spot around a coordinate.
+   */
+  async calloutRect(input: { target?: string; region?: number[]; coordinate?: number[] }, signal: AbortSignal): Promise<{ x: number; y: number; width: number; height: number; label: string }> {
+    const display = await this.display()
+    if (typeof input.target === 'string' && input.target.trim() !== '') {
+      const found = await this.locate(input.target, signal)
+      const e = found.element
+      return { x: e.x, y: e.y, width: e.width, height: e.height, label: e.password ? '密码框' : e.name ? `「${e.name.slice(0, 16)}」` : input.target }
+    }
+    if (Array.isArray(input.region)) {
+      const r = regionToPhysical(input.region, display, this.coordSize(display))
+      return { ...r, label: '圈出的区域' }
+    }
+    if (Array.isArray(input.coordinate)) {
+      const p = await this.point(input.coordinate)
+      const half = Math.round(36 * display.dpi / 96)
+      return { x: p.x - half, y: p.y - Math.round(half * 0.6), width: half * 2, height: Math.round(half * 1.2), label: '这里' }
+    }
+    throw new Error('show_user needs target, region or coordinate: what to circle for the user.')
   }
 }

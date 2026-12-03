@@ -9,6 +9,7 @@
 import { isHostWindow } from './access.js'
 import { isBrowser, isHarnessAddress, readBrowserTab } from './browser-host.js'
 import type { HelperLike } from './helper-client.js'
+import { parseSketch, sketchStep, type Sketch } from './collab.js'
 
 export interface CancellableAgent {
   cancel(cause: { kind: 'user' }): void
@@ -183,6 +184,8 @@ export class OverlayController {
   private replyTimer: NodeJS.Timeout | undefined
   /** An instruction the user typed into the progress card. */
   onMessage: ((agent: CancellableAgent, text: string) => void) | undefined
+  /** Marks the user drew on the ink layer (with their note). */
+  onSketch: ((agent: CancellableAgent, sketch: Sketch) => void) | undefined
   /** Called when control starts (before the first action), e.g. to remember the window layout. */
   onStart: (() => Promise<void>) | undefined
   onRelease: (() => Promise<void>) | undefined
@@ -218,6 +221,13 @@ export class OverlayController {
         this.lastUserKey = parsed.kind
         this.recordUserAction(parsed)
         this.step(userActionCardSummary(parsed))
+      }
+      else if (event.event === 'sketch') {
+        const agent = this.agent
+        const sketch = parseSketch(event.data)
+        if (!agent || !sketch) return
+        this.step(sketchStep(sketch))
+        this.onSketch?.(agent, sketch)
       }
       else if (event.event === 'message' && event.reason) {
         const agent = this.agent
@@ -366,6 +376,32 @@ export class OverlayController {
       throw new Error(CONTROL_STOPPED_MESSAGE)
     }
     return true
+  }
+
+  /** Whether the user can see the card or border right now (so a hand-off can show and be continued). */
+  canHandOff(): boolean {
+    const s = this.settings()
+    return this.visible && (s.overlay || s.hostWindow === 'pet')
+  }
+
+  /**
+   * Hand a step to the user: the card says what to do and computer use stays
+   * paused until they press continue (or stop). Returns how long they took.
+   */
+  async handOff(text: string, signal: AbortSignal): Promise<number> {
+    const started = Date.now()
+    this.paused = true
+    await this.helper.call('overlay_handoff', { text: text.slice(0, 80) }).catch(() => {})
+    try {
+      await this.yieldToUser(signal, false)
+    } catch (error) {
+      if (this.paused) {
+        this.paused = false
+        await this.helper.call('overlay_pause', { paused: false }).catch(() => {})
+      }
+      throw error
+    }
+    return Date.now() - started
   }
 
   /** Called before every action: shows the overlay once and updates its status line. */

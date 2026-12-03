@@ -7,9 +7,10 @@
  * explicit decision fall back to `defaultEnabled` (off by default).
  */
 import { readFileSync } from 'node:fs'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { sweepTempFiles, writeFileAtomic } from './atomic-file.js'
 
 interface Entry {
   enabled: boolean
@@ -166,6 +167,7 @@ export class SessionGate {
   }
 
   private loadSync(file: string): void {
+    void sweepTempFiles(file)
     try {
       const raw = JSON.parse(readFileSync(file, 'utf8')) as { sessions?: Record<string, unknown> }
       const map = raw?.sessions
@@ -192,9 +194,7 @@ export class SessionGate {
     const snapshot = Object.fromEntries(this.entries)
     this.saving = this.saving.then(async () => {
       await mkdir(dirname(file), { recursive: true })
-      const tmp = `${file}.${process.pid}.tmp`
-      await writeFile(tmp, JSON.stringify({ version: 1, sessions: snapshot }))
-      await rename(tmp, file)
+      await writeFileAtomic(file, JSON.stringify({ version: 1, sessions: snapshot }))
     }).catch(error => this.log(`session toggle save: ${String(error)}`))
   }
 }

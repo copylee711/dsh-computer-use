@@ -1,11 +1,11 @@
 import { createHmac, randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { connect, type Socket } from 'node:net'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { MessageConnection } from '../src/browser/connection.js'
-import { ExtensionBridge, pipeName } from '../src/browser/extension-bridge.js'
+import { ExtensionBridge, pipeName, syncTree } from '../src/browser/extension-bridge.js'
 import { BrowserLanes, checkUrl, describeSnapshot, formatItems, type Tab } from '../src/browser/lane.js'
 import { parsePageKeys, type PageSnapshot } from '../src/browser/page.js'
 import { DesktopRouter } from '../src/hidden-desktop.js'
@@ -124,7 +124,7 @@ describe.skipIf(process.platform !== 'win32')('extension bridge', () => {
     process.env.LOCALAPPDATA = dir
     mkdirSync(join(dir, 'dsh-computer-use', 'browser-host'), { recursive: true })
     writeFileSync(join(dir, 'dsh-computer-use', 'browser-host', 'secret.key'), secret.toString('hex'))
-    bridge = new ExtensionBridge()
+    bridge = new ExtensionBridge(() => {}, 100)
     bridge.start()
   })
   afterAll(() => {
@@ -149,10 +149,11 @@ describe.skipIf(process.platform !== 'win32')('extension bridge', () => {
     })
     return () => queue.length ? Promise.resolve(queue.shift()!) : new Promise(resolve => waiting.push(resolve))
   }
+  // The test plays the browser host: it serves the pipe and waits for the bridge to connect.
   const open = (): Promise<Socket> => new Promise((resolve, reject) => {
-    const socket = connect(pipeName())
-    socket.once('connect', () => resolve(socket))
-    socket.once('error', reject)
+    const server = createServer(socket => { server.close(); resolve(socket) })
+    server.once('error', reject)
+    server.listen(pipeName())
   })
 
   it('refuses a host that does not hold the secret', async () => {
@@ -246,5 +247,25 @@ describe('extension install prompt', () => {
     expect(edge).toContain('C:/x/browser-extension')
     expect(edge).toContain('lane: "user"')
     expect(extensionInstallPrompt('chrome', 'C:/x')).toContain('chrome://extensions')
+  })
+})
+
+describe('extension folder sync', () => {
+  it('updates the folder in place, keeping the folder itself', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'cu-sync-'))
+    const from = join(base, 'from'), to = join(base, 'to')
+    mkdirSync(join(from, 'icons'), { recursive: true })
+    writeFileSync(join(from, 'manifest.json'), '{"v":2}')
+    writeFileSync(join(from, 'icons', 'a.png'), 'png')
+    mkdirSync(join(to, 'old'), { recursive: true })
+    writeFileSync(join(to, 'manifest.json'), '{"v":1}')
+    writeFileSync(join(to, 'stale.js'), 'x')
+    const born = statSync(to).birthtimeMs
+    await syncTree(from, to)
+    expect(readFileSync(join(to, 'manifest.json'), 'utf8')).toBe('{"v":2}')
+    expect(readFileSync(join(to, 'icons', 'a.png'), 'utf8')).toBe('png')
+    expect(existsSync(join(to, 'stale.js'))).toBe(false)
+    expect(existsSync(join(to, 'old'))).toBe(false)
+    expect(statSync(to).birthtimeMs).toBe(born)
   })
 })

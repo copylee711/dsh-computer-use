@@ -53,19 +53,19 @@ export function extensionInstallPrompt(browser: 'chrome' | 'edge', folder: strin
   const name = browser === 'edge' ? 'Microsoft Edge' : 'Google Chrome'
   const page = browser === 'edge' ? 'edge://extensions' : 'chrome://extensions'
   const toggle = browser === 'edge' ? '左侧栏底部' : '右上角'
-  const load = browser === 'edge' ? '「加载解压缩」' : '「加载解压缩的扩展」'
+  const load = browser === 'edge' ? '「加载解压缩的扩展」（英文界面叫 Load unpacked）' : '「加载未打包的扩展程序」（英文界面叫 Load unpacked）'
   return [
     `请用电脑控制帮我在 ${name} 里装好「DeepSeek Harness 电脑控制」浏览器扩展。本机组件已经由插件装好，扩展文件夹是：`,
     folder,
     '',
     '步骤：',
-    `1. 打开 ${name}（没开就启动它），新建一个标签页，在地址栏输入 ${page} 并回车。`,
-    `2. 打开扩展程序页${toggle}的「开发者模式」开关（已打开就跳过）。`,
-    `3. 点${load}，在弹出的选择文件夹对话框里把上面的路径填进「文件夹」框，点「选择文件夹」。`,
-    '4. 确认扩展列表里出现「DeepSeek Harness 电脑控制」且没有错误提示；列表里已有同名扩展时，点它的「重新加载」即可，不要重复加载。',
-    '5. 用 browser 工具以 lane: "user" 打开 https://example.com，能读到页面就说明扩展已连上，然后关掉这个标签页，告诉我结果。',
+    `1. 用 open_application 把 ${name} 调到前台（没开就启动它），按 ctrl+t 新建标签页，输入 ${page} 并回车。`,
+    `2. 打开扩展程序页${toggle}的「开发者模式」开关（已打开就跳过）。页面上的控件用 ui_elements 就能找到，开关的 automationId 是 devMode，加载按钮是 loadUnpacked，用 ui_action 操作最快。`,
+    `3. 点${load}，在弹出的选择文件夹对话框里把上面的完整路径填进「文件夹」框（ui_action set_value，目标 id:1152），然后直接点「选择文件夹」，不要按回车：回车会先进入这个文件夹，再点按钮就会提示路径不存在。如果已经进入了 browser-extension 文件夹，「文件夹」框清空后直接点「选择文件夹」即可。`,
+    '4. 确认扩展列表里出现「DeepSeek Harness 电脑控制」；列表里已有同名扩展时，点它的「重新加载」即可，不要重复加载。',
+    '5. 用 browser 工具以 lane: "user" 打开 https://example.com，能读到页面就说明扩展已连上（刚装好时可能要等几秒再试一次），然后关掉这个标签页，告诉我结果。',
     '',
-    '浏览器要求我确认或输入密码时，停下来交给我处理。',
+    '只用电脑控制和 browser 工具操作，不要用命令行脚本模拟按键或改扩展文件。步骤走不通时停下来告诉我卡在哪；浏览器要求我确认或输入密码时，也交给我处理。',
   ].join('\n')
 }
 
@@ -312,7 +312,7 @@ function BrowserCard({ draft, disabled, edit }: {
         workspace.startSession(undefined, { prompt: extensionInstallPrompt(browser ?? 'chrome', result.extensionDir), whenDraftExists: 'replace' })
         setNote({ kind: 'ok', text: '本机组件已装好，并在新会话里填好了安装提示词：按回车发送，AI 会替你在浏览器里完成剩下的步骤。' })
       }
-      else if (op === 'install') setNote({ kind: 'ok', text: '已就绪：在打开的扩展程序页开启「开发者模式」，点「加载解压缩的扩展」，选中刚打开的文件夹。' })
+      else if (op === 'install') setNote({ kind: 'ok', text: '已就绪：在打开的扩展程序页开启「开发者模式」，点「加载未打包的扩展程序」（Edge 叫「加载解压缩的扩展」），选中刚打开的文件夹。' })
       else if (op === 'uninstall') setNote({ kind: 'ok', text: '已移除本机组件；再在浏览器扩展程序页删除扩展即可。' })
     } catch (error) {
       setNote({ kind: 'error', text: (error as Error).message })
@@ -368,8 +368,8 @@ function BrowserCard({ draft, disabled, edit }: {
     ),
     note ? h('p', { className: 'dshcu-toast', style: note.kind === 'error' ? S.error : S.ok }, note.text) : null,
     off || ext?.connected ? null : h('p', { style: S.hint }, uiWorkspace
-      ? '点「一键安装」：插件写好本机组件，再开一个新会话并填好安装提示词，你按回车发送，AI 就会在浏览器里打开开发者模式、加载扩展并验证连接。也可以点「打开扩展程序页」自己装：打开「开发者模式」，点「加载解压缩的扩展」，选中扩展文件夹。Chrome 和 Edge 都支持。'
-      : '安装步骤：① 点「一键安装」，插件写好本机组件并打开浏览器的扩展程序页和扩展文件夹；② 打开右上角「开发者模式」；③ 点「加载解压缩的扩展」，选中打开的文件夹。Chrome 和 Edge 都支持。'),
+      ? '点「一键安装」：插件写好本机组件，再开一个新会话并填好安装提示词，你按回车发送，AI 就会在浏览器里打开开发者模式、加载扩展并验证连接。也可以点「打开扩展程序页」自己装：打开「开发者模式」，点「加载未打包的扩展程序」（Edge 叫「加载解压缩的扩展」），选中扩展文件夹。Chrome 和 Edge 都支持。'
+      : '安装步骤：① 点「一键安装」，插件写好本机组件并打开浏览器的扩展程序页和扩展文件夹；② 打开右上角「开发者模式」；③ 点「加载未打包的扩展程序」（Edge 叫「加载解压缩的扩展」），选中打开的文件夹。Chrome 和 Edge 都支持。'),
   )
 }
 

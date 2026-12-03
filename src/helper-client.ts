@@ -5,7 +5,7 @@
  */
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync } from 'node:fs'
 import { mkdir, readFile, rename, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -127,6 +127,8 @@ export function useHostedHelper(on = true): void {
 
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout; child: ChildProcessWithoutNullStreams }
 
+let lagProbe: NodeJS.Timeout | undefined
+
 export class HelperClient implements HelperLike {
   private child: ChildProcessWithoutNullStreams | undefined
   private starting: Promise<ChildProcessWithoutNullStreams> | undefined
@@ -145,6 +147,23 @@ export class HelperClient implements HelperLike {
   }
 
   async call<T = unknown>(cmd: string, args: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<T> {
+    const trace = process.env.DSH_CU_TRACE
+    if (!trace) return this.send<T>(cmd, args, timeoutMs)
+    if (!lagProbe) {
+      let last = Date.now()
+      lagProbe = setInterval(() => {
+        const now = Date.now()
+        if (now - last > 120) try { appendFileSync(trace, `${last} LAG ${now - last - 50} -\n`) } catch {}
+        last = now
+      }, 50)
+      lagProbe.unref()
+    }
+    const t0 = Date.now()
+    const done = (ok: string): void => { try { appendFileSync(trace, `${t0} ${cmd} ${Date.now() - t0} ${ok}\n`) } catch {} }
+    return this.send<T>(cmd, args, timeoutMs).then(v => { done('ok'); return v }, (e: unknown) => { done('err'); throw e })
+  }
+
+  private async send<T>(cmd: string, args: Record<string, unknown>, timeoutMs: number): Promise<T> {
     if (this.disposed) throw new Error('computer-use helper is shut down')
     const child = await this.ensure()
     if (this.disposed) throw new Error('computer-use helper is shut down')

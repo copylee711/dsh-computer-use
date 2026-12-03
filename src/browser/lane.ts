@@ -301,8 +301,16 @@ export class BrowserLanes {
     const tab = this.byTarget(lane, targetId) ?? this.add(lane, targetId, session, href, '')
     tab.session = session
     await this.attach(tab)
-    if (href !== 'about:blank' && /^about:blank/.test(tab.url)) await this.settle(tab, signal, tab.navigations)
-    else await this.settle(tab, signal)
+    // A new tab starts on about:blank: wait for the address to commit before judging readyState.
+    if (href !== 'about:blank') {
+      const until = Date.now() + 5000
+      while (Date.now() < until && !tab.dialog) {
+        const at = await this.evaluate<string>(tab, 'location.href').catch(() => 'about:blank')
+        if (!/^about:blank/.test(at)) break
+        await sleep(100, undefined, signal ? { signal } : undefined)
+      }
+    }
+    await this.settle(tab, signal)
     return tab
   }
 

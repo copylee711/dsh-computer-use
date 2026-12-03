@@ -66,6 +66,8 @@ function connect() {
   setState('waiting')
   port.onMessage.addListener(message => { handle(message).catch(() => {}) })
   port.onDisconnect.addListener(() => {
+    // Read it so Chrome does not log "Unchecked runtime.lastError" when the host is missing or quits.
+    void chrome.runtime.lastError
     port = null
     setState('off')
     for (const tabId of attached.keys()) chrome.debugger.detach({ tabId }).catch(() => {})
@@ -219,4 +221,8 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   return false
 })
 
+// A sleeping service worker loses its timers: an alarm wakes it to reconnect when the host went away.
+chrome.alarms.create('reconnect', { periodInMinutes: 0.5 })
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'reconnect' && !port) connect() })
+chrome.runtime.onStartup.addListener(() => { if (!port) connect() })
 connect()

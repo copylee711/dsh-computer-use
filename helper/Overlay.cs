@@ -481,6 +481,36 @@ namespace DshComputerUse
 
         static void Ui(MethodInvoker action) { invoker.Invoke(action); }
 
+        /** Tracing: log every UI-thread stall over 300 ms (how long a posted no-op waited). */
+        public static void WatchUi(string trace)
+        {
+            var t = new Thread(delegate ()
+            {
+                while (true)
+                {
+                    Thread.Sleep(200);
+                    if (thread == null || invoker == null) continue;
+                    var sw = Stopwatch.StartNew();
+                    try { invoker.BeginInvoke((MethodInvoker)delegate { }).AsyncWaitHandle.WaitOne(60000); } catch (Exception) { continue; }
+                    long ms = sw.ElapsedMilliseconds;
+                    if (ms > 300)
+                    {
+                        long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
+                        try { File.AppendAllText(trace, (now - ms) + " UISTALL " + ms + " phase=" + petPhase + "\n"); } catch (Exception) { }
+                    }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        /** Post to the UI thread and wait at most ms for it: feedback on the input path must never hold the input. */
+        static void UiWithin(MethodInvoker action, int ms)
+        {
+            IAsyncResult done = invoker.BeginInvoke(action);
+            if (ms > 0) done.AsyncWaitHandle.WaitOne(ms);
+        }
+
         public static void Show(Dictionary<string, object> r)
         {
             Ensure();
@@ -1280,7 +1310,7 @@ namespace DshComputerUse
         public static void Mark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
         {
             Ensure();
-            Ui(delegate { PlaceMarkOnUi(x, y, text, color, holdMs, capturable, ripple, false); });
+            UiWithin(delegate { PlaceMarkOnUi(x, y, text, color, holdMs, capturable, ripple, false); }, 250);
         }
 
         // ---- Click feedback: animated on its own thread so a busy UI thread never makes it stutter. ----
@@ -1451,7 +1481,7 @@ namespace DshComputerUse
             else if (button == "middle") { color = Color.FromArgb(6, 182, 212); verb = "已中键"; }
             else { color = Color.FromArgb(59, 130, 246); verb = "已单击"; }
             Ensure();
-            Ui(delegate
+            UiWithin(delegate
             {
                 ShowClickRippleOnUi(x, y, verb + " " + coordLabel, color, 750);
                 // Keep the live DSH badge immediately tracking the pointer without freezing at the click spot.
@@ -1461,7 +1491,7 @@ namespace DshComputerUse
                     if (Native.GetCursorPos(out cp)) ShowRestingMarkOnUi(cp.X, cp.Y);
                     else ShowRestingMarkOnUi(x, y);
                 }
-            });
+            }, 0);
         }
 
         static void HideMark()
@@ -1488,7 +1518,7 @@ namespace DshComputerUse
             if (r.IsEmpty) return;
             var inflated = Rectangle.Inflate(r, 12, 12);
             if (!inflated.Contains(x, y)) return;
-            Ui(delegate { pillAtBottom = !pillAtBottom; RenderPill(); });
+            UiWithin(delegate { pillAtBottom = !pillAtBottom; RenderPill(); }, 300);
             Thread.Sleep(30);
         }
 
@@ -1851,6 +1881,7 @@ namespace DshComputerUse
         static int pumpPending;
         public static int pumpFrames; // frames the pump drew (pet_debug)
         public static int pumpKicks;
+        public static int pumpSkipped;
         public static bool PumpRunning { get { return pumpRun; } }
         public static bool Transient { get { return BarTransient(); } }
 
@@ -1905,6 +1936,9 @@ namespace DshComputerUse
             Interlocked.Exchange(ref pumpPending, 0);
             if (!visible || !petMode || pet == null || !BarStyle() || !BarTransient()) { pumpRun = false; return; }
             if (gliding) return;
+            // Posted messages run before input: with a frame queued every refresh, a click would
+            // wait for the animation to end. Input first; the next refresh draws the frame.
+            if ((Native.GetQueueStatus(0x0407) >> 16) != 0) { pumpSkipped++; return; }
             pumpFrames++;
             RenderPet();
         }

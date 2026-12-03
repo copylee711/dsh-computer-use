@@ -13,6 +13,7 @@ import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import * as zlib from 'node:zlib'
+import { sweepTempFiles, writeFileAtomic } from './atomic-file.js'
 
 const HEX = /^[0-9a-f]{64}$/
 /** Newly saved screenshots may not be in a session log yet. */
@@ -211,6 +212,7 @@ export class ScreenshotCache {
 
   private async load(): Promise<Map<string, number>> {
     if (this.index) return this.index
+    void sweepTempFiles(this.indexFile)
     try {
       const raw = JSON.parse(await readFile(this.indexFile, 'utf8')) as { screenshots?: Record<string, number> }
       this.index = new Map(Object.entries(raw.screenshots ?? {}).filter(([hex]) => HEX.test(hex)))
@@ -225,9 +227,7 @@ export class ScreenshotCache {
     if (!index) return
     this.saving = this.saving.then(async () => {
       await mkdir(join(this.indexFile, '..'), { recursive: true })
-      const tmp = `${this.indexFile}.${process.pid}.tmp`
-      await writeFile(tmp, JSON.stringify({ version: 1, screenshots: Object.fromEntries(index) }))
-      await rename(tmp, this.indexFile)
+      await writeFileAtomic(this.indexFile, JSON.stringify({ version: 1, screenshots: Object.fromEntries(index) }))
     }).catch(error => this.log(`screenshot index: ${String(error)}`))
   }
 

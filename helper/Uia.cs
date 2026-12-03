@@ -85,6 +85,19 @@ namespace DshComputerUse
             return hit.ContainsKey("hwnd") && Convert.ToInt64(hit["hwnd"]) == hwnd.ToInt64();
         }
 
+        /** Run work on its own thread; false when it is still running after ms. Its error, if it finished, is thrown here. */
+        static bool Bounded(Action work, int ms)
+        {
+            Exception error = null;
+            var t = new Thread(delegate () { try { work(); } catch (Exception e) { error = e; } });
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.MTA);
+            t.Start();
+            if (!t.Join(ms)) return false;
+            if (error != null) throw error;
+            return true;
+        }
+
         public static object Act(Dictionary<string, object> r)
         {
             var hwnd = new IntPtr(Convert.ToInt64(r["hwnd"]));
@@ -155,7 +168,11 @@ namespace DshComputerUse
             // rather than claiming the host can safely click again.
             if (action == "invoke")
             {
-                ((InvokePattern)pattern).Invoke();
+                // Invoke returns only when the control's handler does: a button that
+                // opens a modal box (an error, a confirmation) would hold the helper
+                // until the box closes. Past a short wait it counts as done.
+                var p = (InvokePattern)pattern;
+                if (!Bounded(delegate { p.Invoke(); }, 1500)) result["pending"] = true;
             }
             else if (action == "focus")
             {
@@ -460,7 +477,8 @@ namespace DshComputerUse
             IntPtr hwnd = new IntPtr(Convert.ToInt64(r["hwnd"]));
             uint pid = Convert.ToUInt32(r["pid"]);
             string select = Args.Str(r, "select", "");
-            if (!SameWindow(hwnd, pid) || !WindowCollectors.Wait(0)) return null;
+            // Its own slots: a slow ui_elements read of a big page must never leave the tab unverifiable.
+            if (!SameWindow(hwnd, pid) || !TabReaders.Wait(400)) return null;
             var clock = Stopwatch.StartNew();
             Dictionary<string, object> result = null;
             var worker = new Thread(delegate ()
@@ -468,12 +486,9 @@ namespace DshComputerUse
                 try
                 {
                     var root = AutomationElement.FromHandle(hwnd);
-                    var controls = root.FindAll(TreeScope.Descendants, new OrCondition(
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem)));
                     var state = new Dictionary<string, object>();
                     var tabs = Args.Bool(r, "listTabs", false) ? new List<string>() : null;
-                    foreach (AutomationElement el in controls)
+                    foreach (AutomationElement el in BrowserControls(root))
                     {
                         if (el.Current.IsOffscreen && (tabs == null || el.Current.ControlType != ControlType.TabItem)) continue;
                         object pattern;
@@ -482,13 +497,13 @@ namespace DshComputerUse
                             string id = el.Current.AutomationId;
                             string name = el.Current.Name;
                             if (id != "view_1012" && id != "urlbar-input" && name != "Address and search bar" && name != "地址和搜索栏") continue;
-                            if (BrowserChrome(el) && el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+                            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
                             {
                                 state["url"] = ((ValuePattern)pattern).Current.Value;
                                 state["addressFocused"] = el.Current.HasKeyboardFocus;
                             }
                         }
-                        else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern) && BrowserChrome(el))
+                        else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern))
                         {
                             var tab = (SelectionItemPattern)pattern;
                             string id = String.Join(",", el.GetRuntimeId());
@@ -519,12 +534,49 @@ namespace DshComputerUse
                     result = state;
                 }
                 catch (Exception) { }
-                finally { WindowCollectors.Release(); }
+                finally { TabReaders.Release(); }
             });
             worker.IsBackground = true;
             worker.SetApartmentState(ApartmentState.MTA);
             worker.Start();
             return worker.Join(1250) ? result : null;
+        }
+
+        static readonly SemaphoreSlim TabReaders = new SemaphoreSlim(3, 3);
+
+        /**
+         * The browser's own edits and tabs (address bar, tab strip), breadth first.
+         * Page content (a Document) is never entered: it can hold thousands of
+         * elements, and pages can supply any UIA name or ID.
+         */
+        static IEnumerable<AutomationElement> BrowserControls(AutomationElement root)
+        {
+            var cache = new CacheRequest();
+            cache.Add(AutomationElement.ControlTypeProperty);
+            cache.Add(AutomationElement.IsOffscreenProperty);
+            cache.TreeScope = TreeScope.Element;
+            cache.AutomationElementMode = AutomationElementMode.Full;
+            var walker = TreeWalker.ControlViewWalker;
+            var queue = new Queue<AutomationElement>();
+            queue.Enqueue(root);
+            int visited = 0;
+            while (queue.Count > 0 && visited < 3000)
+            {
+                var node = queue.Dequeue();
+                AutomationElement child;
+                try { child = walker.GetFirstChild(node, cache); }
+                catch (Exception) { continue; }
+                while (child != null)
+                {
+                    visited++;
+                    ControlType type = null;
+                    try { type = child.Cached.ControlType; } catch (Exception) { }
+                    if (type == ControlType.Edit || type == ControlType.TabItem) yield return child;
+                    if (type != ControlType.Document) queue.Enqueue(child);
+                    try { child = walker.GetNextSibling(child, cache); }
+                    catch (Exception) { child = null; }
+                }
+            }
         }
 
         static List<object> CollectWindow(IntPtr hwnd, int max, bool includeText)

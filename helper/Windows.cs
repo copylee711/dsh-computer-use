@@ -64,14 +64,16 @@ namespace DshComputerUse
             uint self = (uint)Process.GetCurrentProcess().Id;
             Native.EnumWindowsProc cb = delegate (IntPtr h, IntPtr data)
             {
+                // Own windows first: GetWindowTextLength on them is a sent message
+                // that waits for the overlay's UI thread.
+                uint pid; Native.GetWindowThreadProcessId(h, out pid);
+                if (pid == self) return true;
                 if (!Native.IsWindowVisible(h) || Native.GetWindowTextLength(h) == 0) return true;
                 if (Native.GetWindow(h, 4) != IntPtr.Zero) return true; // owned popup
                 int ex = Native.GetWindowLong(h, -20);
                 if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return true; // tool window
                 int cloaked;
                 if (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
-                uint pid; Native.GetWindowThreadProcessId(h, out pid);
-                if (pid == self) return true;
                 var d = Describe(h);
                 d["foreground"] = h == fg;
                 list.Add(d);

@@ -55,6 +55,7 @@ namespace DshComputerUse
         [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uPeriod);
         /** Blocks until the next DWM composition (vblank-locked frame pacing). */
         [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+        [DllImport("user32.dll")] public static extern uint GetQueueStatus(uint flags);
         [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
         [StructLayout(LayoutKind.Sequential)]
         public struct BITMAPINFOHEADER { public uint biSize; public int biWidth; public int biHeight; public ushort biPlanes; public ushort biBitCount; public uint biCompression; public uint biSizeImage; public int biXPelsPerMeter; public int biYPelsPerMeter; public uint biClrUsed; public uint biClrImportant; }

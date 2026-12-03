@@ -225,6 +225,13 @@ describe('browser host and semantic actions', () => {
     expect(t.helper.calls.some(c => c.cmd === 'keys')).toBe(false)
   })
 
+  it('works in a browser\'s folder picker, which has no tab to verify', async () => {
+    const t = setup({ mode: 'allow-all', harnessUrl: 'http://127.0.0.1:3080' })
+    t.helper.foreground = { ...CHROME, hwnd: 77, className: '#32770', title: '选择扩展程序目录。' }
+    await t.run('computer', { action: 'key', text: 'Enter' })
+    expect(t.helper.calls.filter(c => c.cmd === 'keys')).toHaveLength(1)
+  })
+
   it('rechecks the active browser tab before sending the next key chord', async () => {
     const t = setup({ mode: 'allow-all', harnessUrl: 'http://127.0.0.1:3080' })
     t.helper.tab = { url: 'https://example.com', tab: 'ordinary' }

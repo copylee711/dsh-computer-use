@@ -1,7 +1,11 @@
 /**
- * The plugin's end of the browser extension: a named pipe the extension's
- * native-messaging host (host/browser-host.mjs) connects to, and the one-click
- * install that puts the extension, the host and its registration in place.
+ * The plugin's end of the browser extension: the named pipe its native-messaging
+ * host (the helper exe, copied as browser-host-<hash>.exe; see helper/BrowserHost.cs)
+ * serves, and the one-click install that puts the extension, the host and its
+ * registration in place.
+ *
+ * The host owns the pipe and the plugin connects to it: DSH may run elevated,
+ * and a pipe an elevated process creates refuses the browser's processes.
  *
  * Both ends prove they hold the secret written at install time (an HMAC over
  * the other side's nonce) before any protocol message passes.
@@ -10,12 +14,13 @@ import { execFile } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { createServer, type Server, type Socket } from 'node:net'
+import { connect, type Socket } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MessageConnection, type CdpConnection } from './connection.js'
 import type { ExtensionLike } from './lane.js'
+import { ensureHelperExe } from '../helper-client.js'
 
 export const HOST_NAME = 'com.copylee.dsh_computer_use'
 export const EXTENSION_ID = 'jcbhdmbfgadmpmaamojffgkopehmkbad'
@@ -39,8 +44,8 @@ export function pipeName(): string {
 }
 
 /** A folder at the package root (lib/ is one level down, src/browser/ two), found by a file it holds. */
-function packageDir(name: 'extension' | 'host'): string {
-  const marker = name === 'extension' ? 'manifest.json' : 'browser-host.mjs'
+function packageDir(name: 'extension'): string {
+  const marker = 'manifest.json'
   const candidates = [`../${name}`, `../../${name}`, `../../../${name}`].map(rel => fileURLToPath(new URL(rel, import.meta.url)))
   return candidates.find(path => existsSync(join(path, marker)) && existsSync(join(path, '..', 'package.json'))) ?? candidates[0]!
 }
@@ -101,13 +106,14 @@ class ExtensionConnection extends MessageConnection {
 }
 
 export class ExtensionBridge implements ExtensionLike {
-  private server: Server | undefined
+  private started = false
+  private connecting = false
   private readonly live: ExtensionConnection[] = []
   private retry: NodeJS.Timeout | undefined
   private disposed = false
   private readonly listeners = new Set<() => void>()
 
-  constructor(private readonly log: (message: string) => void = () => {}) {}
+  constructor(private readonly log: (message: string) => void = () => {}, private readonly pollMs = 1500) {}
 
   /** The first browser that connected wins; another one waits until it goes. */
   get connection(): CdpConnection | undefined {
@@ -124,17 +130,26 @@ export class ExtensionBridge implements ExtensionLike {
     return () => { this.listeners.delete(listener) }
   }
 
+  /** Look for a browser's host every pollMs while none is connected. */
   start(): void {
-    if (this.server || this.disposed) return
-    const server = createServer(socket => { this.accept(socket).catch(() => socket.destroy()) })
-    server.on('error', (error: NodeJS.ErrnoException) => {
-      // Another DSH window already listens: try again later, it may close.
-      this.server = undefined
-      if (error.code !== 'EADDRINUSE') this.log(`browser extension pipe: ${error.message}`)
-      if (!this.disposed) this.retry = setTimeout(() => this.start(), 15_000)
+    if (this.started || this.disposed) return
+    this.started = true
+    this.poll()
+  }
+
+  private poll(): void {
+    if (this.disposed) return
+    this.retry = setTimeout(() => this.poll(), this.pollMs)
+    if (this.connecting || this.live.some(conn => !conn.closed)) return
+    this.connecting = true
+    // No host yet (ENOENT), or another DSH window holds it (busy): try again next round.
+    const socket = connect(pipeName())
+    socket.on('error', () => { this.connecting = false })
+    socket.once('connect', () => {
+      this.accept(socket)
+        .catch(() => socket.destroy())
+        .finally(() => { this.connecting = false })
     })
-    server.listen(pipeName())
-    this.server = server
   }
 
   private async accept(socket: Socket): Promise<void> {
@@ -180,8 +195,6 @@ export class ExtensionBridge implements ExtensionLike {
     this.disposed = true
     clearTimeout(this.retry)
     for (const conn of this.live.splice(0)) conn.close()
-    this.server?.close()
-    this.server = undefined
   }
 }
 
@@ -191,11 +204,23 @@ function reg(args: string[]): Promise<boolean> {
   })
 }
 
-async function copyTree(from: string, to: string): Promise<void> {
+/**
+ * Make `to` match `from` in place: changed files are copied, stale ones removed.
+ * The folder itself never disappears, so a browser that has it loaded, or a
+ * folder picker showing it, keeps seeing it.
+ */
+export async function syncTree(from: string, to: string): Promise<void> {
   await mkdir(to, { recursive: true })
+  const wanted = new Set<string>()
   for (const entry of await readdir(from, { withFileTypes: true })) {
-    if (entry.isDirectory()) await copyTree(join(from, entry.name), join(to, entry.name))
-    else await copyFile(join(from, entry.name), join(to, entry.name))
+    wanted.add(entry.name.toLowerCase())
+    const src = join(from, entry.name), dst = join(to, entry.name)
+    if (entry.isDirectory()) { await syncTree(src, dst); continue }
+    const [a, b] = await Promise.all([readFile(src), readFile(dst).catch(() => undefined)])
+    if (!b || !a.equals(b)) await writeFile(dst, a)
+  }
+  for (const name of await readdir(to)) {
+    if (!wanted.has(name.toLowerCase())) await rm(join(to, name), { recursive: true, force: true })
   }
 }
 
@@ -217,43 +242,51 @@ export async function extensionStatus(bridge: ExtensionBridge): Promise<Extensio
   }
 }
 
+/** The host exe for a helper build: named by its build hash, so an update never overwrites one a browser is running. */
+async function hostExe(): Promise<{ source: string; target: string }> {
+  const source = await ensureHelperExe()
+  const hash = basename(dirname(source)).replace(/^helper-/, '')
+  return { source, target: join(hostDir(), `browser-host-${hash}.exe`) }
+}
+
 /**
- * Put the extension's files where the browser can load them, write the host
- * (run by this same Node), its secret and its manifest, and register it for
+ * Put the extension's files where the browser can load them, copy the helper
+ * exe in as the host, write its secret and its manifest, and register it for
  * Chrome and Edge (per user, no admin rights).
  */
 export async function installExtension(): Promise<void> {
-  await rm(extensionDir(), { recursive: true, force: true })
-  await copyTree(packageDir('extension'), extensionDir())
+  await syncTree(packageDir('extension'), extensionDir())
   await mkdir(hostDir(), { recursive: true })
-  await copyFile(join(packageDir('host'), 'browser-host.mjs'), join(hostDir(), 'browser-host.mjs'))
+  const exe = await hostExe()
+  if (!existsSync(exe.target)) await copyFile(exe.source, exe.target)
   await writeFile(join(hostDir(), 'host.json'), JSON.stringify({ pipe: pipeName() }))
   if (!existsSync(secretPath())) await writeFile(secretPath(), randomBytes(32).toString('hex'))
-  const cmd = join(hostDir(), 'browser-host.cmd')
-  // ELECTRON_RUN_AS_NODE lets an Electron-hosted DSH's executable run the script as plain Node.
-  await writeFile(cmd, `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${join(hostDir(), 'browser-host.mjs')}" %*\r\n`)
   await writeFile(manifestPath(), JSON.stringify({
     name: HOST_NAME,
     description: 'DeepSeek Harness computer use: browser extension host',
-    path: cmd,
+    path: exe.target,
     type: 'stdio',
     allowed_origins: [`chrome-extension://${EXTENSION_ID}/`],
   }, null, 2))
   for (const key of Object.values(REGISTRY_KEYS)) {
     if (!await reg(['add', key, '/ve', '/t', 'REG_SZ', '/d', manifestPath(), '/f'])) throw new Error(`Could not register the browser host (${key}).`)
   }
+  // Older hosts: the Node script of 1.0.x and exes of earlier builds (skipped while a browser still runs one).
+  for (const name of await readdir(hostDir()).catch(() => [] as string[])) {
+    const old = name === 'browser-host.cmd' || name === 'browser-host.mjs' || (/^browser-host-.*\.exe$/i.test(name) && join(hostDir(), name) !== exe.target)
+    if (old) await rm(join(hostDir(), name), { force: true }).catch(() => {})
+  }
 }
 
-/** Keep an installed host in step with this plugin version and Node (run at startup). */
+/** Keep an installed host in step with this plugin version (run at startup). */
 export async function refreshExtensionInstall(): Promise<void> {
   if (!existsSync(manifestPath())) return
-  const cmd = join(hostDir(), 'browser-host.cmd')
-  const current = await readFile(cmd, 'utf8').catch(() => '')
+  const manifest = await readFile(manifestPath(), 'utf8').catch(() => '')
+  const exe = await hostExe()
   const extension = await treeHash(packageDir('extension'))
   const installed = await treeHash(extensionDir())
-  const host = await readFile(join(packageDir('host'), 'browser-host.mjs'), 'utf8').catch(() => '')
-  const installedHost = await readFile(join(hostDir(), 'browser-host.mjs'), 'utf8').catch(() => '')
-  if (!current.includes(process.execPath) || extension !== installed || host !== installedHost) await installExtension()
+  const stale = !existsSync(exe.target) || !manifest.includes(JSON.stringify(exe.target).slice(1, -1))
+  if (stale || extension !== installed || existsSync(join(hostDir(), 'browser-host.cmd'))) await installExtension()
 }
 
 export async function uninstallExtension(): Promise<void> {

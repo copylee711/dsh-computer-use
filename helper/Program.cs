@@ -80,6 +80,9 @@ namespace DshComputerUse
         [STAThread]
         static int Main(string[] argv)
         {
+            // Started by Chrome / Edge as the extension's native-messaging host (browser-host.exe).
+            if (BrowserHost.IsLaunch(argv)) return BrowserHost.Run();
+
             // Must precede every GDI / WinForms call, or the process is stuck in
             // DPI-virtualised coordinates.
             try { if (!Native.SetProcessDpiAwarenessContext(new IntPtr(-4))) Native.SetProcessDPIAware(); }
@@ -100,6 +103,9 @@ namespace DshComputerUse
             hello["event"] = "ready"; hello["version"] = Version; hello["pid"] = Process.GetCurrentProcess().Id;
             Emit(hello);
 
+            string trace = Environment.GetEnvironmentVariable("DSH_CU_TRACE");
+            if (string.IsNullOrEmpty(trace)) trace = null;
+            else Overlay.WatchUi(trace);
             try {
             string line;
             while ((line = input.ReadLine()) != null)
@@ -112,8 +118,14 @@ namespace DshComputerUse
                     var req = (Dictionary<string, object>)parser.DeserializeObject(line);
                     if (req.ContainsKey("id")) id = req["id"];
                     reply["id"] = id;
+                    long t0 = trace != null ? Environment.TickCount : 0;
                     reply["result"] = Commands.Run(req);
                     reply["ok"] = true;
+                    if (trace != null)
+                    {
+                        long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
+                        try { File.AppendAllText(trace, now + " C# " + Args.Str(req, "cmd", "") + " " + (Environment.TickCount - t0) + " gc" + GC.CollectionCount(2) + "\n"); } catch (Exception) { }
+                    }
                 }
                 catch (Exception ex)
                 {

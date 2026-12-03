@@ -786,7 +786,8 @@ export class Computer {
     const s = this.settings()
     const reason = this.access.denial(call.session, win, s.accessMode, s.blockedApps, verb)
     if (reason) throw new Error(reason)
-    if (win && s.harnessUrl && isBrowser(win)) {
+    // A browser's system dialog (file picker, print) has no tabs and cannot show the harness page.
+    if (win && s.harnessUrl && isBrowser(win) && win.className !== '#32770') {
       const shared = this.overlay.isRememberedWebWindow(win)
       const tab = await readBrowserTab(this.helper, win, shared)
       if (isHarnessAddress(tab?.url, s.harnessUrl) || (shared && (!tab?.tab || !this.overlay.isWorkTab(tab.tab))))

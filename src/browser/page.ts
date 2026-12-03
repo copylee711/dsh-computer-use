@@ -73,7 +73,7 @@ const CONTROLS = 'a[href],button,input:not([type=hidden]),select,textarea,summar
 /** Number the visible controls (all of the page with `all`). */
 export function snapshotScript(all: boolean, max: number): string {
   return `(() => {${SETUP}
-  var vw = innerWidth, vh = innerHeight, out = [], truncated = false;
+  var vw = innerWidth, vh = innerHeight, out = [], truncated = false, seen = new Set();
   var list = document.querySelectorAll(${JSON.stringify(CONTROLS)});
   for (var i = 0; i < list.length; i++) {
     var el = list[i];
@@ -84,6 +84,7 @@ export function snapshotScript(all: boolean, max: number): string {
     var inView = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
     if (!inView && !${all}) continue;
     if (out.length >= ${max}) { truncated = true; break; }
+    seen.add(el);
     var item = { id: idOf(el), role: roleOf(el), name: nameOf(el), x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
     if (!inView) item.offscreen = true;
     var tag = el.tagName;
@@ -95,6 +96,29 @@ export function snapshotScript(all: boolean, max: number): string {
     } else if (el.getAttribute('aria-checked')) item.checked = el.getAttribute('aria-checked') === 'true';
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
     out.push(item);
+  }
+  if (!truncated) {
+    var extra = document.querySelectorAll('li,span,div,th,td,label,p');
+    for (var j = 0; j < extra.length; j++) {
+      var cand = extra[j];
+      if (seen.has(cand)) continue;
+      var cr = cand.getBoundingClientRect();
+      if (cr.width < 12 || cr.height < 12 || cr.width > 400 || cr.height > 80) continue;
+      var cinView = cr.bottom > 0 && cr.right > 0 && cr.top < vh && cr.left < vw;
+      if (!cinView && !${all}) continue;
+      var cst = getComputedStyle(cand);
+      if (cst.cursor !== 'pointer' || cst.visibility === 'hidden' || cst.display === 'none' || Number(cst.opacity) === 0) continue;
+      if (cand.closest(${JSON.stringify(CONTROLS)}) || cand.querySelector(${JSON.stringify(CONTROLS)})) continue;
+      var parent = cand.parentElement;
+      if (parent && getComputedStyle(parent).cursor === 'pointer' && clean(parent.innerText || parent.textContent) === clean(cand.innerText || cand.textContent)) continue;
+      var cname = nameOf(cand);
+      if (!cname || cname.length > 40) continue;
+      if (out.length >= ${max}) { truncated = true; break; }
+      seen.add(cand);
+      var citem = { id: idOf(cand), role: 'clickable', name: cname, x: Math.round(cr.x), y: Math.round(cr.y), w: Math.round(cr.width), h: Math.round(cr.height) };
+      if (!cinView) citem.offscreen = true;
+      out.push(citem);
+    }
   }
   return { title: document.title, url: location.href, vw: vw, vh: vh, scrollY: Math.round(scrollY), scrollH: Math.round(document.documentElement.scrollHeight), items: out, truncated: truncated };
 })()`

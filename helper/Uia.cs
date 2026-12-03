@@ -1001,7 +1001,6 @@ namespace DshComputerUse
                     // never intercept Edit/Document/Pane/Custom/Group where cursor placement matters.
                     bool allowed = ct == ControlType.Button || ct == ControlType.CheckBox || ct == ControlType.RadioButton
                         || ct == ControlType.MenuItem || ct == ControlType.TabItem || ct == ControlType.Hyperlink;
-                    if (!allowed) return;
                     if (expectedHwnd != 0)
                     {
                         int nh = el.Current.NativeWindowHandle;
@@ -1010,6 +1009,7 @@ namespace DshComputerUse
                     }
                     role = ct.ProgrammaticName.Replace("ControlType.", "");
                     name = el.Current.Name ?? "";
+                    if (!allowed) return;
                     object pat;
                     if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
                     {

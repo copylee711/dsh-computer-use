@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import type { HelperLike } from '../src/helper-client.js'
+import type { HelperEvent, HelperLike } from '../src/helper-client.js'
 import { NativeHelper } from '../src/native/native-helper.js'
 
-function fake(): HelperLike & { calls: string[] } {
+function fake(): HelperLike & { calls: string[]; emit: (event: HelperEvent) => void } {
   const calls: string[] = []
+  const listeners = new Set<(event: HelperEvent) => void>()
   return {
     calls,
     call: async <T>(cmd: string) => { calls.push(cmd); return null as T },
-    onEvent: () => () => {},
+    onEvent: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+    emit: event => { for (const l of listeners) l(event) },
     dispose: () => {},
   }
 }
@@ -53,5 +55,17 @@ describe('NativeHelper routing', () => {
   it('never takes overlay, UI Automation or clipboard commands', () => {
     const helper = new NativeHelper(fake(), () => {}, () => true, 'koffi.node')
     for (const cmd of ['ping', 'overlay_show', 'ui', 'text', 'paste', 'clipboard_get', 'settle', 'launch']) expect(helper.routesNative(cmd)).toBe(false)
+  })
+
+  it('clears overlay and card state when the C# helper exits unexpectedly', async () => {
+    const csharp = fake()
+    const helper = new NativeHelper(csharp, () => {}, () => true, 'koffi.node')
+    await helper.call('overlay_show', {})
+    await helper.call('window_card', { hwnd: 42 })
+    expect(helper.routesNative('click')).toBe(false)
+    expect(helper.routesNative('screenshot')).toBe(false)
+    csharp.emit({ event: 'helper_exit', reason: 'killed' })
+    expect(helper.routesNative('click')).toBe(true)
+    expect(helper.routesNative('screenshot')).toBe(true)
   })
 })

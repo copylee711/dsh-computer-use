@@ -189,11 +189,12 @@ describe('0.11.0 Computer engine guards, Set-of-Marks, replace typing, and eleme
     const phys = makeHarness({ elementFirstClick: true, restorePointer: true, windowChangeGuard: false }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return WIN
-      if (cmd === 'ui_point_click') return { ok: false }
+      if (cmd === 'ui_point_click') return { ok: false, role: 'Text', name: '发表时间' }
       if (cmd === 'click') return { x: 400, y: 300, repeat: 1 }
       return {}
     })
-    await phys.computer.run({ action: 'left_click', coordinate: [400, 300] }, makeCall())
+    const fallback = await phys.computer.run({ action: 'left_click', coordinate: [400, 300] }, makeCall())
+    expect(fallback.text).toContain('Text "发表时间"')
     const clickCall = phys.calls.find(c => c.cmd === 'click')
     expect(clickCall?.args.restorePointer).toBe(true)
   })

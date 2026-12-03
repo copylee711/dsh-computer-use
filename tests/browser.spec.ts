@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { MessageConnection } from '../src/browser/connection.js'
 import { ExtensionBridge, pipeName, syncTree } from '../src/browser/extension-bridge.js'
-import { BrowserLanes, checkUrl, describeSnapshot, formatItems, type Tab } from '../src/browser/lane.js'
+import { BrowserLanes, checkUrl, describeSnapshot, formatItems, jpegSize, type Tab } from '../src/browser/lane.js'
 import { parsePageKeys, type PageSnapshot } from '../src/browser/page.js'
 import { DesktopRouter } from '../src/hidden-desktop.js'
 import type { HelperEvent, HelperLike } from '../src/helper-client.js'
@@ -233,8 +233,8 @@ describe('background desktop router', () => {
 
 describe('prompt', () => {
   it('points web work at the browser tool and explains the background desktop', () => {
-    expect(promptText('allow-all', { browser: true })).toContain('prefer the browser tool')
-    expect(promptText('allow-all')).not.toContain('prefer the browser tool')
+    expect(promptText('allow-all', { browser: true })).toContain('select lane "user"')
+    expect(promptText('allow-all')).not.toContain('select lane "user"')
     expect(promptText('allow-all', { workMode: 'background' })).toContain('hidden background desktop')
     expect(promptText('allow-all', { workMode: 'quiet' })).not.toContain('hidden background desktop')
   })
@@ -267,5 +267,22 @@ describe('extension folder sync', () => {
     expect(existsSync(join(to, 'stale.js'))).toBe(false)
     expect(existsSync(join(to, 'old'))).toBe(false)
     expect(statSync(to).birthtimeMs).toBe(born)
+  })
+})
+
+describe('jpegSize', () => {
+  it('reads actual width and height from a JPEG SOF0 header', () => {
+    // Minimal SOI + APP0 + SOF0 (1265x631) + EOI
+    const buf = Uint8Array.from([
+      0xFF, 0xD8,
+      0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+      0xFF, 0xC0, 0x00, 0x0B, 0x08,
+      (631 >> 8) & 0xFF, 631 & 0xFF,
+      (1265 >> 8) & 0xFF, 1265 & 0xFF,
+      0x03, 0x01, 0x11, 0x00,
+      0xFF, 0xD9,
+    ])
+    expect(jpegSize(buf)).toEqual({ width: 1265, height: 631 })
+    expect(jpegSize(Uint8Array.from([0, 1, 2]))).toBeUndefined()
   })
 })

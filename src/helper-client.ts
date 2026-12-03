@@ -265,9 +265,17 @@ export class HelperClient implements HelperLike {
         entry.reject(new Error(`computer-use helper exited (code ${String(code)})`))
         this.pending.delete(id)
       }
+      const hadOverlay = this.overlayChildren.delete(child)
+      const hadCard = this.cardChildren.delete(child)
+      if (!this.disposed) {
+        const reason = code === null ? 'killed' : String(code)
+        for (const listener of this.listeners) {
+          try { listener({ event: 'helper_exit', reason }) } catch { /* listener bug */ }
+        }
+      }
       // Starting a replacement restores orphaned HWND snapshots before ready.
       // No retry loop: a helper that fails at startup has no cardChildren entry.
-      if ((this.cardChildren.has(child) || this.overlayChildren.has(child)) && (!this.disposed || code !== 0)) {
+      if ((hadCard || hadOverlay) && (!this.disposed || code !== 0)) {
         const recovery = this.disposed ? new HelperClient(this.log) : this
         void recovery.call('window_recover')
           .catch(error => { if (!recovery.disposed) this.log(`recover host window: ${String(error)}`) })

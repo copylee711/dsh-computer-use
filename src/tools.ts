@@ -12,7 +12,7 @@ import { renderMacroActions, type MacroStore } from './macros.js'
 import { SKILL_MAX_CHARS, type SkillStore } from './skills.js'
 import type { UiElement } from './target.js'
 import type { ScreenshotDetail } from './coords.js'
-import { ACTIONS, Computer, UNCHANGED_TEXT, type ActionInput, type CallContext, type Shot, type WindowInfo } from './computer.js'
+import { ACTIONS, Computer, UNCHANGED_TEXT, ocrLabelBoxes, type ActionInput, type CallContext, type Shot, type WindowInfo } from './computer.js'
 import { CONTROL_STOPPED_MESSAGE } from './overlay.js'
 import { pickResult } from './collab.js'
 import { describeSnapshot, type BrowserLanes, type LaneKind, type Tab } from './browser/lane.js'
@@ -112,12 +112,13 @@ export function capObservation(text: string, maxChars = OBSERVATION_MAX_CHARS, m
   return out.join('\n')
 }
 
-async function withShot(host: ToolHost, text: string, shot: Shot | 'unchanged' | undefined, call: CallContext): Promise<Value> {
+async function withShot(host: ToolHost, text: string, shot: Shot | 'unchanged' | undefined, call: CallContext, view: 'full' | 'zoom' = 'full'): Promise<Value> {
   if (shot === undefined) return { text }
   if (shot === 'unchanged') return { text: `${text}
 ${UNCHANGED_TEXT}` }
   if (!call.vision) return { text: `${text}\n(The current model cannot view images; use ui_elements to read the screen.)` }
   const ref = await host.saveImage(shot, 'screenshot.jpg')
+  if (view === 'zoom') return { text, image: toJson(ref) }
   return { text: `${text}\nScreenshot ${shot.width}x${shot.height} attached; use its pixel coordinates for the next actions.`, image: toJson(ref) }
 }
 
@@ -208,7 +209,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       return computer.lease.withLease(call.session, call.signal, async () => {
         try {
           const outcome = await computer.run(input, call)
-          if (outcome.image) return withShot(host, outcome.text, outcome.image, call)
+          if (outcome.image) return withShot(host, outcome.text, outcome.image, call, input.action === 'zoom' && !outcome.skipped ? 'zoom' : 'full')
           if (input.action === 'screenshot' || input.action === 'zoom') return { text: outcome.text }
           const fb = input.feedback ?? 'auto'
           if (fb === 'none' || fb === 'state') {
@@ -322,7 +323,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       const summary = failure === undefined
         ? `All ${actions.length} actions done.\n${done}`
         : `Stopped: ${failure}${done ? `\nCompleted before it:\n${done}` : ''}\nRemaining actions were skipped.`
-      if (endedWithZoom && failure === undefined) return zoomed ? withShot(host, summary, zoomed, call) : { text: summary }
+      if (endedWithZoom && failure === undefined) return zoomed ? withShot(host, summary, zoomed, call, 'zoom') : { text: summary }
       // A failed batch always shows the screen: the model has to see where it stopped.
       if (failure === undefined && finish === 'none') return { text: `${summary}\n${await computer.describeForeground()}` }
       if (failure === undefined && finish === 'text') {
@@ -571,7 +572,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       const { action, hwnd, name } = args as { action: string; hwnd?: number; name?: string }
       if (action === 'list') {
         const rows = await computer.windows()
-        const lines = await Promise.all(rows.map(async win => `hwnd=${win.hwnd} | ${win.exe} | "${win.title.slice(0, 70)}"${win.foreground ? ' | FOREGROUND' : ''}${win.minimized ? ' | minimized' : ` | ${await computer.windowBox(win)}`}${isHostWindow(win) ? ' | (your own DeepSeek Harness chat window)' : ''}${ORIGIN[computer.origin(win) ?? ''] ?? ''}`))
+        const lines = await Promise.all(rows.map(async win => `hwnd=${win.hwnd} | ${win.exe} | "${win.title.slice(0, 70)}"${win.foreground ? ' | FOREGROUND' : ''}${win.elevated ? ' | elevated (admin)' : ''}${win.minimized ? ' | minimized' : ` | ${await computer.windowBox(win)}`}${isHostWindow(win) ? ' | (your own DeepSeek Harness chat window)' : ''}${ORIGIN[computer.origin(win) ?? ''] ?? ''}`))
         const tray = (await computer.backgroundApps()).filter(win => win.tray && !isHostWindow(win))
         if (tray.length > 0) lines.push(`Running in the system tray without a window (open_application restores them; never relaunch them): ${tray.map(win => `${win.exe} ("${win.title.slice(0, 30)}")`).join(', ')}`)
         return { text: lines.join('\n') || 'No windows.' }
@@ -606,6 +607,9 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           const result = await computer.focus(target)
           text = result.focused ? `Focused ${target.exe} ("${target.title.slice(0, 60)}").` : `Windows refused to focus ${target.exe}; try clicking it.`
         } else {
+          if (target.elevated) {
+            throw new Error(`Cannot ${action} ${target.exe} ("${target.title.slice(0, 60)}"): it is running as administrator (elevated), so Windows UIPI blocks window commands from this non-elevated plugin.`)
+          }
           await computer.helper.call('window_cmd', { hwnd: target.hwnd, op: action })
           text = `${action} ${target.exe} ("${target.title.slice(0, 60)}") done.`
         }
@@ -626,7 +630,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       diff: { type: 'boolean', description: 'Incremental UIA diff: return only added, changed, and removed controls since the last read of this window (captures baseline on first call).' },
       marks: { type: 'boolean', description: 'Return a Set-of-Marks numbered screenshot alongside the element list so you can target controls by "#1", "#2", ...' },
       text: { type: 'boolean', description: 'Return the window\'s text content instead of the element list.' },
-      ocr: { type: 'boolean', description: 'Recognize visible text lines and clickable center coordinates via built-in Windows OCR.' },
+      ocr: { type: 'boolean', description: 'Recognize visible text lines with center coordinates. Supply query to locate every exact occurrence of a label within those lines.' },
       cdp: { type: 'boolean', description: 'Inspect visible DOM controls directly over a local Chrome/Edge CDP port when enabled in settings (falls back cleanly if unavailable).' },
       tail: { type: 'integer', description: 'text: how many characters from the end to return (default 4000, max 20000); new content is usually at the end.' },
       include_text: { type: 'boolean', description: 'Also list static text elements.' },
@@ -686,11 +690,17 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           if (result.exe) computer.assertReadable(call, result as WindowInfo, 'read OCR text from')
           const limit = Math.min(400, Math.max(10, max ?? 120))
           const lines: string[] = []
-          for (const [index, line] of (result.lines ?? []).slice(0, limit).entries()) {
+          const label = query?.trim()
+          const boxes = label ? ocrLabelBoxes(result.lines ?? [], label) : result.lines ?? []
+          for (const [index, line] of boxes.slice(0, limit).entries()) {
             const center = await computer.toModel({ x: line.x + line.width / 2, y: line.y + line.height / 2 })
-            lines.push(`[${index}] "${line.text}" @ (${center.x}, ${center.y})${center.offscreen ? ' other display' : ''}`)
+            const context = 'lineText' in line && typeof line.lineText === 'string' && line.lineText !== line.text
+              ? ` in "${line.lineText.slice(0, 120)}"` : ''
+            lines.push(`[${index}] "${line.text}" @ (${center.x}, ${center.y})${center.offscreen ? ' other display' : ''}${context}`)
           }
-          const head = `${result.exe ?? 'screen'} — "${String(result.title ?? '').slice(0, 80)}": ${result.lines?.length ?? 0} OCR lines (${result.language || 'auto'}).`
+          const kind = label ? `OCR matches for "${label}"` : 'OCR lines'
+          const head = `${result.exe ?? 'screen'} — "${String(result.title ?? '').slice(0, 80)}": ${boxes.length} ${kind} (${result.language || 'auto'}).`
+          if (label && !boxes.length) return { text: head }
           return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} No readable text found by Windows OCR.` }
         }
         if (text === true) return { text: await windowText(computer, call, hwnd, tail) }

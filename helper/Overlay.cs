@@ -828,7 +828,7 @@ namespace DshComputerUse
         public static void Status(string newStatus)
         {
             if (thread == null || !visible) return;
-            Ui(delegate { status = newStatus; RenderPill(); });
+            UiWithin(delegate { status = newStatus; RenderPill(); }, 0);
         }
 
         /** Latest host-provided reasoning, brief reply text, and recent operations, oldest first. */
@@ -885,18 +885,18 @@ namespace DshComputerUse
         {
             if (thread == null) return;
             if (value) SkipWaitRequested = false;
-            Ui(delegate
+            UiWithin(delegate
             {
                 petWaiting = value;
                 if (value) { petWaitingSince = DateTime.UtcNow; lastPhaseSec = -1; }
                 if (visible) RenderPill();
-            });
+            }, 0);
         }
 
         public static void SetPhase(string phase)
         {
             if (thread == null) return;
-            Ui(delegate
+            UiWithin(delegate
             {
                 string next = phase ?? "";
                 if (petPhase != next)
@@ -906,7 +906,7 @@ namespace DshComputerUse
                     lastPhaseSec = -1;
                 }
                 if (visible && !petFinished) RenderPill();
-            });
+            }, 0);
         }
 
         public static void Hide()

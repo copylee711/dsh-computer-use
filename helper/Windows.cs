@@ -11,6 +11,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -22,6 +23,32 @@ namespace DshComputerUse
 {
     internal static class Windows
     {
+        static readonly bool SelfElevated = CheckSelfElevated();
+
+        static bool CheckSelfElevated()
+        {
+            try { return new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator); }
+            catch (Exception) { return false; }
+        }
+
+        public static bool IsElevatedBlocked(uint pid)
+        {
+            if (SelfElevated || pid <= 4 || pid == (uint)Process.GetCurrentProcess().Id) return false;
+            IntPtr h = Native.OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero) return Marshal.GetLastWin32Error() == 5;
+            try
+            {
+                IntPtr tok;
+                if (Native.OpenProcessToken(h, 0x0008, out tok))
+                {
+                    Native.CloseHandle(tok);
+                    return false;
+                }
+                return Marshal.GetLastWin32Error() == 5;
+            }
+            finally { Native.CloseHandle(h); }
+        }
+
         public static string ExePath(uint pid)
         {
             IntPtr h = Native.OpenProcess(0x1000, false, pid);
@@ -54,6 +81,7 @@ namespace DshComputerUse
             d["x"] = rc.Left; d["y"] = rc.Top; d["width"] = rc.Right - rc.Left; d["height"] = rc.Bottom - rc.Top;
             d["minimized"] = Native.IsIconic(hwnd);
             d["maximized"] = Native.IsZoomed(hwnd);
+            if (IsElevatedBlocked(pid)) d["elevated"] = true;
             return d;
         }
 

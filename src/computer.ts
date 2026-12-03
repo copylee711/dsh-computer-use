@@ -103,6 +103,8 @@ export interface WindowInfo extends WindowLike {
   foreground?: boolean
   /** On the background desktop (programs the agent started in background mode): never on the user's screen. */
   hidden?: boolean
+  /** Running with administrator privileges while this plugin is non-elevated (Windows UIPI blocks input/window control). */
+  elevated?: boolean
 }
 
 export interface Shot {
@@ -215,6 +217,46 @@ export interface OcrLine extends OcrBox {
   words: OcrBox[]
 }
 
+/** Exact label bounds, including labels Windows OCR split into several words. */
+export function ocrLabelBoxes(lines: OcrLine[], label: string): Array<OcrBox & { lineText: string }> {
+  const compact = (text: string) => text.replace(/\s+/g, '').toLowerCase()
+  const stripEdgeMarks = (text: string) => text.replace(/^[\s:：,，.。;；!?！？↑↓▲▼▾▴()（）[\]【】]+|[\s:：,，.。;；!?！？↑↓▲▼▾▴()（）[\]【】]+$/g, '')
+  const wanted = compact(label)
+  const boxes: Array<OcrBox & { lineText: string }> = []
+  if (!wanted) return boxes
+  for (const line of lines) {
+    if (compact(line.text) === wanted || stripEdgeMarks(compact(line.text)) === wanted) {
+      boxes.push({ ...line, text: label, lineText: line.text })
+      continue
+    }
+    const words = line.words ?? []
+    for (let start = 0; start < words.length; start++) {
+      let joined = ''
+      let matched = false
+      for (let end = start; end < words.length; end++) {
+        joined += compact(words[end]!.text)
+        if (!wanted.startsWith(joined)) break
+        if (joined !== wanted) continue
+        const span = words.slice(start, end + 1)
+        const x = Math.min(...span.map(w => w.x))
+        const y = Math.min(...span.map(w => w.y))
+        boxes.push({ text: label, lineText: line.text, x, y,
+          width: Math.max(...span.map(w => w.x + w.width)) - x,
+          height: Math.max(...span.map(w => w.y + w.height)) - y })
+        matched = true
+        break
+      }
+      if (!matched) {
+        const w = words[start]!
+        if (stripEdgeMarks(compact(w.text)) === wanted) {
+          boxes.push({ text: label, lineText: line.text, x: w.x, y: w.y, width: w.width, height: w.height })
+        }
+      }
+    }
+  }
+  return boxes
+}
+
 export interface OcrResult extends Partial<WindowInfo> {
   language: string
   text: string
@@ -235,7 +277,7 @@ const KEYBOARD = new Set<Action>(['type', 'key', 'hold_key'])
 const UNCHANGED_DIFF = 0.0005
 
 /** Text returned instead of an identical screenshot. */
-export const UNCHANGED_TEXT = 'The screen looks exactly as in your previous screenshot: the action had no visible effect.'
+export const UNCHANGED_TEXT = 'Compared with the previous screenshot, the action had no visible effect. If a click missed, locate the intended control by name or marks. For visible text use ui_elements({ocr:true, query:"label"}) to get its exact position and surrounding text before retrying.'
 
 /** How long a named control may take to appear before the action gives up. */
 const TARGET_WAIT_MS = 3000
@@ -869,11 +911,19 @@ export class Computer {
     if (covered) throw new Error('Blocked: the focused control is inside an area the user marked off-limits (a red "禁区" outline) for the rest of this turn. Do not send keys to it; find another way or ask the user in chat.')
   }
 
+  private assertNotElevated(win: WindowInfo | undefined, verb: string): void {
+    if (!win?.elevated) return
+    throw new Error(
+      `Cannot ${verb} ${win.exe || 'this window'} ("${win.title.slice(0, 60)}"): it is running as administrator (elevated), so Windows UIPI silently blocks input from this non-elevated plugin. Hand this step to the user with show_user, or run DeepSeek Harness as administrator.`,
+    )
+  }
+
   private async checkPointer(call: CallContext, point: Point | undefined, verb: string): Promise<WindowInfo | undefined> {
     const target = point ?? await this.cursor()
     await this.guardNoGo(target)
     const hit = await this.windowAt(target)
     this.checkWebContent(await this.assertAllowed(call, hit, verb), target)
+    this.assertNotElevated(hit, verb)
     if (point && this.settings().windowChangeGuard && this.lastShotWindow) {
       const snap = this.lastShotWindow
       const cur = await this.foreground().catch(() => undefined)
@@ -896,6 +946,7 @@ export class Computer {
     await this.guardNoGoFocus()
     const window = await this.foreground()
     const tab = await this.assertAllowed(call, window, verb)
+    this.assertNotElevated(window, verb)
     if (tab && !tab.contentFocused) throw new Error('Focus a control in the work tab’s page before sending keyboard input.')
     return window
   }
@@ -1079,6 +1130,9 @@ export class Computer {
     if (!isIdQuery && inWindow.length + inPopups.length <= 20) {
       const ocr = await this.ocr(hwnd).catch(() => undefined)
       if (ocr && Array.isArray(ocr.lines) && ocr.lines.length > 0) {
+        const labels = ocrLabelBoxes(ocr.lines, parsed.name).map(box => ({ ...box, role: 'Text', name: box.text }))
+        const exactLabel = matchTarget(labels, target)
+        if (exactLabel.kind !== 'missing') return exactLabel
         const ocrElements: UiElement[] = []
         for (const line of ocr.lines) {
           ocrElements.push({ role: 'Text', name: line.text, x: line.x, y: line.y, width: line.width, height: line.height })
@@ -1694,6 +1748,7 @@ export class Computer {
         // Anthropic's schema passes click modifiers in `text`.
         const modifiers = parseModifiers(input.modifiers ?? input.text)
         const clickHwnd = named?.window.hwnd ?? hitWin?.hwnd
+        let pointedControl = ''
         const retryAfterUia = action === 'left_click' && modifiers.length === 0 && this.hadRecentUiaClickAt(p, call.session, clickHwnd)
         if (action === 'left_click' && named && modifiers.length === 0 && !retryAfterUia) {
           const semantic = named.element.role === 'Edit' || named.element.editable ? 'focus' : 'invoke'
@@ -1736,6 +1791,10 @@ export class Computer {
               skipped: true,
             }
           }
+          if (hit?.role) {
+            const name = hit.name?.replace(/\s+/g, ' ').trim().slice(0, 60)
+            pointedControl = ` UIA at that point before the click: ${hit.role}${name ? ` "${name}"` : ''}.`
+          }
         }
         if (named) p = await this.namedClickPoint(call, input.target!, named)
         const labelCoord = input.coordinate
@@ -1753,7 +1812,7 @@ export class Computer {
         const repeat = this.noteClick(clickedAt, clickRes?.repeat, 'physical', { session: call.session, ...(clickHwnd !== undefined ? { hwnd: clickHwnd } : {}) })
         const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
         const fallbackNote = retryAfterUia ? ' (physical click after prior UIA invoke at same spot)' : ''
-        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${fallbackNote}${repeatHint}` }
+        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${pointedControl}${fallbackNote}${repeatHint}` }
       }
       case 'left_click_drag': {
         const from = await this.point(input.start_coordinate, 'start_coordinate')

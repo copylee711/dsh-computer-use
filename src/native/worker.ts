@@ -19,6 +19,7 @@ const shcore = koffi.load('shcore.dll')
 const gdiplus = koffi.load('gdiplus.dll')
 const ole32 = koffi.load('ole32.dll')
 const kernel32 = koffi.load('kernel32.dll')
+const advapi32 = koffi.load('advapi32.dll')
 const dwmapi = koffi.load('dwmapi.dll')
 
 const RECT = koffi.struct('RECT', { left: 'int32_t', top: 'int32_t', right: 'int32_t', bottom: 'int32_t' })
@@ -68,6 +69,9 @@ const GetWindowThreadProcessId = user32.func('uint32_t __stdcall GetWindowThread
 const EnumWindows = user32.func('int __stdcall EnumWindows(EnumWindowsProc *proc, intptr_t data)')
 const DwmGetWindowAttribute = dwmapi.func('int32_t __stdcall DwmGetWindowAttribute(void *hwnd, uint32_t attribute, void *value, uint32_t size)')
 const OpenProcess = kernel32.func('void * __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)')
+const GetCurrentProcess = kernel32.func('void * __stdcall GetCurrentProcess()')
+const OpenProcessToken = advapi32.func('int __stdcall OpenProcessToken(void *process, uint32_t access, _Out_ void **token)')
+const GetTokenInformation = advapi32.func('int __stdcall GetTokenInformation(void *token, int infoClass, void *info, uint32_t len, _Out_ uint32_t *outLen)')
 const QueryFullProcessImageNameW = kernel32.func('int __stdcall QueryFullProcessImageNameW(void *process, uint32_t flags, void *name, _Inout_ uint32_t *size)')
 const CloseHandle = kernel32.func('int __stdcall CloseHandle(void *handle)')
 const GetDpiForMonitor = shcore.func('int32_t __stdcall GetDpiForMonitor(void *monitor, int type, _Out_ uint32_t *x, _Out_ uint32_t *y)')
@@ -348,6 +352,33 @@ function bounds(hwnd: bigint): Rect {
   return { left: frame.readInt32LE(0), top: frame.readInt32LE(4), right: frame.readInt32LE(8), bottom: frame.readInt32LE(12) }
 }
 
+const SELF_ELEVATED = (() => {
+  try {
+    const tok: [unknown] = [null]
+    if (!OpenProcessToken(GetCurrentProcess(), 0x0008 /* TOKEN_QUERY */, tok) || !tok[0]) return false
+    try {
+      const buf = Buffer.alloc(4)
+      const outLen = [0]
+      // TokenElevation = 20
+      return Boolean(GetTokenInformation(tok[0], 20, buf, 4, outLen)) && buf.readUInt32LE(0) !== 0
+    } finally { CloseHandle(tok[0]) }
+  } catch { return false }
+})()
+
+function isElevatedBlocked(pid: number): boolean {
+  if (SELF_ELEVATED || pid <= 4 || pid === process.pid) return false
+  const h = OpenProcess(0x1000, 0, pid)
+  if (!h) return GetLastError() === 5
+  try {
+    const tok: [unknown] = [null]
+    if (OpenProcessToken(h, 0x0008, tok)) {
+      if (tok[0]) CloseHandle(tok[0])
+      return false
+    }
+    return GetLastError() === 5
+  } finally { CloseHandle(h) }
+}
+
 /** Same fields as Windows.Describe in the C# helper; {} for no window. */
 function describe(hwnd: bigint): Record<string, unknown> {
   if (!hwnd || !IsWindow(hwnd)) return {}
@@ -357,10 +388,12 @@ function describe(hwnd: bigint): Record<string, unknown> {
   const className = utf16((b, max) => GetClassNameW(hwnd, b, max) as number, 256)
   const rc = bounds(hwnd)
   const path = exePath(pid)
+  const elevated = isElevatedBlocked(pid)
   return {
     hwnd: Number(hwnd), title, className, pid, exe: path ? win32.basename(path) : '', path,
     x: rc.left, y: rc.top, width: rc.right - rc.left, height: rc.bottom - rc.top,
     minimized: Boolean(IsIconic(hwnd)), maximized: Boolean(IsZoomed(hwnd)),
+    ...(elevated ? { elevated: true } : {}),
   }
 }
 

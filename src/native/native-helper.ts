@@ -47,7 +47,14 @@ export class NativeHelper implements HelperLike {
     private readonly enabled: () => boolean = () => true,
     /** null: no koffi.node, every command goes to the C# helper. */
     private readonly koffiPath: string | null = findKoffi() ?? null,
-  ) {}
+  ) {
+    this.fallback.onEvent(event => {
+      if (event.event === 'helper_exit') {
+        this.overlay = false
+        this.cards.clear()
+      }
+    })
+  }
 
   get available(): boolean { return this.koffiPath !== null && !this.broken && this.enabled() }
 

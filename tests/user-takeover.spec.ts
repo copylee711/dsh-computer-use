@@ -206,4 +206,22 @@ describe('Real-time user takeover sensing & semantic feedback (0.12.0)', () => {
     expect(out.text).toContain('Stopped:')
     expect(out.image).toBeDefined()
   })
+
+  it('re-shows the pet bar and restores no-go zones after the helper exits mid-control', async () => {
+    const { emit, overlay, calls } = makeHarness({ hostWindow: 'pet' })
+    await overlay.begin(undefined, '打开网页')
+    await overlay.setNoGo([{ x: 10, y: 20, width: 100, height: 40 }])
+    const showsBefore = calls.filter(c => c.cmd === 'overlay_show').length
+    expect(showsBefore).toBe(1)
+
+    emit({ event: 'helper_exit', reason: 'killed' })
+    await new Promise(r => setTimeout(r, 20))
+    await overlay.begin(undefined, '继续操作')
+
+    expect(calls.filter(c => c.cmd === 'overlay_show').length).toBeGreaterThanOrEqual(2)
+    const lastShowIdx = calls.map(c => c.cmd).lastIndexOf('overlay_show')
+    const afterShow = calls.slice(lastShowIdx + 1).map(c => c.cmd)
+    expect(afterShow).toContain('nogo_show')
+    expect(afterShow).toContain('pet_update')
+  })
 })

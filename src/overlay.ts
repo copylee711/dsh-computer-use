@@ -171,6 +171,8 @@ export class OverlayController {
   private ending: Promise<void> | undefined
   private workTab: string | undefined
   private starting: Promise<void> | undefined
+  private helperLost = false
+  private reattaching: Promise<void> | undefined
   private stopping = false
   private readonly waitSkippers = new Set<() => void>()
   private readonly stoppedAgents = new WeakSet<object>()
@@ -225,6 +227,16 @@ export class OverlayController {
     private readonly iconPath = '',
   ) {
     helper.onEvent(event => {
+      if (event.event === 'helper_exit') {
+        if (!this.visible || this.stopping) {
+          this.helperLost = false
+          return
+        }
+        this.helperLost = true
+        this.log(`computer-use helper exited while overlay was active (${event.reason ?? 'unknown'}); restoring overlay`)
+        void this.reattachOverlay()
+        return
+      }
       if (event.event === 'stop') this.stopControl(event.reason ?? 'user')
       else if (event.event === 'skip_wait') this.skipActiveWaits()
       else if (event.event === 'pause') this.paused = true
@@ -521,6 +533,7 @@ export class OverlayController {
     }
     await this.ending
     await this.starting
+    await this.reattaching
     if (agent && this.stoppedAgents.has(agent)) {
       throw new Error(CONTROL_STOPPED_MESSAGE)
     }
@@ -535,11 +548,15 @@ export class OverlayController {
     const settings = this.settings()
     if (!this.visible) {
       this.visible = true
+      this.helperLost = false
       this.paused = false
       this.userActions = []
       this.starting = this.start(agent, status, settings)
       try { await this.starting } finally { this.starting = undefined }
       return
+    }
+    if (this.helperLost) {
+      await this.reattachOverlay(status)
     }
     if (settings.hostWindow === 'pet' && !this.hostWindows.some(win => win.mode === 'card')) await this.cardIfShown()
     if (this.hostWindows.some(win => win.mode === 'card') && settings.cardOpacity !== this.cardOpacity) {
@@ -548,6 +565,61 @@ export class OverlayController {
     }
     void this.helper.call('overlay_phase', { phase: 'tool' }).catch(() => {})
     await this.status(status)
+  }
+
+  private async showOverlay(status: string, settings: OverlaySettings): Promise<boolean> {
+    const pet = settings.hostWindow === 'pet'
+    if (!settings.overlay && !pet) return true
+    try {
+      await this.helper.call('overlay_show', {
+        label: pet ? `${settings.overlayLabel || 'DeepSeek Harness'} 正在操控` : `${settings.overlayLabel || 'DeepSeek Harness'} 正在操控你的电脑`,
+        status,
+        icon: this.iconPath,
+        iconLight: this.iconPath.replace(/deepseek-white\.png$/, 'deepseek-black.png'),
+        idleMs: settings.userIdleMs,
+        glow: settings.overlay,
+        pet,
+        petSize: settings.petSize,
+        petOpacity: settings.cardOpacity,
+        thinking: this.thinking,
+      })
+      return true
+    } catch (error) {
+      this.log(`overlay: ${String(error)}`)
+      return false
+    }
+  }
+
+  private reattachOverlay(status?: string): Promise<void> {
+    if (this.reattaching) return this.reattaching
+    const work = (async () => {
+      if (!this.visible || this.stopping || !this.helperLost) return
+      const settings = this.settings()
+      const ok = await this.showOverlay(status ?? this.steps.at(-1) ?? '', settings)
+      if (!ok) return
+      this.helperLost = false
+      if (!this.visible || this.stopping) {
+        await this.helper.call('overlay_hide').catch(() => {})
+        return
+      }
+      if (this.noGoZones.length > 0) {
+        await this.helper.call('nogo_show', { rects: this.noGoZones.map(z => [z.x, z.y, z.width, z.height]) }).catch(() => {})
+      }
+      if (this.paused) {
+        await this.helper.call('overlay_pause', { paused: true }).catch(() => {})
+      }
+      if (settings.hostWindow === 'pet' && (this.steps.length > 0 || this.thinking || this.reply)) {
+        await this.helper.call('pet_update', {
+          thinking: this.thinking.trim(),
+          ...(this.reply.trim() ? { reply: this.reply.trim() } : {}),
+          steps: this.steps,
+          total: this.stepTotal,
+        }).catch(() => {})
+      }
+    })()
+    this.reattaching = work
+    void work.finally(() => { if (this.reattaching === work) this.reattaching = undefined })
+    return work
   }
 
   private async start(agent: CancellableAgent | undefined, status: string, settings: OverlaySettings): Promise<void> {
@@ -572,18 +644,7 @@ export class OverlayController {
       if (this.streamAgent !== agent) this.thinking = ''
       this.steps = status ? [status] : []
       this.stepTotal = this.steps.length
-      await this.helper.call('overlay_show', {
-        label: pet ? `${settings.overlayLabel || 'DeepSeek Harness'} 正在操控` : `${settings.overlayLabel || 'DeepSeek Harness'} 正在操控你的电脑`,
-        status,
-        icon: this.iconPath,
-        iconLight: this.iconPath.replace(/deepseek-white\.png$/, 'deepseek-black.png'),
-        idleMs: settings.userIdleMs,
-        glow: settings.overlay,
-        pet,
-        petSize: settings.petSize,
-        petOpacity: settings.cardOpacity,
-        thinking: this.thinking,
-      }).catch(error => this.log(`overlay: ${String(error)}`))
+      await this.showOverlay(status, settings)
     }
   }
 
@@ -709,6 +770,7 @@ export class OverlayController {
     this.cancelReplyHandoff()
     this.agent = undefined
     this.paused = false
+    this.helperLost = false
     this.demoActions = undefined
     this.holds = 0
     this.feedbackNote = ''
@@ -722,6 +784,7 @@ export class OverlayController {
     }
     if (!this.visible) return this.ending
     this.visible = false
+    if (this.reattaching) await this.reattaching
     if (this.pushTimer) { clearTimeout(this.pushTimer); this.pushTimer = undefined }
     // The progress card says "done" for a moment; a stop by the user hides at once.
     this.ending = (async () => {

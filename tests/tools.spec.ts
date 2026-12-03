@@ -19,9 +19,10 @@ const HOST = { ...CHROME, hwnd: 22, exe: 'DeepSeek Harness.exe', title: 'chat �
 
 class FakeHelper implements HelperLike {
   calls: Array<{ cmd: string; args: Record<string, unknown> }> = []
-  foreground = CHROME
+  foreground: typeof CHROME & { elevated?: boolean } = CHROME
+  windowList?: Array<typeof CHROME & { elevated?: boolean }>
   failOn = ''
-  hit?: typeof CHROME
+  hit?: typeof CHROME & { elevated?: boolean }
   tab: BrowserTab | null = null
   acted = false
   /** UI Automation elements the window reports; a function lets a test change them between looks. */
@@ -41,7 +42,7 @@ class FakeHelper implements HelperLike {
       browser_tab: this.tab,
       act: { performed: this.acted },
       focus: { focused: true },
-      windows: [CHROME, HOST],
+      windows: this.windowList ?? [CHROME, HOST],
       cursor: { x: 10, y: 10 },
       text: { ...this.foreground, ...this.windowText },
       ocr: { ...this.foreground, x: 0, y: 0, width: 2560, height: 1600, ...this.ocrResult },
@@ -749,6 +750,7 @@ describe('one call for a whole sequence', () => {
     const value = await t.run('computer_batch', { actions: [{ action: 'key', text: 'ctrl+l' }, { action: 'zoom', region: [0, 0, 400, 300] }] })
     expect(value.text).toContain('All 2 actions done')
     expect(value.image).toBeDefined()
+    expect(value.text).not.toContain('use its pixel coordinates')
     expect(t.helper.calls.filter(c => c.cmd === 'screenshot')).toHaveLength(1)
     await expect(t.run('computer_batch', { actions: [{ action: 'zoom', region: [0, 0, 400, 300] }, { action: 'key', text: 'Return' }] })).resolves.toMatchObject({ text: expect.stringContaining('only allowed as the last action') })
   })
@@ -840,6 +842,7 @@ describe('screenshot budget and deduplication (#15)', () => {
 
     const forcedZoom = await t.run('computer', { action: 'zoom', region: [0, 0, 400, 300], force: true })
     expect(forcedZoom.image).toBeDefined()
+    expect(forcedZoom.text).not.toContain('use its pixel coordinates')
     expect(lastShotArgs()?.compare).toBeUndefined()
   })
 
@@ -926,6 +929,32 @@ describe('Windows OCR fallback and interpreter launch guard', () => {
     expect(res.text).toContain('"取消" @ (')
   })
 
+  it('locates both occurrences of a split OCR label and distinguishes their rows', async () => {
+    const t = setup({ mode: 'allow-all' })
+    const row = (before: string, x: number, y: number) => ({
+      text: before + '被引', x: x - 70, y, width: 95, height: 14,
+      words: [
+        { text: before, x: x - 70, y, width: 54, height: 14 },
+        { text: '被', x, y, width: 13, height: 14 },
+        { text: '引', x: x + 13, y, width: 12, height: 14 },
+      ],
+    })
+    t.helper.ocrResult = {
+      language: 'zh-Hans-CN',
+      text: '',
+      lines: [
+        row('发表时间', 961, 413),
+        row('表头', 1094, 462),
+        { text: 'Sort: Cited↓', x: 200, y: 100, width: 120, height: 14, words: [{ text: 'Sort:', x: 200, y: 100, width: 45, height: 14 }, { text: 'Cited↓', x: 255, y: 100, width: 65, height: 14 }] },
+      ],
+    }
+    const result = await t.run('ui_elements', { ocr: true, query: '被引' })
+    expect(result.text).toContain('"被引" @ (516, 223) in "发表时间被引"')
+    expect(result.text).toContain('"被引" @ (586, 249) in "表头被引"')
+    expect((await t.run('ui_elements', { ocr: true, query: 'Cited' })).text).toContain('"Cited" @ (152, 57) in "Sort: Cited↓"')
+    expect((await t.run('ui_elements', { ocr: true, query: '搜索' })).text).toContain('0 OCR matches')
+  })
+
   it('falls back to Windows OCR when ui_elements text=true finds no UIA text', async () => {
     const t = setup({ mode: 'allow-all' })
     t.helper.windowText = { text: '', length: 0, truncated: false, source: 'none' }
@@ -954,5 +983,17 @@ describe('Windows OCR fallback and interpreter launch guard', () => {
     await expect(t.run('open_application', { name: 'cmd.exe /c whoami' })).rejects.toThrow(/Refused to launch command interpreter/)
     await expect(t.run('open_application', { name: 'powershell' })).rejects.toThrow(/Refused to launch command interpreter/)
     expect(t.helper.calls.some(c => c.cmd === 'launch')).toBe(false)
+  })
+
+  it('reports elevated (UIPI) windows clearly instead of silently swallowing clicks and maximize', async () => {
+    const t = setup({ mode: 'allow-all', autoScreenshot: false })
+    const adminWin = { ...CHROME, hwnd: 5555, exe: 'geek64.exe', title: 'Geek Uninstaller', elevated: true }
+    t.helper.windowList = [adminWin, HOST]
+    t.helper.foreground = adminWin
+    const list = await t.run('windows', { action: 'list' })
+    expect(list.text).toContain('elevated (admin)')
+    await expect(t.run('windows', { action: 'maximize', hwnd: 5555 })).rejects.toThrow(/UIPI/)
+    await expect(t.run('computer', { action: 'left_click', coordinate: [400, 300] })).rejects.toThrow(/UIPI/)
+    await expect(t.run('computer', { action: 'key', text: 'ctrl+c' })).rejects.toThrow(/UIPI/)
   })
 })

@@ -52,6 +52,28 @@ export interface Tab {
 
 export interface PageShot { data: Uint8Array; width: number; height: number }
 
+/** Parse pixel dimensions from a JPEG SOF marker so reported size and click scale always match the actual image. */
+export function jpegSize(buf: Uint8Array): { width: number; height: number } | undefined {
+  if (buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8) return undefined
+  let i = 2
+  while (i + 3 < buf.length) {
+    if (buf[i] !== 0xFF) { i++; continue }
+    while (i < buf.length && buf[i] === 0xFF) i++
+    if (i >= buf.length) break
+    const marker = buf[i++]!
+    if (marker === 0xD9 || marker === 0xDA) break
+    if ((marker >= 0xD0 && marker <= 0xD7) || marker === 0x01) continue
+    if (i + 1 >= buf.length) break
+    const len = (buf[i]! << 8) | buf[i + 1]!
+    if (len < 2 || i + len > buf.length) break
+    if ((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)) {
+      if (len >= 7) return { height: (buf[i + 3]! << 8) | buf[i + 4]!, width: (buf[i + 5]! << 8) | buf[i + 6]! }
+    }
+    i += len
+  }
+  return undefined
+}
+
 const SETTLE_MS = 10_000
 /** Session of a tab the user shared and no session has used yet. */
 const SHARED = '*'
@@ -493,12 +515,18 @@ export class BrowserLanes {
     const v = m.cssVisualViewport
     const s = this.o.settings()
     const scale = Math.min(1, s.maxLongEdge / Math.max(v.clientWidth, v.clientHeight))
+    const rawDpr = await this.evaluate<number>(tab, 'window.devicePixelRatio || 1').catch(() => 1)
+    const dpr = typeof rawDpr === 'number' && Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1
     const shot = await conn.send<{ data: string }>('Page.captureScreenshot', {
       format: 'jpeg', quality: s.jpegQuality,
-      clip: { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale },
+      clip: { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale: scale / dpr },
     }, sessionId, 20_000)
-    tab.shotScale = scale
-    return { data: Buffer.from(shot.data, 'base64'), width: Math.round(v.clientWidth * scale), height: Math.round(v.clientHeight * scale) }
+    const data = Buffer.from(shot.data, 'base64')
+    const actual = jpegSize(data)
+    const width = actual?.width ?? Math.round(v.clientWidth * scale)
+    const height = actual?.height ?? Math.round(v.clientHeight * scale)
+    tab.shotScale = actual && v.clientWidth > 0 ? actual.width / v.clientWidth : scale
+    return { data, width, height }
   }
 
   async close(tab: Tab): Promise<string> {

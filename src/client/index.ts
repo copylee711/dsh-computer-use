@@ -85,6 +85,7 @@ interface Draft {
   maxLongEdge: string
   maxMegapixels: string
   jpegQuality: string
+  keepScreenshots: string
   elementFirstClick: boolean
   restorePointer: boolean
   protectPasswords: boolean
@@ -117,6 +118,7 @@ function draftFrom(value: unknown): Draft {
     maxLongEdge: String(s.maxLongEdge),
     maxMegapixels: String(Math.round(s.maxPixels / 10_000) / 100),
     jpegQuality: String(s.jpegQuality),
+    keepScreenshots: String(s.keepScreenshots),
     elementFirstClick: s.elementFirstClick,
     restorePointer: s.restorePointer,
     protectPasswords: s.protectPasswords,
@@ -138,6 +140,7 @@ function validate(d: Draft): Partial<Record<keyof Draft, string>> {
   check('maxLongEdge', 640, 3840)
   check('maxMegapixels', 0.3, 8)
   check('jpegQuality', 30, 100)
+  check('keepScreenshots', 0, 20)
   check('cdpPort', 0, 65535)
   return errors
 }
@@ -164,6 +167,7 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     maxLongEdge: Math.round(Number(d.maxLongEdge)),
     maxPixels: Math.round(Number(d.maxMegapixels) * 1_000_000),
     jpegQuality: Math.round(Number(d.jpegQuality)),
+    keepScreenshots: Math.round(Number(d.keepScreenshots)),
     elementFirstClick: d.elementFirstClick,
     restorePointer: d.restorePointer,
     protectPasswords: d.protectPasswords,
@@ -664,13 +668,16 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
       h('p', { style: S.hint },
         cache === null ? (cacheBusy ? '正在统计…' : '无法统计截图缓存。')
           : !cache.ok ? `统计失败：${cache.error ?? ''}`
-          : `本插件的截图共 ${cache.count} 张，占用 ${mb(cache.bytes)}；其中 ${cache.orphans} 张（${mb(cache.orphanBytes)}）所属会话已删除，可以安全清理。`),
-      h('p', { style: S.hint }, '仍在会话中的截图不会被删除。已删除会话留下的截图会在启动几分钟后及每 12 小时自动清理，也可以在此立即清理。'),
+          : `本插件的截图共 ${cache.count} 张，占用 ${mb(cache.bytes)}；其中 ${cache.orphans} 张（${mb(cache.orphanBytes)}）已不再需要（已被新截图替换或所属会话已删除），可以安全清理。`),
+      h('div', { style: S.grid2 },
+        h(NumberField, { label: '对话里保留的截图', unit: '张（0 = 全部保留）', value: draft.keepScreenshots, error: errors.keepScreenshots, disabled, onChange: value => edit('keepScreenshots', value) }),
+      ),
+      h('p', { style: S.hint }, '模型每次请求都会重发对话里所有截图。这里只保留最近几张，更早的换成一行文字占位（省 token），文件在几分钟后自动删除；已删除会话的截图在启动后及每 12 小时清理。'),
       h('div', { style: S.actions },
         h('button', {
           type: 'button', className: 'dshcu-btn',
           disabled: cacheBusy || !cache?.orphans, onClick: () => { void cleanCache() },
-        }, '清理已删除会话的截图'),
+        }, '立即清理不再需要的截图'),
         h('button', { type: 'button', className: 'dshcu-btn', disabled: cacheBusy, onClick: () => { void refreshCache() } }, cacheBusy ? '统计中…' : '重新统计'),
         cacheNote === null ? null : h('span', { className: 'dshcu-toast', style: cacheNote.kind === 'ok' ? S.ok : S.error }, cacheNote.text),
       ),

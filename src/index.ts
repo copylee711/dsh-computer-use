@@ -26,6 +26,7 @@ import { resolveConfig } from './settings.js'
 import { isOperating, lowestEffort, retryMalformed } from './effort.js'
 import { DIAGNOSTICS_ROUTE, PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, UPDATE_ROUTE, WINDOWS_ROUTE, diagnosticsRoute, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute, updateRoute, windowsRoute } from './routes.js'
 import { ScreenshotCache } from './screenshots.js'
+import { offloadOldScreenshots, type RetentionSession } from './retention.js'
 import { SessionGate, parentSessionChain, type AgentLineageLike, type AgentRegistryLike } from './sessions.js'
 import { createTools } from './tools.js'
 
@@ -84,6 +85,7 @@ export interface Config {
   maxLongEdge?: number
   maxPixels?: number
   jpegQuality?: number
+  keepScreenshots?: number
   blockedApps?: string[]
   pauseOnUserInput?: boolean
   reportUserActions?: boolean
@@ -191,6 +193,10 @@ export const Config: z<Config> = z.object({
   jpegQuality: z.natural().min(30).max(100).default(70).volatile().i18n({
     'zh-CN': { $description: '截图 JPEG 质量' },
     'en-US': { $description: 'Screenshot JPEG quality' },
+  }),
+  keepScreenshots: z.natural().min(0).max(20).default(2).volatile().i18n({
+    'zh-CN': { $description: '对话里保留几张截图给模型看（含最新一张）。更早的截图换成一行文字占位，不再随每次请求重发，几分钟后从磁盘删除。0 = 全部保留（旧行为）' },
+    'en-US': { $description: 'Screenshots kept as images in a conversation (including the latest). Older ones become a one-line text placeholder, are no longer resent with every request, and are deleted from disk a few minutes later. 0 keeps all (old behaviour)' },
   }),
   pauseOnUserInput: z.boolean().default(true).volatile().i18n({
     'zh-CN': { $description: '检测到你在操作时让出控制：你用键盘打字或点击鼠标/滚轮时暂停、停手后继续；你切换或打开了新窗口时，AI 重新看屏幕再决定（纯鼠标移动不会触发）' },
@@ -316,7 +322,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const first = setTimeout(sweep, 2 * 60_000)
     const every = setInterval(sweep, 12 * 60 * 60_000)
     first.unref(); every.unref()
-    return () => { clearTimeout(first); clearInterval(every) }
+    return () => { clearTimeout(first); clearInterval(every); screenshots.dispose() }
   }, 'computer-use: screenshot cleanup')
   const skills = new SkillStore(helperAssetPath('skills'))
   const macros = new MacroStore()
@@ -434,6 +440,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
   ctx.on('agent/pre-step', ({ agent }, next) => {
     syncAgent(agent as unknown as AgentLike)
+    // Older screenshots become text placeholders before the next request; their files go soon after.
+    const keep = settings().keepScreenshots
+    if (keep > 0) {
+      const offloaded = offloadOldScreenshots((agent as unknown as { session?: RetentionSession }).session, keep, log)
+      if (offloaded.length > 0) screenshots.cleanSoon()
+    }
     return next()
   })
   ctx.on('loader/volatile-update' as never, (() => syncAllAgents()) as never)

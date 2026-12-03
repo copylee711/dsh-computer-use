@@ -230,19 +230,17 @@ namespace DshComputerUse
             int x1 = Args.Int(r, "x1", 0), y1 = Args.Int(r, "y1", 0), x2 = Args.Int(r, "x2", 0), y2 = Args.Int(r, "y2", 0);
             uint down, up; Flags(Args.Str(r, "button", "left"), out down, out up);
             Overlay.Dodge(x1, y1); Overlay.Dodge(x2, y2);
-            Move(x1, y1);
             if (Overlay.ShowClickTarget) Overlay.MarkPointer(x1, y1, "拖动", 1200);
+            Move(x1, y1);
             Thread.Sleep(40);
             Send(new List<Native.INPUT> { Mouse(down, 0) });
             try
             {
                 Thread.Sleep(60);
-                int steps = Math.Max(8, Math.Min(40, (int)(Math.Sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)) / 20)));
-                for (int i = 1; i <= steps; i++)
-                {
-                    Move(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
-                    Thread.Sleep(12);
-                }
+                double dist = Math.Sqrt((double)(x2 - x1) * (x2 - x1) + (double)(y2 - y1) * (y2 - y1));
+                // Frame-paced, eased path; every step is a real move so the app sees the drag.
+                Overlay.AnimatePointer(x1, y1, x2, y2, Math.Max(240.0, Overlay.GlideDurationMs(dist) * 1.4), delegate(int ix, int iy) { Move(ix, iy); });
+                Move(x2, y2);
                 Thread.Sleep(60);
             }
             finally { Send(new List<Native.INPUT> { Mouse(up, 0) }); }
@@ -254,9 +252,18 @@ namespace DshComputerUse
         {
             int sx = 0, sy = 0;
             bool hasPos = Args.Has(r, "x");
-            if (hasPos) { sx = Args.Int(r, "x", 0); sy = Args.Int(r, "y", 0); Overlay.Dodge(sx, sy); Move(sx, sy); Thread.Sleep(30); }
-            else { Native.POINT p; if (Native.GetCursorPos(out p)) { sx = p.X; sy = p.Y; } }
-            if (Overlay.ShowClickTarget) Overlay.MarkPointer(sx, sy, "滚动", 900);
+            if (hasPos)
+            {
+                sx = Args.Int(r, "x", 0); sy = Args.Int(r, "y", 0); Overlay.Dodge(sx, sy);
+                // Glide first (the badge travels with the pointer), then the real move apps react to.
+                if (Overlay.ShowClickTarget) Overlay.MarkPointer(sx, sy, "滚动", 900);
+                Move(sx, sy); Thread.Sleep(30);
+            }
+            else
+            {
+                Native.POINT p; if (Native.GetCursorPos(out p)) { sx = p.X; sy = p.Y; }
+                if (Overlay.ShowClickTarget) Overlay.MarkPointer(sx, sy, "滚动", 900);
+            }
             int dx = Args.Int(r, "dx", 0), dy = Args.Int(r, "dy", 0);
             var mods = Args.Ints(r, "modifiers");
             Modifiers(mods, false);

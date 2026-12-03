@@ -1111,7 +1111,12 @@ namespace DshComputerUse
             PlaceMarkOnUi(latestMouseX, latestMouseY, cursorBadge, Accent, 0, false, false, true);
         }
 
-        /** Smooth true-120Hz EaseOutCubic glide (~140ms) moving OS cursor and cached DSH badge in lockstep. */
+        /**
+         * Glide the OS cursor and the DSH badge to (x, y) together. Frames are
+         * locked to the display's refresh (DwmFlush), positions follow a
+         * minimum-jerk curve sampled from a stopwatch, and the duration grows
+         * with the distance, so the pointer moves like a hand, not in steps.
+         */
         public static void GlideMark(int x, int y, string text, Color color, int holdMs, bool capturable, bool ripple)
         {
             int startX, startY;
@@ -1119,35 +1124,68 @@ namespace DshComputerUse
             if (Native.GetCursorPos(out cur)) { startX = cur.X; startY = cur.Y; }
             else if (hasLastMark) { startX = lastMarkX; startY = lastMarkY; }
             else { startX = x; startY = y; }
-            double dist = Math.Sqrt((double)(x - startX) * (x - startX) + (double)(y - startY) * (y - startY));
-            if (dist >= 24.0)
+            AnimatePointer(startX, startY, x, y, 0, delegate(int ix, int iy)
             {
-                double durationMs = Math.Max(95.0, Math.Min(190.0, 85.0 + dist * 0.085));
-                bool highRes = false;
-                try
-                {
-                    highRes = Native.timeBeginPeriod(1) == 0;
-                    var sw = Stopwatch.StartNew();
-                    while (true)
-                    {
-                        double elapsed = sw.Elapsed.TotalMilliseconds;
-                        if (elapsed >= durationMs) break;
-                        double t = elapsed / durationMs;
-                        double ease = 1.0 - Math.Pow(1.0 - t, 3.0); // EaseOutCubic
-                        int ix = startX + (int)Math.Round((x - startX) * ease);
-                        int iy = startY + (int)Math.Round((y - startY) * ease);
-                        try { Native.SetCursorPos(ix, iy); } catch (Exception) { }
-                        Mark(ix, iy, text, color, holdMs, false, false);
-                        Thread.Sleep(7);
-                    }
-                }
-                finally
-                {
-                    if (highRes) { try { Native.timeEndPeriod(1); } catch (Exception) { } }
-                }
-            }
+                try { Native.SetCursorPos(ix, iy); } catch (Exception) { }
+                Mark(ix, iy, text, color, holdMs, false, false);
+            });
             try { Native.SetCursorPos(x, y); } catch (Exception) { }
             Mark(x, y, text, color, holdMs, false, false);
+        }
+
+        /** Glide duration for a move of `dist` pixels: short hops stay quick, long sweeps stay readable. */
+        public static double GlideDurationMs(double dist)
+        {
+            return Math.Max(150.0, Math.Min(420.0, 110.0 + Math.Sqrt(dist) * 9.5));
+        }
+
+        /** Minimum-jerk position profile (10t^3 - 15t^4 + 6t^5): zero velocity and acceleration at both ends. */
+        public static double MinimumJerk(double t)
+        {
+            if (t <= 0) return 0;
+            if (t >= 1) return 1;
+            return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
+        }
+
+        /**
+         * Drive `step` once per displayed frame from (x0, y0) to (x1, y1), stopping
+         * just before the end (callers place the final point themselves).
+         * durationMs <= 0 picks GlideDurationMs. Moves under 10 px are not animated.
+         */
+        public static void AnimatePointer(int x0, int y0, int x1, int y1, double durationMs, Action<int, int> step)
+        {
+            double dist = Math.Sqrt((double)(x1 - x0) * (x1 - x0) + (double)(y1 - y0) * (y1 - y0));
+            if (dist < 10.0) return;
+            if (durationMs <= 0) durationMs = GlideDurationMs(dist);
+            bool highRes = false;
+            bool vsync = true;
+            int lastX = x0, lastY = y0;
+            try
+            {
+                highRes = Native.timeBeginPeriod(1) == 0;
+                var sw = Stopwatch.StartNew();
+                while (true)
+                {
+                    // Wait for the next composed frame first, then place the pointer for that frame's time.
+                    if (vsync)
+                    {
+                        try { vsync = Native.DwmFlush() == 0; } catch (Exception) { vsync = false; }
+                    }
+                    if (!vsync) Thread.Sleep(4);
+                    double elapsed = sw.Elapsed.TotalMilliseconds;
+                    if (elapsed >= durationMs) break;
+                    double e = MinimumJerk(elapsed / durationMs);
+                    int ix = x0 + (int)Math.Round((x1 - x0) * e);
+                    int iy = y0 + (int)Math.Round((y1 - y0) * e);
+                    if (ix == lastX && iy == lastY) continue;
+                    lastX = ix; lastY = iy;
+                    step(ix, iy);
+                }
+            }
+            finally
+            {
+                if (highRes) { try { Native.timeEndPeriod(1); } catch (Exception) { } }
+            }
         }
 
         static void ShowRestingMarkOnUi(int x, int y)

@@ -81,3 +81,43 @@ describe('screenshot cache', () => {
     expect([...ours]).toEqual([A])
   })
 })
+
+describe('offloaded screenshots', () => {
+  const shot = (seq: number, ...ids: string[]) => JSON.stringify({ type: 'tool/result', seq, data: { message: { content: [{ type: 'text', text: 'x' }, ...ids.map(id => ({ type: 'image', attachment: { attachmentId: `sha256:${id}`, mediaType: 'image/jpeg', bytes: 1000, width: 10, height: 10, name: 'screenshot.jpg' } }))] } } })
+  const offload = (seq: number, targets: { seq: number; imageIndexes: number[] }[]) => JSON.stringify({ type: 'image/offload', seq, data: { targets } })
+
+  it('treats offloaded occurrences as unreferenced and retained ones as referenced', async () => {
+    const { collectLog } = await import('../src/screenshots.js')
+    const referenced = new Set<string>(), ours = new Set<string>(), offloaded = new Set<string>()
+    collectLog([shot(3, A), shot(5, B, C), shot(7, D), offload(8, [{ seq: 3, imageIndexes: [0] }, { seq: 5, imageIndexes: [1] }])].join('\n'), referenced, ours, offloaded)
+    expect([...referenced].sort()).toEqual([B, D])
+    expect([...offloaded].sort()).toEqual([A, C])
+    expect([...ours].sort()).toEqual([A, B, C, D])
+  })
+
+  it('keeps an offloaded screenshot that is still retained elsewhere (same bytes)', async () => {
+    const { collectLog } = await import('../src/screenshots.js')
+    const referenced = new Set<string>(), ours = new Set<string>(), offloaded = new Set<string>()
+    collectLog([shot(3, A), shot(5, A), offload(6, [{ seq: 3, imageIndexes: [0] }])].join('\n'), referenced, ours, offloaded)
+    expect(referenced.has(A)).toBe(true)
+  })
+
+  it('deletes offloaded screenshots a couple of minutes after they were saved, keeps retained ones', async () => {
+    const { root, objects, index } = await home()
+    await mkdir(join(root, 'sessions', 'ws', 'session-1'), { recursive: true })
+    const log = join(root, 'sessions', 'ws', 'session-1', 'session.v4.jsonl.zstd')
+    await writeFile(log, zstdCompress(Buffer.from([shot(3, A), shot(5, B), shot(7, C), offload(8, [{ seq: 3, imageIndexes: [0] }, { seq: 5, imageIndexes: [0] }])].join('\n') + '\n')))
+    // A: offloaded, saved 10 min ago -> deleted. B: offloaded but saved just now -> kept for now. C: retained.
+    await writeFile(index, JSON.stringify({ version: 1, screenshots: { [A]: Date.now() - 600_000, [B]: Date.now(), [C]: Date.now() - 600_000 } }))
+    const cache = new ScreenshotCache(root, index)
+    expect(await cache.clean()).toEqual({ removed: 1, bytes: 1000 })
+    const exists = async (id: string) => stat(join(objects, id.slice(0, 2), id)).then(() => true, () => false)
+    expect(await exists(A)).toBe(false)
+    expect(await exists(B)).toBe(true)
+    expect(await exists(C)).toBe(true)
+    // A later log write that offloads C as well is picked up (per-file cache invalidated by size/mtime).
+    await writeFile(log, zstdCompress(Buffer.from([shot(3, A), shot(5, B), shot(7, C), offload(8, [{ seq: 3, imageIndexes: [0] }, { seq: 5, imageIndexes: [0] }]), offload(9, [{ seq: 7, imageIndexes: [0] }])].join('\n') + '\n')))
+    expect(await cache.clean()).toEqual({ removed: 1, bytes: 1000 })
+    expect(await exists(C)).toBe(false)
+  })
+})

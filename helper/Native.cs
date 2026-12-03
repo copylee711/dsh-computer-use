@@ -53,6 +53,8 @@ namespace DshComputerUse
         [DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, out bool pvParam, uint fWinIni);
         [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uPeriod);
         [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uPeriod);
+        /** Blocks until the next DWM composition (vblank-locked frame pacing). */
+        [DllImport("dwmapi.dll")] public static extern int DwmFlush();
         [StructLayout(LayoutKind.Sequential)]
         public struct BITMAPINFOHEADER { public uint biSize; public int biWidth; public int biHeight; public ushort biPlanes; public ushort biBitCount; public uint biCompression; public uint biSizeImage; public int biXPelsPerMeter; public int biYPelsPerMeter; public uint biClrUsed; public uint biClrImportant; }
         [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);

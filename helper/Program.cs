@@ -179,8 +179,8 @@ namespace DshComputerUse
                     {
                         int mx = Args.Int(r, "x", 0), my = Args.Int(r, "y", 0);
                         Overlay.Dodge(mx, my);
-                        Input.Move(mx, my);
                         if (Overlay.ShowClickTarget) Overlay.MarkPointer(mx, my, "DSH", 900);
+                        Input.Move(mx, my);
                     }
                     return null;
                 case "click":

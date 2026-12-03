@@ -37,6 +37,8 @@ export interface Settings {
   maxLongEdge: number
   maxPixels: number
   jpegQuality: number
+  /** Screenshots kept as images in a conversation; older ones become text placeholders and their files are cleaned up. 0 keeps all. */
+  keepScreenshots: number
   autoScreenshot: boolean
   /** Detail tier for automatic post-action screenshots: standard or compact (smaller/cheaper). */
   autoScreenshotDetail: AutoScreenshotDetail

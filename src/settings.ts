@@ -24,6 +24,7 @@ export const DEFAULTS: Settings = {
   maxLongEdge: 1366,
   maxPixels: 1_150_000,
   jpegQuality: 70,
+  keepScreenshots: 2,
   blockedApps: [],
   pauseOnUserInput: true,
   reportUserActions: true,
@@ -49,7 +50,7 @@ export function resolveConfig(raw: unknown): Settings {
         : value
     }
   }
-  const num = (key: 'settleMs' | 'maxLongEdge' | 'maxPixels' | 'jpegQuality' | 'userIdleMs' | 'cardOpacity' | 'cdpPort', min: number, max: number): number => {
+  const num = (key: 'settleMs' | 'maxLongEdge' | 'maxPixels' | 'jpegQuality' | 'keepScreenshots' | 'userIdleMs' | 'cardOpacity' | 'cdpPort', min: number, max: number): number => {
     const value = out[key]
     return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : DEFAULTS[key]
   }
@@ -77,6 +78,7 @@ export function resolveConfig(raw: unknown): Settings {
     maxLongEdge: num('maxLongEdge', 640, 3840),
     maxPixels: num('maxPixels', 300_000, 8_000_000),
     jpegQuality: num('jpegQuality', 30, 100),
+    keepScreenshots: num('keepScreenshots', 0, 20),
     pauseOnUserInput: bool('pauseOnUserInput'),
     reportUserActions: bool('reportUserActions'),
     userIdleMs: num('userIdleMs', 300, 10_000),

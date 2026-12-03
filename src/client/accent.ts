@@ -1,33 +1,32 @@
 /**
- * The accent colour shared by the copylee DSH plugins (docs/ui-spec.md).
+ * This plugin's own accent colour (settings page, composer pill).
  *
- * One choice — terracotta orange by default, blue or black — is kept in the
- * browser under a key every plugin reads, and painted as two CSS variables on
- * `<body>`, where the Host keeps its own theme variables. A plugin's styles
- * only ever write `var(--cl-accent)` / `var(--cl-accent-ink)`, so changing the
- * colour in any plugin's settings recolours all of them at once.
- *
- * This file is identical in every plugin; change it in all of them together.
+ * One choice — black by default, terracotta orange or blue — is kept in the
+ * browser under a key only this plugin reads, and painted as two CSS
+ * variables on `<body>` that only this plugin's styles use
+ * (`var(--dshcu-accent)` / `var(--dshcu-accent-ink)`). Changing it here does
+ * not recolour the other copylee plugins, and theirs does not recolour this one.
  */
 import * as React from 'react'
 
 export type Accent = 'orange' | 'blue' | 'black'
 
 export const ACCENTS: Record<Accent, { name: string; accent: string; ink: string }> = {
-  orange: { name: '陶土橙', accent: '#D97757', ink: '#FFFFFF' },
-  blue: { name: '蓝色', accent: '#3D63E6', ink: '#FFFFFF' },
   // Black is the Host's own text colour, so it turns light on a dark theme and the ink turns dark.
   black: { name: '黑色', accent: 'var(--dsw-alias-label-primary, #1F1E1D)', ink: 'var(--dsw-alias-bg-base, #FFFFFF)' },
+  orange: { name: '陶土橙', accent: '#D97757', ink: '#FFFFFF' },
+  blue: { name: '蓝色', accent: '#3D63E6', ink: '#FFFFFF' },
 }
 export const ACCENT_IDS = Object.keys(ACCENTS) as Accent[]
-export const DEFAULT_ACCENT: Accent = 'orange'
+export const DEFAULT_ACCENT: Accent = 'black'
 
 /** Use these in styles; the fallbacks cover the moment before the first paint. */
-export const ACCENT = `var(--cl-accent, ${ACCENTS[DEFAULT_ACCENT].accent})`
-export const ACCENT_INK = `var(--cl-accent-ink, ${ACCENTS[DEFAULT_ACCENT].ink})`
+export const ACCENT = `var(--dshcu-accent, ${ACCENTS[DEFAULT_ACCENT].accent})`
+export const ACCENT_INK = `var(--dshcu-accent-ink, ${ACCENTS[DEFAULT_ACCENT].ink})`
 
-const KEY = 'copylee.dsh.accent'
-const EVENT = 'copylee-dsh-accent'
+export const ACCENT_KEY = 'copylee.dsh.computer-use.accent'
+const KEY = ACCENT_KEY
+const EVENT = 'dsh-computer-use-accent'
 
 export function isAccent(value: unknown): value is Accent {
   return typeof value === 'string' && Object.hasOwn(ACCENTS, value)
@@ -49,11 +48,11 @@ export function readAccent(): Accent {
 
 function paint(): void {
   const colors = ACCENTS[readAccent()]
-  document.body?.style.setProperty('--cl-accent', colors.accent)
-  document.body?.style.setProperty('--cl-accent-ink', colors.ink)
+  document.body?.style.setProperty('--dshcu-accent', colors.accent)
+  document.body?.style.setProperty('--dshcu-accent-ink', colors.ink)
 }
 
-/** Choose the accent for every plugin. */
+/** Choose this plugin's accent. */
 export function writeAccent(accent: Accent): void {
   try { localStorage.setItem(KEY, accent) } catch { /* private mode: the choice lasts for this page only */ }
   paint()
@@ -65,11 +64,14 @@ export function installAccent(): () => void {
   if (typeof document === 'undefined') return () => {}
   paint()
   if (document.body === null) document.addEventListener('DOMContentLoaded', paint, { once: true })
+  const onStorage = (event: StorageEvent): void => { if (event.key === null || event.key === KEY) paint() }
   window.addEventListener(EVENT, paint)
-  window.addEventListener('storage', paint)
+  window.addEventListener('storage', onStorage)
   return () => {
+    document.body?.style.removeProperty('--dshcu-accent')
+    document.body?.style.removeProperty('--dshcu-accent-ink')
     window.removeEventListener(EVENT, paint)
-    window.removeEventListener('storage', paint)
+    window.removeEventListener('storage', onStorage)
   }
 }
 

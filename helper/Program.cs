@@ -238,7 +238,7 @@ namespace DshComputerUse
                 case "window_uncard": return Windows.Uncard(new IntPtr(Convert.ToInt64(r["hwnd"])));
                 case "overlay_status": Overlay.Status(Args.Str(r, "status", "")); return null;
                 case "pet_update": Overlay.PetUpdate(Args.Str(r, "thinking", ""), Args.Str(r, "reply", ""), Args.Strs(r, "steps"), Args.Int(r, "total", 0)); return null;
-                case "pet_debug": Overlay.BarDebug(Args.Bool(r, "menu", false), Args.Str(r, "hover", "")); return null;
+                case "pet_debug": Overlay.BarDebug(Args.Bool(r, "menu", false), Args.Str(r, "hover", ""), Args.Bool(r, "expand", false)); return null;
                 case "click_fx": Overlay.MarkResult(Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Str(r, "button", "left"), Args.Int(r, "count", 1), Args.Str(r, "label", "")); return null;
                 case "pet_finish": Overlay.Finish(Args.Int(r, "holdMs", 4000)); return null;
                 case "overlay_hide": Overlay.Hide(); return null;

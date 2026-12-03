@@ -1612,7 +1612,8 @@ namespace DshComputerUse
                     if (pet.Physical.Contains(mp.X, mp.Y)) barOutsideTick = Environment.TickCount;
                     else if (unchecked(Environment.TickCount - barOutsideTick) > 1200 || (Native.GetAsyncKeyState(0x01) & 0x8000) != 0) { barMenu = false; RenderPill(); }
                 }
-                if (!gliding && BarAnimating()) RenderPill();
+                // While the frame pump runs it draws every frame; this 25 fps tick only keeps the ambient pulse going.
+                if (!gliding && !pumpRun && BarAnimating()) RenderPill();
             }
             if (petFinished)
             {
@@ -1826,6 +1827,86 @@ namespace DshComputerUse
             if (Math.Abs(target - cur) < 0.01f) cur = target;
             hoverAnim[act] = cur;
             return cur;
+        }
+
+        /**
+         * A short-lived animation the user is watching (hover easing, the menu
+         * opening, the ticker catching up): drawn at the display's refresh rate.
+         * The ambient pulse and shimmer stay on the 25 fps tick to spare the CPU.
+         */
+        static bool BarTransient()
+        {
+            foreach (var kv in hoverAnim)
+                if (kv.Value > 0.001f && kv.Value < 0.999f) return true;
+            if (tickerLag > 0.5f) return true;
+            if (barMenu && (DateTime.UtcNow - barMenuAt).TotalMilliseconds < 220) return true;
+            if (hoveredBtn.Length > 0 && (DateTime.UtcNow - hoverSince).TotalMilliseconds < 450) return true;
+            return false;
+        }
+
+        // ---- Frame pump: one bar frame per composed display frame while a transient animation runs. ----
+        static Thread pumpThread;
+        static readonly AutoResetEvent pumpWake = new AutoResetEvent(false);
+        static volatile bool pumpRun;
+        static int pumpPending;
+        public static int pumpFrames; // frames the pump drew (pet_debug)
+        public static int pumpKicks;
+        public static bool PumpRunning { get { return pumpRun; } }
+        public static bool Transient { get { return BarTransient(); } }
+
+        /** Start the pump (UI thread). It stops itself once nothing transient is left. */
+        static void KickFrames()
+        {
+            if (pumpRun) return;
+            pumpKicks++;
+            pumpRun = true;
+            if (pumpThread == null)
+            {
+                pumpThread = new Thread(PumpLoop);
+                pumpThread.IsBackground = true;
+                pumpThread.Name = "bar frames";
+                pumpThread.Start();
+            }
+            pumpWake.Set();
+        }
+
+        static void PumpLoop()
+        {
+            bool vsync = true;
+            var sw = new Stopwatch();
+            while (true)
+            {
+                pumpWake.WaitOne();
+                bool highRes = false;
+                try { highRes = Native.timeBeginPeriod(1) == 0; } catch (Exception) { }
+                try
+                {
+                    while (pumpRun)
+                    {
+                        sw.Restart();
+                        if (vsync) { try { vsync = Native.DwmFlush() == 0; } catch (Exception) { vsync = false; } }
+                        // No composition to wait on (or DwmFlush returned at once): pace at ~120 Hz instead of spinning.
+                        if (!vsync || sw.Elapsed.TotalMilliseconds < 2) Thread.Sleep(8);
+                        // A frame still queued on the UI thread: skip this one rather than pile them up.
+                        if (Interlocked.CompareExchange(ref pumpPending, 1, 0) != 0) continue;
+                        try { invoker.BeginInvoke((MethodInvoker)PumpFrame); }
+                        catch (Exception) { Interlocked.Exchange(ref pumpPending, 0); pumpRun = false; }
+                    }
+                }
+                finally
+                {
+                    if (highRes) { try { Native.timeEndPeriod(1); } catch (Exception) { } }
+                }
+            }
+        }
+
+        static void PumpFrame()
+        {
+            Interlocked.Exchange(ref pumpPending, 0);
+            if (!visible || !petMode || pet == null || !BarStyle() || !BarTransient()) { pumpRun = false; return; }
+            if (gliding) return;
+            pumpFrames++;
+            RenderPet();
         }
 
         static bool BarAnimating()
@@ -2823,7 +2904,12 @@ namespace DshComputerUse
 
         static void RenderPill()
         {
-            if (petMode) { RenderPet(); return; }
+            if (petMode)
+            {
+                RenderPet();
+                if (BarStyle() && BarTransient()) KickFrames();
+                return;
+            }
             if (pill == null) return;
             // The pill lives on the primary display (or the first one).
             Rectangle work = Rectangle.Empty; float scale = 1f;

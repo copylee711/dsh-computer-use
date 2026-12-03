@@ -271,14 +271,19 @@ export function windowsRoute(helper: HelperLike): Handler {
   }
 }
 
-/** The browser extension: GET reports install and connection; POST { op: 'install' | 'open' | 'uninstall' }. */
+/** The browser extension: GET reports install and connection; POST { op: 'install' | 'open' | 'uninstall', browser?, open? }. */
 export function extensionRoute(bridge: ExtensionBridge, browserKind: () => AgentBrowserKind): Handler {
   return async (req, res) => {
     if (req.method === 'POST') {
       const input = await body(req)
       const browser = findBrowser(input.browser === 'edge' ? 'edge' : input.browser === 'chrome' ? 'chrome' : browserKind())
       try {
-        if (input.op === 'install') { await installExtension(); bridge.start(); openExtensionPages(browser?.path) }
+        if (input.op === 'install') {
+          await installExtension()
+          bridge.start()
+          // open: false when the settings page hands the browser-side steps to a new session instead.
+          if (input.open !== false) openExtensionPages(browser?.path)
+        }
         else if (input.op === 'open') openExtensionPages(browser?.path)
         else if (input.op === 'uninstall') await uninstallExtension()
         else { json(res, 400, { ok: false, error: 'unknown op' }); return }

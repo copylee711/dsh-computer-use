@@ -11,6 +11,7 @@ import { parsePageKeys, type PageSnapshot } from '../src/browser/page.js'
 import { DesktopRouter } from '../src/hidden-desktop.js'
 import type { HelperEvent, HelperLike } from '../src/helper-client.js'
 import { promptText } from '../src/prompt.js'
+import { extensionInstallPrompt } from '../src/client/index.js'
 
 describe('page keys', () => {
   it('parses named keys, characters and modifiers', () => {
@@ -235,5 +236,15 @@ describe('prompt', () => {
     expect(promptText('allow-all')).not.toContain('prefer the browser tool')
     expect(promptText('allow-all', { workMode: 'background' })).toContain('hidden background desktop')
     expect(promptText('allow-all', { workMode: 'quiet' })).not.toContain('hidden background desktop')
+  })
+})
+
+describe('extension install prompt', () => {
+  it('names the browser page, the folder and the check', () => {
+    const edge = extensionInstallPrompt('edge', 'C:/x/browser-extension')
+    expect(edge).toContain('edge://extensions')
+    expect(edge).toContain('C:/x/browser-extension')
+    expect(edge).toContain('lane: "user"')
+    expect(extensionInstallPrompt('chrome', 'C:/x')).toContain('chrome://extensions')
   })
 })

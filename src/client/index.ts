@@ -40,9 +40,38 @@ const PREVIEW_ROUTE = '/api/dsh-computer-use/preview'
 type RemoteResult<T> = { ok: true; value: T } | { ok: false; error: { code?: string; message: string } }
 interface NamespaceView { ns: string; value: unknown; revision: number }
 
+/** DSH's workspace navigation: opens a blank session with a prompt in the composer, unsent. */
+interface UiWorkspace {
+  startSession(workspaceId?: string, options?: { prompt?: string; whenDraftExists?: 'replace' | 'append' | 'keep' }): void
+}
+
+/** Set while DSH provides uiWorkspace (older builds do not). */
+let uiWorkspace: UiWorkspace | undefined
+
+/** The prompt for a new session that finishes the extension install in the browser itself. */
+export function extensionInstallPrompt(browser: 'chrome' | 'edge', folder: string): string {
+  const name = browser === 'edge' ? 'Microsoft Edge' : 'Google Chrome'
+  const page = browser === 'edge' ? 'edge://extensions' : 'chrome://extensions'
+  const toggle = browser === 'edge' ? '左侧栏底部' : '右上角'
+  const load = browser === 'edge' ? '「加载解压缩」' : '「加载解压缩的扩展」'
+  return [
+    `请用电脑控制帮我在 ${name} 里装好「DeepSeek Harness 电脑控制」浏览器扩展。本机组件已经由插件装好，扩展文件夹是：`,
+    folder,
+    '',
+    '步骤：',
+    `1. 打开 ${name}（没开就启动它），新建一个标签页，在地址栏输入 ${page} 并回车。`,
+    `2. 打开扩展程序页${toggle}的「开发者模式」开关（已打开就跳过）。`,
+    `3. 点${load}，在弹出的选择文件夹对话框里把上面的路径填进「文件夹」框，点「选择文件夹」。`,
+    '4. 确认扩展列表里出现「DeepSeek Harness 电脑控制」且没有错误提示；列表里已有同名扩展时，点它的「重新加载」即可，不要重复加载。',
+    '5. 用 browser 工具以 lane: "user" 打开 https://example.com，能读到页面就说明扩展已连上，然后关掉这个标签页，告诉我结果。',
+    '',
+    '浏览器要求我确认或输入密码时，停下来交给我处理。',
+  ].join('\n')
+}
+
 interface ClientContext {
   effect(execute: () => (() => void) | void, label?: string): void
-  inject?(deps: string[], callback: (scope: { effect(fn: () => (() => void) | void, label?: string): void; inputTriggers?: unknown }) => void): void
+  inject?(deps: string[], callback: (scope: { effect(fn: () => (() => void) | void, label?: string): void; inputTriggers?: unknown; uiWorkspace?: UiWorkspace }) => void): void
   slots: {
     inject(name: string, register: () => unknown): void
     register(meta: Record<string, unknown>, render: (props: unknown) => unknown): unknown
@@ -272,11 +301,17 @@ function BrowserCard({ draft, disabled, edit }: {
   const run = async (op: 'install' | 'open' | 'uninstall', browser?: 'chrome' | 'edge') => {
     setBusy(true)
     setNote(null)
+    // With DSH's workspace navigation, a new session does the browser-side steps; otherwise the user does them.
+    const workspace = op === 'install' ? uiWorkspace : undefined
     try {
-      const response = await fetch(EXTENSION_ROUTE, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, browser }) })
+      const response = await fetch(EXTENSION_ROUTE, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, browser, open: workspace === undefined }) })
       const result = await response.json() as ExtensionState
       setExt(result)
       if (!result.ok) setNote({ kind: 'error', text: result.error ?? '操作失败' })
+      else if (workspace) {
+        workspace.startSession(undefined, { prompt: extensionInstallPrompt(browser ?? 'chrome', result.extensionDir), whenDraftExists: 'replace' })
+        setNote({ kind: 'ok', text: '本机组件已装好，并在新会话里填好了安装提示词：按回车发送，AI 会替你在浏览器里完成剩下的步骤。' })
+      }
       else if (op === 'install') setNote({ kind: 'ok', text: '已就绪：在打开的扩展程序页开启「开发者模式」，点「加载解压缩的扩展」，选中刚打开的文件夹。' })
       else if (op === 'uninstall') setNote({ kind: 'ok', text: '已移除本机组件；再在浏览器扩展程序页删除扩展即可。' })
     } catch (error) {
@@ -332,7 +367,9 @@ function BrowserCard({ draft, disabled, edit }: {
       ext?.installed ? h('button', { type: 'button', className: 'dshcu-btn', disabled: busy, onClick: () => { void run('uninstall') } }, '移除') : null,
     ),
     note ? h('p', { className: 'dshcu-toast', style: note.kind === 'error' ? S.error : S.ok }, note.text) : null,
-    off || ext?.connected ? null : h('p', { style: S.hint }, '安装步骤：① 点「一键安装」，插件写好本机组件并打开浏览器的扩展程序页和扩展文件夹；② 打开右上角「开发者模式」；③ 点「加载解压缩的扩展」，选中打开的文件夹。Chrome 和 Edge 都支持。'),
+    off || ext?.connected ? null : h('p', { style: S.hint }, uiWorkspace
+      ? '点「一键安装」：插件写好本机组件，再开一个新会话并填好安装提示词，你按回车发送，AI 就会在浏览器里打开开发者模式、加载扩展并验证连接。也可以点「打开扩展程序页」自己装：打开「开发者模式」，点「加载解压缩的扩展」，选中扩展文件夹。Chrome 和 Edge 都支持。'
+      : '安装步骤：① 点「一键安装」，插件写好本机组件并打开浏览器的扩展程序页和扩展文件夹；② 打开右上角「开发者模式」；③ 点「加载解压缩的扩展」，选中打开的文件夹。Chrome 和 Edge 都支持。'),
   )
 }
 
@@ -897,5 +934,11 @@ export function apply(ctx: ClientContext): void {
   }, props => h(ComposerPill, props as { sessionId?: string })))
   ctx.inject?.(['inputTriggers'], scope => {
     registerWindowReferenceSource(scope as Parameters<typeof registerWindowReferenceSource>[0])
+  })
+  ctx.inject?.(['uiWorkspace'], scope => {
+    scope.effect(() => {
+      uiWorkspace = scope.uiWorkspace
+      return () => { uiWorkspace = undefined }
+    }, 'computer-use: workspace navigation')
   })
 }

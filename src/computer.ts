@@ -165,6 +165,19 @@ export interface ActionOutcome {
   skipped?: boolean
   /** True when a deterministic UIA Control Pattern read back and verified the desired post-state. */
   verified?: boolean
+  /** For input actions: 'observed' = read back from the control, 'unconfirmed' = read back and it does not match, 'sent' = input sent, nothing to read back. */
+  verification?: Verification
+}
+
+export type Verification = 'observed' | 'unconfirmed' | 'sent'
+
+/** Whitespace-insensitive tail of typed text, as it should appear in the field afterwards. */
+export function typedTextLanded(typed: string, fieldValue: string): boolean {
+  const norm = (v: string) => v.replace(/\s+/g, '')
+  const want = norm(typed)
+  if (want === '') return true
+  const tail = want.length > 24 ? want.slice(-24) : want
+  return norm(fieldValue).includes(tail)
 }
 
 export interface ClickResult {
@@ -1139,6 +1152,15 @@ export class Computer {
     return `\nRecent user actions during takeover (screenshot coordinates):\n${lines.join('\n')}\nRespect what the user just did and adapt your plan accordingly (do not undo or overwrite their changes).`
   }
 
+  /** Compare the focused field with what was just typed (ValuePattern only; rich editors report 'sent'). */
+  private async readBackTyped(text: string): Promise<{ verification: Verification; note: string }> {
+    const field = await this.helper.call<{ readable?: boolean; value?: string; role?: string; name?: string } | null>('focused_value', { maxChars: Math.min(20000, text.length + 4000) }, 1500).catch(() => null)
+    if (!field?.readable) return { verification: 'sent', note: '' }
+    if (typedTextLanded(text, field.value ?? '')) return { verification: 'observed', note: ' Verified: the focused field contains it.' }
+    const what = `${field.role || 'field'}${field.name ? ` "${field.name.slice(0, 40)}"` : ''}`
+    return { verification: 'unconfirmed', note: ` Unconfirmed: the focused ${what} does not show the typed text (autocomplete, an input method or a different focus may have taken it). Check before continuing.` }
+  }
+
   /** Run one action. Returns text plus an image for screenshot/zoom. */
   async run(input: ActionInput, call: CallContext): Promise<ActionOutcome> {
     if (call.signal.aborted) throw new Error('Cancelled.')
@@ -1381,7 +1403,9 @@ export class Computer {
           await this.sendKeys(call, parseKeys('ctrl+a'))
           await sleep(50, undefined, { signal: call.signal })
         }
-        return { text: `${await this.enterText(text, call)}${input.replace === true ? ' (replaced existing text)' : ''}${into}` }
+        const entered = `${await this.enterText(text, call)}${input.replace === true ? ' (replaced existing text)' : ''}${into}`
+        const check = await this.readBackTyped(text)
+        return { text: `${entered}${check.note}`, verification: check.verification }
       }
       case 'key': {
         const combos = parseKeys(input.text ?? '')

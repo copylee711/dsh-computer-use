@@ -815,6 +815,44 @@ namespace DshComputerUse
             return d;
         }
 
+        /**
+         * The focused control's ValuePattern value (capped), so a `type` can be checked
+         * against what the field now holds. Never reads password fields.
+         */
+        public static object FocusedValue(int maxChars)
+        {
+            bool readable = false;
+            string value = "", role = "", name = "";
+            var worker = new Thread(delegate ()
+            {
+                try
+                {
+                    var focused = AutomationElement.FocusedElement;
+                    if (focused == null || IsPasswordElement(focused)) return;
+                    role = focused.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+                    name = focused.Current.Name ?? "";
+                    object pattern;
+                    if (focused.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+                    {
+                        string v = ((ValuePattern)pattern).Current.Value ?? "";
+                        value = v.Length > maxChars ? v.Substring(v.Length - maxChars) : v;
+                        readable = true;
+                    }
+                }
+                catch (Exception) { }
+            });
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
+            worker.Join(800);
+            var d = new Dictionary<string, object>();
+            d["readable"] = readable;
+            d["value"] = readable ? value : "";
+            d["role"] = role;
+            d["name"] = name.Length > 60 ? name.Substring(0, 60) : name;
+            return d;
+        }
+
         /** Lightweight bounded lookup of the UIA control at physical point (x, y) for user-takeover feedback. */
         public static void DescribeAtPoint(int x, int y, out string role, out string name, out bool isPassword)
         {

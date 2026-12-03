@@ -71,6 +71,43 @@ function toJson(ref: ImageAttachmentRef): AttachmentJson {
   }
 }
 
+/** A mouse action aimed by coordinate (not by target): only valid on the screen the model last saw. */
+export function usesScreenCoordinates(input: ActionInput): boolean {
+  if (input.target !== undefined && input.target !== '') return false
+  const mouse = input.action === 'left_click' || input.action === 'right_click' || input.action === 'middle_click'
+    || input.action === 'double_click' || input.action === 'triple_click' || input.action === 'mouse_move'
+    || input.action === 'left_click_drag' || input.action === 'scroll' || input.action === 'left_mouse_down'
+  return mouse && Array.isArray(input.coordinate)
+}
+
+/** How the foreground changed in a way that invalidates planned coordinates, or undefined. */
+export function screenChange(before: WindowInfo | undefined, after: WindowInfo | undefined): string | undefined {
+  if (!before || !after) return undefined
+  if (after.hwnd !== before.hwnd) return `the foreground switched to ${after.exe} ("${after.title.slice(0, 50)}") — a new window or dialog`
+  // A browser whose title changed has navigated: the page under the coordinates is a different one.
+  if (isBrowser(after) && after.title !== before.title) return `${after.exe} navigated to "${after.title.slice(0, 50)}"`
+  return undefined
+}
+
+/** Observation budget for element lists: every row stays short, and the list stops at a size the model can afford. */
+export const OBSERVATION_MAX_CHARS = 12_000
+const OBSERVATION_MAX_LINE = 300
+
+export function capObservation(text: string, maxChars = OBSERVATION_MAX_CHARS, maxLine = OBSERVATION_MAX_LINE): string {
+  const lines = text.split('\n').map(line => line.length > maxLine ? `${line.slice(0, maxLine - 1)}…` : line)
+  const out: string[] = []
+  let used = 0
+  for (const [index, line] of lines.entries()) {
+    if (index > 0 && used + line.length + 1 > maxChars) {
+      out.push(`… ${lines.length - index} more lines omitted (output capped at ${Math.round(maxChars / 1000)}k characters). Narrow it with query, role, hwnd or max.`)
+      break
+    }
+    out.push(line)
+    used += line.length + 1
+  }
+  return out.join('\n')
+}
+
 async function withShot(host: ToolHost, text: string, shot: Shot | 'unchanged' | undefined, call: CallContext): Promise<Value> {
   if (shot === undefined) return { text }
   if (shot === 'unchanged') return { text: `${text}
@@ -205,7 +242,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
 
   tools.push(defineTool({
     name: 'computer_batch',
-    description: 'Run several computer actions in order in one call (or replay a saved macro by name), then get one screenshot (taken once the screen settles, so do not end with a wait). Stops at the first failing action and shows you the screen. The screen is not shown to you between actions, so for steps whose target only appears along the way (a menu item, a dialog button) use target instead of coordinate, and wait with until for a window or control to appear. Example: [key "ctrl+s", wait until "window:另存为", type target "文件名" text "C:\\a.txt", left_click target "保存"].',
+    description: 'Run several computer actions in order in one call (or replay a saved macro by name), then get one screenshot (taken once the screen settles, so do not end with a wait). Stops at the first failing action, or before a coordinate action once another window or dialog takes the foreground or the browser navigates, and shows you the screen. The screen is not shown to you between actions, so for steps whose target only appears along the way (a menu item, a dialog button) use target instead of coordinate, and wait with until for a window or control to appear. Example: [key "ctrl+s", wait until "window:另存为", type target "文件名" text "C:\\a.txt", left_click target "保存"].',
     parameters: {
       actions: {
         type: 'array', description: 'Ordered actions, same fields as the computer tool (required unless macro is given). zoom is allowed only as the last action.',
@@ -238,10 +275,19 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       let endedWithZoom = false
       const lines: string[] = []
       let failure: string | undefined
+      // The coordinates in a batch were read off the screen the model saw before it.
+      const startWindow = await computer.foreground().catch(() => undefined)
       for (const [index, input] of actions.entries()) {
         if (input.action === 'screenshot' || (input.action === 'zoom' && index !== actions.length - 1)) {
           failure = `#${index + 1} ${input.action}: ${input.action === 'zoom' ? 'only allowed as the last action of a batch' : 'not allowed in a batch'}.`
           break
+        }
+        if (index > 0 && usesScreenCoordinates(input)) {
+          const change = screenChange(startWindow, await computer.foreground().catch(() => undefined))
+          if (change) {
+            failure = `#${index + 1} ${input.action} not run: ${change} since the batch started, so its coordinates may point at the wrong thing.`
+            break
+          }
         }
         try {
           const stepStart = Date.now()
@@ -251,6 +297,10 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           if (input.action === 'zoom') { endedWithZoom = true; zoomed = outcome.image }
           if (outcome.skipped) { skippedImage = outcome.image; failure = `#${index + 1} ${input.action} skipped: ${outcome.text}`; break }
           lines.push(`#${index + 1} ${outcome.text}`)
+          if (outcome.verification === 'unconfirmed' && index < actions.length - 1) {
+            failure = `#${index + 1} ${input.action} could not be confirmed; later actions depend on it.`
+            break
+          }
           await sleep(60, undefined, { signal: call.signal })
           if (computer.settings().pauseOnUserInput && (computer.overlay.userTypedSince(stepStart - 1) || computer.overlay.hasUserActions?.())) {
             const notes = await computer.drainUserActionNotes()
@@ -663,7 +713,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         }
         const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}": ${result.elements.length} elements${diff === true ? ' (baseline captured; next diff: true returns changes only)' : ''}.`
         return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} This window exposes no UI Automation elements; use ui_elements with ocr: true or screenshots.` }
-      })
+      }).then(value => text === true ? value : { ...value, text: capObservation(value.text) })
     },
     presentCall: args => {
       const a = args as { ocr?: boolean; marks?: boolean; cdp?: boolean; diff?: boolean }

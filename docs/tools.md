@@ -5,7 +5,7 @@
 | 工具 | 用途 |
 | --- | --- |
 | `computer` | 截图、点击、移动、拖动、滚动、输入（支持 `replace: true` 一键全选替换）、按键、等待和放大。 |
-| `computer_batch` | 按顺序执行多个动作，遇错即停，并支持 `macro` + `params` 一键重放已保存的参数化动作宏。默认在末尾回传一张截图。 |
+| `computer_batch` | 按顺序执行多个动作，遇错即停；中途换成别的前台窗口/对话框或浏览器跳转后，在下一个按坐标的鼠标动作前停下；`type` 读回后对不上也会停。并支持 `macro` + `params` 一键重放已保存的参数化动作宏。默认在末尾回传一张截图。 |
 | `ui_elements` | 读取窗口的 UI Automation 控件，包括打开的菜单。传入 `marks: true` 输出 **Set-of-Marks 编号标图**（可用 `target: "#12"` 直接定位）；传入 `text: true` 读取窗口文字（自动兜底 CDP / Windows OCR）；传入 `ocr: true` 调用 Windows 内置 OCR；传入 `cdp: true` 读取本机 Chromium 调试端口 DOM 元素。 |
 | `open_application` | 按应用名或 exe 路径启动应用（已索引开始菜单、桌面快捷方式、注册表 `App Paths` 与卸载表），或聚焦已有窗口并从系统托盘恢复应用。打开 HTTP(S) 地址时，优先在当前已核验且获准的 Chrome 窗口中开新标签。 |
 
@@ -39,7 +39,9 @@
 }
 ```
 
-`wait` 可以等 `window:另存为`、`target:保存` 或 `text:报名成功`，也可以用 `gone: true` 等目标消失。文字等待读取开始等待时的窗口，可用时也核对浏览器标签。它依赖应用提供的文字信息。`computer_batch.finish` 支持 `screenshot`、`text` 和 `none`。单独调用 `ui_elements({ text: true })` 默认读取窗口文字的末尾 4000 字。
+`wait` 可以等 `window:另存为`、`target:保存` 或 `text:报名成功`，也可以用 `gone: true` 等目标消失。文字等待读取开始等待时的窗口，可用时也核对浏览器标签。它依赖应用提供的文字信息。`computer_batch.finish` 支持 `screenshot`、`text` 和 `none`。单独调用 `ui_elements({ text: true })` 默认读取窗口文字的末尾 4000 字。控件列表每行最多 300 字、总共最多约 1.2 万字，超出部分提示用 `query` / `role` / `hwnd` / `max` 缩小范围。
+
+`type` 结束后会读回焦点输入框（UI Automation ValuePattern，不读密码框）：内容对得上标注 Verified，对不上标注 Unconfirmed，读不到（富文本编辑器等）则不标注。
 
 `computer` 支持的动作包括 `screenshot`、`zoom`、`cursor_position`、`left_click`、`double_click`、`triple_click`、`right_click`、`middle_click`、`mouse_move`、`left_click_drag`、`left_mouse_down`、`left_mouse_up`、`scroll`、`type`、`key`、`hold_key` 和 `wait`。
 

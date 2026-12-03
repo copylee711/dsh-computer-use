@@ -61,7 +61,8 @@ export class NativeHelper implements HelperLike {
   }
 
   async call<T = unknown>(cmd: string, args: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<T> {
-    if (!this.routesNative(cmd)) {
+    // A covered work window is painted in with PrintWindow, which only the C# side does.
+    if (!this.routesNative(cmd) || args.printHwnd !== undefined) {
       this.shows(cmd, args)
       const result = await this.fallback.call<T>(cmd, args, timeoutMs)
       this.hides(cmd, args)

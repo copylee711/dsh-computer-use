@@ -8,7 +8,7 @@
 import * as React from 'react'
 import { compactLimits, describeScreenshotSize, type ScreenshotSizeInfo } from '../coords.js'
 import { DEFAULTS, ENTRY_ID, resolveConfig } from '../settings.js'
-import type { Settings } from '../computer.js'
+import type { Settings, WorkMode } from '../computer.js'
 import { ACCENT, ACCENT_INK, AccentPicker, installAccent } from './accent.js'
 import { createComposerPill } from './composer-pill.js'
 import { registerNavIcon } from './nav-icon.js'
@@ -91,6 +91,7 @@ interface Draft {
   protectPasswords: boolean
   windowChangeGuard: boolean
   handOff: boolean
+  workMode: WorkMode
   cdpEnabled: boolean
   cdpPort: string
 }
@@ -125,6 +126,7 @@ function draftFrom(value: unknown): Draft {
     protectPasswords: s.protectPasswords,
     windowChangeGuard: s.windowChangeGuard,
     handOff: s.handOff !== false,
+    workMode: s.workMode,
     cdpEnabled: s.cdpEnabled,
     cdpPort: String(s.cdpPort),
   }
@@ -175,6 +177,7 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     protectPasswords: d.protectPasswords,
     windowChangeGuard: d.windowChangeGuard,
     handOff: d.handOff,
+    workMode: d.workMode,
     cdpEnabled: d.cdpEnabled,
     cdpPort: Math.round(Number(d.cdpPort)),
   }
@@ -209,7 +212,56 @@ const settingsCss = `
 .dshcu-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;font-size:12px;font-weight:500;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.06));color:var(--dsw-alias-label-secondary,#666)}
 .dshcu-metric-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,${ACCENT} 6%,transparent);border:1px solid color-mix(in srgb,${ACCENT} 18%,transparent);font-size:12px;line-height:1.5}
 .dshcu-toast{animation:dshcu-fade-in .18s ease}
+.dshcu-modes{position:relative;display:grid;grid-template-columns:repeat(4,1fr);padding:4px;border-radius:13px;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.07));border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.18))}
+.dshcu-modes:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,${ACCENT} 18%,transparent)}
+.dshcu-mode-thumb{position:absolute;top:4px;bottom:4px;left:4px;width:calc((100% - 8px) / 4);border-radius:10px;background:${ACCENT};box-shadow:0 2px 8px color-mix(in srgb,${ACCENT} 30%,transparent);transition:transform .3s cubic-bezier(.22,1,.36,1)}
+.dshcu-mode{position:relative;z-index:1;display:grid;gap:2px;justify-items:center;padding:9px 4px;border:none;border-radius:10px;background:transparent;color:inherit;font:inherit;cursor:pointer;transition:color .2s ease}
+.dshcu-mode:focus-visible{outline:none}
+.dshcu-mode:disabled{cursor:default;opacity:.55}
+.dshcu-mode-name{font-size:13.5px;font-weight:600}
+.dshcu-mode-sub{font-size:11px;opacity:.7}
+.dshcu-mode[aria-checked=true]{color:${ACCENT_INK}}
+.dshcu-mode-scale{display:flex;justify-content:space-between;font-size:11px;color:var(--dsw-alias-label-tertiary,#888);padding:0 6px}
 `
+
+const WORK_MODES: ReadonlyArray<{ id: WorkMode; name: string; sub: string; hint: string }> = [
+  { id: 'collab', name: '协作', sub: '看得见 · 能插手', hint: '每一步都在你眼前做。遇到多个候选、关键或不可撤销的步骤，会圈出来等你点选或确认。' },
+  { id: 'efficient', name: '效率', sub: '最快 · 默认', hint: '自动挑最快的路线：能在后台点的控件直接后台点，需要时直接用鼠标键盘。你动鼠标或打字时 AI 会暂停让你。' },
+  { id: 'quiet', name: '静默', sub: '少打扰', hint: '你照常用电脑。AI 在自己的工作窗口里后台点击、输入、滚动，窗口被挡住也没关系；实在没有后台办法的步骤，才等你停手的间隙借用前台一瞬间，用完立刻把窗口和鼠标还给你。' },
+  { id: 'background', name: '后台', sub: '不抢焦点', hint: '绝不抢你的前台窗口、鼠标和键盘。只能前台完成的步骤会在 DeepSeek Harness 里弹出请求，你同意后本轮临时切到协作模式。' },
+]
+
+/** The work mode slider: four stops from most visible to least intrusive. */
+function WorkModeSlider({ value, disabled, onChange }: { value: WorkMode; disabled: boolean; onChange(value: WorkMode): void }) {
+  const index = Math.max(0, WORK_MODES.findIndex(mode => mode.id === value))
+  const current = WORK_MODES[index]!
+  const step = (delta: number) => {
+    const next = WORK_MODES[Math.min(WORK_MODES.length - 1, Math.max(0, index + delta))]!
+    if (next.id !== value) onChange(next.id)
+  }
+  return h('div', { style: { display: 'grid', gap: 8 } },
+    h('div', {
+      className: 'dshcu-modes', role: 'radiogroup', 'aria-label': '工作模式',
+      onKeyDown: (e: React.KeyboardEvent) => {
+        if (disabled) return
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); step(1) }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); step(-1) }
+      },
+    },
+      h('span', { className: 'dshcu-mode-thumb', style: { transform: `translateX(${index * 100}%)` } }),
+      ...WORK_MODES.map(mode => h('button', {
+        key: mode.id, type: 'button', role: 'radio', className: 'dshcu-mode', disabled,
+        'aria-checked': mode.id === current.id, tabIndex: mode.id === current.id ? 0 : -1,
+        onClick: () => { if (mode.id !== value) onChange(mode.id) },
+      },
+        h('span', { className: 'dshcu-mode-name' }, mode.name),
+        h('span', { className: 'dshcu-mode-sub' }, mode.sub),
+      )),
+    ),
+    h('div', { className: 'dshcu-mode-scale' }, h('span', null, '← 更直观'), h('span', null, '更少打扰 →')),
+    h('p', { key: current.id, className: 'dshcu-toast', style: { ...S.hint, fontSize: 12.5 } }, current.hint),
+  )
+}
 
 const S: Record<string, React.CSSProperties> = {
   page: { display: 'grid', gap: 18, maxWidth: 880, paddingBottom: 40, color: 'var(--dsw-alias-label-primary, inherit)' },
@@ -451,6 +503,12 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
     ),
     view === undefined ? h('div', { style: S.error }, '没有找到本插件的设置项（插件可能未启用）。') : null,
     view !== undefined && !writable ? h('div', { style: S.error }, '当前设置为只读。') : null,
+
+    // Work mode
+    h('section', { className: 'dshcu-card' },
+      h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '工作模式')),
+      h(WorkModeSlider, { value: draft.workMode, disabled, onChange: value => edit('workMode', value) }),
+    ),
 
     // Status
     h('section', { className: 'dshcu-card' },

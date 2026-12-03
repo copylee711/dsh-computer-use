@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from './system-prompt-service.js'
 import { AccessControl, normalizeApp, type AccessMode } from './access.js'
-import { Computer, type AutoScreenshotDetail, type CallContext, type SessionMode, type Settings, type TypingMode } from './computer.js'
+import { Computer, type AutoScreenshotDetail, type CallContext, type SessionMode, type Settings, type TypingMode, type WorkMode } from './computer.js'
 import { DiagnosticsLog, summarizeToolAction } from './diagnostics.js'
 import { HelperClient, helperAssetPath } from './helper-client.js'
 import { MacroStore } from './macros.js'
@@ -110,6 +110,7 @@ export interface Config {
   protectPasswords?: boolean
   windowChangeGuard?: boolean
   handOff?: boolean
+  workMode?: WorkMode
   cdpEnabled?: boolean
   cdpPort?: number
 }
@@ -252,6 +253,15 @@ export const Config: z<Config> = z.object({
   windowChangeGuard: z.boolean().default(true).volatile().i18n({
     'zh-CN': { $description: '窗口位移或被新弹窗遮挡时阻止盲点坐标并提示模型先重新看屏' },
     'en-US': { $description: 'Guard coordinate clicks when the foreground window moved/resized or is occluded since the last screenshot' },
+  }),
+  workMode: z.union([
+    z.const('collab').i18n({ 'zh-CN': { $description: '协作：每一步都让你看得见、能插手；需要你时停下来等你' }, 'en-US': { $description: 'Collaborative: every step is visible and the agent hands steps to you' } }),
+    z.const('efficient').i18n({ 'zh-CN': { $description: '效率（默认）：自动挑最快的方式，必要时直接用鼠标键盘' }, 'en-US': { $description: 'Efficient (default): pick the fastest route, using the mouse and keyboard when needed' } }),
+    z.const('quiet').i18n({ 'zh-CN': { $description: '静默：优先在后台操作不抢焦点，实在不行才短暂借用鼠标键盘并还原' }, 'en-US': { $description: 'Quiet: act in the background first; borrow the mouse and keyboard briefly only when there is no other way' } }),
+    z.const('background').i18n({ 'zh-CN': { $description: '后台：绝不抢焦点；做不到时在 DSH 里请你批准本轮切换到协作' }, 'en-US': { $description: 'Background: never take the foreground; ask in DSH to switch this turn to collaborative when it cannot be done otherwise' } }),
+  ]).default('efficient').volatile().i18n({
+    'zh-CN': { $description: '工作模式：AI 操作电脑时对你的打扰程度' },
+    'en-US': { $description: 'Work mode: how much the agent may use your foreground, mouse and keyboard' },
   }),
   handOff: z.boolean().default(true).volatile().i18n({
     'zh-CN': { $description: '允许 AI 暂停等你在屏幕上操作：圈出密码框等你输入、标出候选项等你点选，你点 ▶ 继续后它再接着做。用远程控制、不在电脑前时关闭：AI 只圈出位置提示，改在对话里问你' },
@@ -481,8 +491,23 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   // request_access goes through DSH's own approval prompt.
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec.name !== 'request_access' || settings().accessMode !== 'per-app') return next()
+    if (exec.name !== 'request_access') return next()
     const agent = exec.agent as AgentLike | undefined
+    const args = (exec.arguments ?? {}) as { foreground?: unknown; reason?: unknown }
+    if (args.foreground === true && settings().workMode === 'background') {
+      const approval = (ctx as unknown as { get(name: string): unknown }).get('approval') as { effectivePolicy?(session: unknown): string } | undefined
+      if (agent && approval?.effectivePolicy?.(agent.session) === 'never') return next()
+      const why = String(args.reason ?? '').slice(0, 200)
+      return {
+        kind: 'ask',
+        reason: 'Use the mouse, keyboard and foreground window for the rest of this turn (background mode could not do the step)',
+        displayReason: {
+          en: `Background mode could not finish this step. Let DeepSeek use your mouse and keyboard for the rest of this turn (collaborative mode)?${why ? ` (${why})` : ''}`,
+          'zh-CN': `后台模式完成不了这一步。允许 DeepSeek 本轮借用你的鼠标键盘（切换到协作模式）？${why ? `（${why}）` : ''}`,
+        },
+      }
+    }
+    if (settings().accessMode !== 'per-app') return next()
     const apps = ((exec.arguments as { apps?: unknown } | undefined)?.apps ?? []) as unknown[]
     const names = apps.map(String).filter(app => app.trim() !== '' && !normalizeApp(app).includes('deepseek harness'))
     const session = agent?.session.id ?? 'default'
@@ -615,6 +640,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!holder || holder.session === target.session.id) computer.resetLook()
     }
     if (status === 'idle') {
+      computer.endTurn(target.session.id)
       overlay.forgetResume(agent)
       overlay.clearControlStopped(agent)
       computer.lease.release(target.session.id)
@@ -774,7 +800,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           return ''
         }
         const sessionId = agent ? (agent as { session?: { id?: string } }).session?.id : undefined
-        return promptText(s.accessMode, { hasOfficePlugin: hasOfficePlugin(), handOff: s.handOff !== false, interactive: sessionId !== undefined && interactiveSessions.has(sessionId) })
+        return promptText(s.accessMode, { hasOfficePlugin: hasOfficePlugin(), handOff: s.handOff !== false, interactive: sessionId !== undefined && interactiveSessions.has(sessionId), workMode: s.workMode })
       },
     }), 'computer-use: prompt')
   })

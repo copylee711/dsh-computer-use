@@ -66,6 +66,11 @@ export interface Settings {
   windowChangeGuard: boolean
   /** The agent may pause and wait for the user to act on screen (show_user wait, pick). Off for remote control. */
   handOff: boolean
+  /**
+   * How much the agent may use the user's foreground: collab (visible, hands steps over),
+   * efficient (fastest route), quiet (background first, borrow briefly), background (never).
+   */
+  workMode: WorkMode
   /** Explicitly enable the optional local Chromium CDP browser fast-lane (off by default unless enabled or cdpPort > 0). */
   cdpEnabled: boolean
   /** Optional local Chromium remote debugging port for CDP fast-lane (0 = default port 9222 when cdpEnabled is true). */
@@ -73,6 +78,7 @@ export interface Settings {
 }
 
 export type TypingMode = 'stream' | 'type' | 'paste'
+export type WorkMode = 'collab' | 'efficient' | 'quiet' | 'background'
 
 /** Visible typing pace (ms per character). */
 const CHAR_DELAY_MS = 12
@@ -408,7 +414,7 @@ export class Computer {
   }
 
   private async remember(): Promise<void> {
-    const now = await this.foreground().catch(() => undefined)
+    const now = (this.isQuiet() ? await this.workWindow() : undefined) ?? await this.foreground().catch(() => undefined)
     // A transient window (IME, the card's instruction box) is not where the agent works.
     if (!now || !isTransientShell(now)) {
       this.seen = now
@@ -436,12 +442,24 @@ export class Computer {
     options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number; ink?: readonly (readonly number[])[]; inkNoGo?: readonly number[] } = {},
   ): Promise<Shot | undefined> {
     const { quality, ...rest } = options
+    const print = await this.coveredWork()
     const result = await this.helper.call<{ data?: string; width: number; height: number; unchanged?: boolean }>('screenshot', {
       x: rect.x, y: rect.y, width: rect.width, height: rect.height,
       outWidth: out.width, outHeight: out.height, quality: quality ?? this.settings().jpegQuality, ...rest,
+      ...(print ? { printHwnd: print.hwnd } : {}),
     }, 30_000)
     if (result.unchanged || result.data === undefined) return undefined
     return { data: Buffer.from(result.data, 'base64'), width: result.width, height: result.height }
+  }
+
+  /** In quiet / background modes, the work window when it is not in front: screenshots draw it over what covers it. */
+  private async coveredWork(): Promise<WindowInfo | undefined> {
+    if (!this.isQuiet()) return undefined
+    const work = await this.workWindow()
+    if (!work) return undefined
+    if (work.minimized) await this.unminimizeQuietly(work)
+    const fg = await this.foreground().catch(() => undefined)
+    return fg?.hwnd === work.hwnd ? undefined : work
   }
 
   async zoom(region: number[] | undefined, options: { force?: boolean; detail?: ScreenshotDetail } = {}): Promise<Shot | 'unchanged'> {
@@ -521,6 +539,71 @@ export class Computer {
   }
 
   // ---------------------------------------------------------------- state
+
+  /** The window the agent works in while it stays out of the user's way (quiet / background modes). */
+  private work: WindowInfo | undefined
+  /** The text field a background click picked: where the next `type` without a target goes. */
+  private field: { hwnd: number; x: number; y: number; runtimeId?: string } | undefined
+  /** Sessions whose current turn the user let use the foreground (background mode escalated to collaboration). */
+  private readonly foregroundGrants = new Set<string>()
+
+  /** The work mode for this session's turn. */
+  mode(session?: string): WorkMode {
+    const mode = this.settings().workMode ?? 'efficient'
+    return session !== undefined && this.foregroundGrants.has(session) && mode === 'background' ? 'collab' : mode
+  }
+
+  /** Quiet and background modes keep away from the user's foreground, mouse and keyboard. */
+  isQuiet(session?: string): boolean {
+    const mode = this.mode(session)
+    return mode === 'quiet' || mode === 'background'
+  }
+
+  /** The user approved foreground control for the rest of this session's turn. */
+  grantForeground(session: string): void {
+    this.foregroundGrants.add(session)
+  }
+
+  /** The session's turn ended: a foreground grant lasts one turn. */
+  endTurn(session: string): void {
+    this.foregroundGrants.delete(session)
+  }
+
+  /** Make `win` the window the agent works in without bringing it forward. */
+  setWork(win: WindowInfo | undefined): void {
+    if (win && (isHostWindow(win) || isTransientShell(win))) return
+    if (win?.hwnd !== this.work?.hwnd) this.field = undefined
+    this.work = win
+  }
+
+  /** The work window with its current geometry, if it still exists. */
+  async workWindow(): Promise<WindowInfo | undefined> {
+    const work = this.work
+    if (!work) return undefined
+    const rows = await this.windows().catch(() => [] as WindowInfo[])
+    const now = Array.isArray(rows) ? rows.find(win => win.hwnd === work.hwnd) : undefined
+    if (!now) { this.work = undefined; this.field = undefined; return undefined }
+    this.work = now
+    return now
+  }
+
+  /**
+   * Where named targets are looked up: the work window in quiet / background
+   * modes (it may be behind the user's windows), else the foreground window.
+   */
+  async targetWindow(session?: string): Promise<WindowInfo | undefined> {
+    if (this.isQuiet(session)) {
+      const work = await this.workWindow()
+      if (work) return work
+    }
+    return this.foreground()
+  }
+
+  /** A minimized work window is shown again behind the user's windows (it cannot be drawn or acted on minimized). */
+  async unminimizeQuietly(win: WindowInfo): Promise<void> {
+    if (!win.minimized) return
+    await this.helper.call('restore_quiet', { hwnd: win.hwnd }, 3000).catch(() => undefined)
+  }
 
   async foreground(): Promise<WindowInfo | undefined> {
     const win = await this.helper.call<Partial<WindowInfo> | null>('foreground')
@@ -676,6 +759,12 @@ export class Computer {
   async describeForeground(): Promise<string> {
     const win = await this.foreground().catch(() => undefined)
     this.seen = win
+    if (this.isQuiet()) {
+      const work = await this.workWindow()
+      if (work && work.hwnd !== win?.hwnd) {
+        return `Working in ${work.exe} — "${work.title.slice(0, 80)}" in the background (screenshots draw it where it is); the user's foreground window is ${win ? `${win.exe} — "${win.title.slice(0, 60)}"` : 'none'}.`
+      }
+    }
     if (!win) return 'Foreground window: none (desktop).'
     return `Foreground window: ${win.exe} — "${win.title.slice(0, 80)}".`
   }
@@ -1004,12 +1093,12 @@ export class Computer {
    * opened), so look again for a few seconds before giving up; an ambiguous
    * name fails at once, with the candidates, rather than clicking a guess.
    */
-  async locate(target: string, signal: AbortSignal, waitMs = TARGET_WAIT_MS): Promise<{ point: Point; element: UiElement; window: WindowInfo }> {
+  async locate(target: string, signal: AbortSignal, waitMs = TARGET_WAIT_MS, session?: string): Promise<{ point: Point; element: UiElement; window: WindowInfo }> {
     const started = Date.now()
     const markMatch = /^#(\d+)$/.exec(target.trim())
     for (;;) {
       if (signal.aborted) throw new Error('Cancelled.')
-      const window = await this.foreground()
+      const window = await this.targetWindow(session)
       if (!window) throw new Error('No foreground window for the named target.')
       if (markMatch) {
         const idx = Number.parseInt(markMatch[1]!, 10)
@@ -1050,7 +1139,7 @@ export class Computer {
         const near = match.suggestions.length
           ? ` Controls there now: ${match.suggestions.map(name => `"${name.slice(0, 40)}"`).join(', ')}.`
           : ' The window exposes no named controls; use coordinates from a screenshot.'
-        throw new Error(`No control named "${target}" in the foreground window.${near}`)
+        throw new Error(`No control named "${target}" in the ${this.isQuiet(session) && this.work ? 'work' : 'foreground'} window.${near}`)
       }
       await sleep(POLL_MS, undefined, { signal })
     }
@@ -1059,7 +1148,7 @@ export class Computer {
   /** The point an action aims at: a named control, a coordinate, or nothing (the cursor). */
   private async aim(input: ActionInput, call: CallContext): Promise<{ point: Point | undefined; label: string; named?: { window: WindowInfo; element: UiElement; point: Point } }> {
     if (typeof input.target === 'string' && input.target.trim() !== '') {
-      const named = await this.locate(input.target, call.signal)
+      const named = await this.locate(input.target, call.signal, TARGET_WAIT_MS, call.session)
       const { point, element } = named
       return { point, named, label: ` on ${element.role} "${element.name.slice(0, 60)}"` }
     }
@@ -1268,8 +1357,12 @@ export class Computer {
     await this.overlay.begin(call.agent, Computer.statusOf(input))
     const { action } = input
     const s = this.settings()
+    const mode = this.mode(call.session)
+    const quiet = mode === 'quiet' || mode === 'background'
+    // In quiet / background modes the user keeps working: their typing and clicks are theirs, not an intervention.
+    if (quiet) this.overlay.drainUserActions?.()
     const wasPaused = this.overlay.paused
-    if (await this.overlay.yieldToUser(call.signal, s.pauseOnUserInput && INPUT.has(action)) && INPUT.has(action)) {
+    if (await this.overlay.yieldToUser(call.signal, s.pauseOnUserInput && INPUT.has(action) && !quiet) && INPUT.has(action)) {
       // The screen may have changed under the model's feet: re-plan from a fresh look.
       await this.overlay.begin(call.agent, Computer.statusOf(input))
       const drained = s.reportUserActions ? (this.overlay.drainUserActions?.() ?? []) : []
@@ -1289,7 +1382,7 @@ export class Computer {
       }
     }
     // User clicked/scrolled/typed between steps (already finished > userIdleMs ago): still pause once and tell the model what the user did!
-    if (s.pauseOnUserInput && s.reportUserActions && INPUT.has(action) && this.overlay.hasUserActions?.()) {
+    if (!quiet && s.pauseOnUserInput && s.reportUserActions && INPUT.has(action) && this.overlay.hasUserActions?.()) {
       const drained = this.overlay.drainUserActions?.() ?? []
       const userNotes = await this.formatUserActions(drained)
       await this.overlay.status('检测到你刚操作了桌面，同步给 AI')
@@ -1299,7 +1392,7 @@ export class Computer {
         skipped: true,
       }
     }
-    if (s.pauseOnUserInput && INPUT.has(action)) {
+    if (!quiet && s.pauseOnUserInput && INPUT.has(action)) {
       const changed = await this.foregroundChanged()
       // Clicking into the DeepSeek Harness card is the user reading the chat, not a new task.
       if (changed && !isHostWindow(changed) && !isTransientShell(changed)) {
@@ -1317,11 +1410,221 @@ export class Computer {
     }
     // From here the agent itself may change the foreground; only a new look re-arms the check.
     if (INPUT.has(action)) this.seen = undefined
+    if (quiet && MUTATING.has(action)) {
+      const done = await this.quietAction(input, call)
+      if (done) return done
+      if (mode === 'background') {
+        throw new Error(`NEEDS_FOREGROUND: ${action} cannot be done here without the user's mouse, keyboard or foreground window, and background mode forbids taking them.${this.quietNote} Try a background route first (target a named control or ui_action, click a field and type into it, or an app's own tool). If there is none, call request_access with foreground: true: the user is asked in DeepSeek Harness to let you use the foreground for this turn.`)
+      }
+      return this.borrow(call, () => this.perform(input, call))
+    }
+    return this.perform(input, call)
+  }
+
+  /**
+   * Quiet mode, when a step has no background route: wait until the user's hands
+   * are off the keyboard and mouse, bring the work window forward, act, then put
+   * the user's window and pointer back.
+   */
+  private async borrow(call: CallContext, work: () => Promise<ActionOutcome>): Promise<ActionOutcome> {
+    await this.overlay.yieldToUser(call.signal, true)
+    const prev = await this.foreground().catch(() => undefined)
+    const cursor = await this.cursor().catch(() => undefined)
+    const target = await this.workWindow()
+    if (target && prev?.hwnd !== target.hwnd) {
+      await this.overlay.status('借用前台片刻，马上还给你')
+      const result = await this.focus(target).catch(() => undefined)
+      if (result?.focused) await sleep(80, undefined, { signal: call.signal })
+    }
+    let outcome: ActionOutcome
+    try {
+      outcome = await work()
+    } finally {
+      await sleep(120)
+      const now = await this.foreground().catch(() => undefined)
+      // A dialog or window the step opened is where the agent goes on working.
+      if (now && now.hwnd !== prev?.hwnd && now.hwnd !== target?.hwnd && !isHostWindow(now) && !isTransientShell(now)) this.setWork(now)
+      else if (!target && now && !isHostWindow(now)) this.setWork(now)
+      if (cursor) await this.helper.call('move', { ...cursor }).catch(() => undefined)
+      if (prev && now?.hwnd !== prev.hwnd) await this.focus(prev).catch(() => undefined)
+    }
+    return { ...outcome, text: `${outcome.text} (Borrowed the foreground for this step, then gave it back to the user.)` }
+  }
+
+  /** The window a background action at `p` goes to: the work window if `p` is in it, else the window there. */
+  private async quietWindowAt(p: Point): Promise<WindowInfo | undefined> {
+    const work = await this.workWindow()
+    if (work && !work.minimized && contains(work, p)) return work
+    const hit = await this.windowAt(p)
+    return hit && !isHostWindow(hit) && !isTransientShell(hit) ? hit : undefined
+  }
+
+  /**
+   * Quiet / background modes: do the action inside its window through UI
+   * Automation (or the control's own messages), leaving the user's foreground,
+   * pointer and keyboard alone. Undefined when it has no background route.
+   */
+  private async quietAction(input: ActionInput, call: CallContext): Promise<ActionOutcome | undefined> {
+    this.quietNote = ''
+    const before = await this.foreground().catch(() => undefined)
+    const outcome = await this.quietRoute(input, call)
+    if (outcome) await this.keepForeground(before)
+    return outcome
+  }
+
+  /**
+   * Some controls activate their window when pressed through UI Automation
+   * (Win32 buttons click themselves with a simulated mouse press). Give the
+   * user's window back; a dialog the step opened becomes the work window.
+   */
+  private async keepForeground(before: WindowInfo | undefined): Promise<void> {
+    if (!before) return
+    const now = await this.foreground().catch(() => undefined)
+    if (!now || now.hwnd === before.hwnd || isTransientShell(now)) return
+    const work = this.work
+    if (isHostWindow(now) || (work && now.pid !== work.pid)) return
+    // Only a new top-level window (a dialog) takes over; a control of the work window reported as the foreground does not.
+    if (work && now.hwnd !== work.hwnd) {
+      const rows = await this.windows().catch(() => [] as WindowInfo[])
+      const top = Array.isArray(rows) ? rows.find(win => win.hwnd === now.hwnd) : undefined
+      if (top && top.width >= 120 && top.height >= 60) this.setWork(top)
+    }
+    await this.focus(before).catch(() => undefined)
+  }
+
+  /** Why the last action had no background route, for the NEEDS_FOREGROUND message. */
+  private quietNote = ''
+
+  /**
+   * A Chromium-based window (browsers, Electron apps) that is fully covered
+   * pauses its page: input sent in the background would wait until it shows.
+   */
+  private async pausedWhenCovered(win: WindowInfo): Promise<boolean> {
+    if (!win.className?.startsWith('Chrome_WidgetWin')) return false
+    const r = await this.helper.call<{ occluded?: boolean } | null>('occluded', { hwnd: win.hwnd }, 3000).catch(() => null)
+    if (r?.occluded !== true) return false
+    this.quietNote = ` ${win.exe} is Chromium-based and fully covered by other windows, so it pauses its page and background input would only run once it shows.`
+    return true
+  }
+
+  private async quietRoute(input: ActionInput, call: CallContext): Promise<ActionOutcome | undefined> {
+    const { action } = input
+    const s = this.settings()
+    type BgResult = { performed?: boolean; mechanism?: string; role?: string; name?: string; verified?: boolean; editable?: boolean } | null
+    const bg = (args: Record<string, unknown>): Promise<BgResult> => this.helper.call<BgResult>('act_bg', args, 8000)
+    const desc = (r: BgResult, fallback: string): string => r?.name ? `${r.role || 'control'} "${r.name.slice(0, 50)}"` : (r?.role || fallback)
+    const where = async (input: ActionInput): Promise<{ win: WindowInfo; args: Record<string, unknown>; point: Point; label: string; named: boolean; password: boolean } | undefined> => {
+      const { point, label, named } = await this.aim(input, call)
+      if (named) {
+        await this.guardNoGo(named.point)
+        await this.assertAllowed(call, named.window, 'act on')
+        if (await this.pausedWhenCovered(named.window)) return undefined
+        const args = named.element.runtimeId ? { runtimeId: named.element.runtimeId } : { x: named.point.x, y: named.point.y }
+        return { win: named.window, args: { hwnd: named.element.windowHwnd ?? named.window.hwnd, ...args }, point: named.point, label, named: true, password: named.element.password === true }
+      }
+      if (!point) return undefined
+      await this.guardNoGo(point)
+      const win = await this.quietWindowAt(point)
+      if (!win || await this.pausedWhenCovered(win)) return undefined
+      this.checkWebContent(await this.assertAllowed(call, win, 'act on'), point)
+      return { win, args: { hwnd: win.hwnd, x: point.x, y: point.y }, point, label, named: false, password: false }
+    }
+    switch (action) {
+      case 'left_click': {
+        if (parseModifiers(input.modifiers ?? input.text).length > 0) return undefined
+        const at = await where(input)
+        if (!at) return undefined
+        const r = await bg({ ...at.args, action: 'click' })
+        if (r?.performed !== true) return undefined
+        this.setWork(at.win)
+        this.noteClick(at.point, undefined, 'uia', { session: call.session, hwnd: at.win.hwnd, ...(r.name ? { name: r.name } : {}) })
+        if (r.editable) {
+          this.field = { hwnd: Number(at.args.hwnd), x: at.point.x, y: at.point.y, ...(typeof at.args.runtimeId === 'string' ? { runtimeId: at.args.runtimeId } : {}) }
+          return { text: `Picked ${desc(r, 'text field')}${at.label} for typing, in the background (nothing was clicked; type now goes into it).` }
+        }
+        return { text: `Clicked ${desc(r, 'control')}${at.label} in the background (${r.mechanism}); the user's foreground and pointer were not touched.` }
+      }
+      case 'type': {
+        const text = input.text ?? ''
+        if (text === '') throw new Error('type needs text.')
+        let args: Record<string, unknown> | undefined
+        let win: WindowInfo | undefined
+        if (input.target || input.coordinate) {
+          const at = await where(input)
+          if (!at) return undefined
+          if (s.protectPasswords && at.password) throw new Error('Refused to type into a password field. Circle the field for the user with show_user (wait: true) so they type it themselves, then continue.')
+          args = at.args
+          win = at.win
+        } else if (this.field) {
+          const work = await this.workWindow()
+          if (!work || await this.pausedWhenCovered(work)) return undefined
+          await this.assertAllowed(call, work, 'type into')
+          await this.guardNoGo({ x: this.field.x, y: this.field.y })
+          args = { hwnd: this.field.hwnd, ...(this.field.runtimeId ? { runtimeId: this.field.runtimeId } : { x: this.field.x, y: this.field.y }) }
+          win = work
+        }
+        if (!args) return undefined
+        const r = await bg({ ...args, action: 'type', text, replace: input.replace === true })
+        if (r?.performed !== true) return undefined
+        if (win) this.setWork(win)
+        const check = r.verified === false ? ' (could not read the text back: check the screenshot)' : ''
+        return {
+          text: `Typed ${text.length} characters into ${desc(r, 'the field')} in the background${input.replace === true ? ' (replaced existing text)' : ''}.${check}`,
+          ...(r.verified === undefined ? {} : { verification: r.verified ? 'verified' as Verification : 'unverified' as Verification }),
+        }
+      }
+      case 'scroll': {
+        const { point } = await this.aim(input, call)
+        const work = await this.workWindow()
+        const p = point ?? (work ? { x: Math.round(work.x + work.width / 2), y: Math.round(work.y + work.height / 2) } : undefined)
+        if (!p) return undefined
+        await this.guardNoGo(p)
+        const win = await this.quietWindowAt(p)
+        if (!win || await this.pausedWhenCovered(win)) return undefined
+        await this.assertAllowed(call, win, 'scroll')
+        const amount = Math.max(1, Math.min(30, Math.round(input.scroll_amount ?? 3)))
+        const direction = input.scroll_direction ?? 'down'
+        const dy = direction === 'down' ? amount : direction === 'up' ? -amount : 0
+        const dx = direction === 'right' ? amount : direction === 'left' ? -amount : 0
+        const r = await bg({ hwnd: win.hwnd, x: p.x, y: p.y, action: 'scroll', dx, dy })
+        if (r?.performed !== true) return undefined
+        this.setWork(win)
+        return { text: `Scrolled ${direction} ${amount} in the background (${r.mechanism}).` }
+      }
+      case 'ui_action': {
+        if (typeof input.target !== 'string' || input.target.trim() === '') return undefined
+        const op: UiSemanticOperation = input.operation ?? 'invoke'
+        if (op === 'focus') return undefined
+        const named = await this.locate(input.target, call.signal, TARGET_WAIT_MS, call.session)
+        const { window, element, point } = named
+        if (!element.runtimeId || await this.pausedWhenCovered(window)) return undefined
+        await this.guardNoGo(point)
+        await this.assertAllowed(call, window, 'act on')
+        if (op === 'set_value' && s.protectPasswords && element.password) throw new Error('Refused to set value on a password field. Circle the field for the user with show_user (wait: true) so they type it themselves, then continue.')
+        const res = await this.helper.call<{ performed?: boolean; changed?: boolean; verified?: boolean } | null>('act', {
+          hwnd: element.windowHwnd ?? window.hwnd, pid: window.pid, ...point, runtimeId: element.runtimeId, action: op, background: true,
+          ...(op === 'set_checked' ? { checked: input.checked !== false } : {}),
+          ...(op === 'set_value' ? { value: input.value ?? input.text ?? '' } : {}),
+        }, 6000)
+        if (res?.performed !== true) return undefined
+        this.setWork(window)
+        const suffix = res.verified === false ? ' (unverified: look at the screenshot)' : ''
+        return { text: `${op} on ${element.role} "${element.name.slice(0, 50)}" done in the background.${suffix}`, ...(res.verified === undefined ? {} : { verified: res.verified }) }
+      }
+      default:
+        return undefined
+    }
+  }
+
+  private async perform(input: ActionInput, call: CallContext): Promise<ActionOutcome> {
+    const { action } = input
+    const s = this.settings()
+    const report = s.reportUserActions && !this.isQuiet(call.session)
     if (KEYBOARD.has(action)) await this.refocusFromHost()
     try {
     switch (action) {
       case 'screenshot': {
-        const drained = s.reportUserActions ? (this.overlay.drainUserActions?.() ?? []) : []
+        const drained = report ? (this.overlay.drainUserActions?.() ?? []) : []
         const userNotes = await this.formatUserActions(drained)
         const shot = await this.takeScreenshot({ force: input.force === true || drained.length > 0, ...(input.detail ? { detail: input.detail } : {}) })
         if (shot === 'unchanged') {

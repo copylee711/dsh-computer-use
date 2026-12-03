@@ -93,17 +93,24 @@ namespace DshComputerUse
             string runtimeId = Args.Str(r, "runtimeId", "");
             string action = Args.Str(r, "action", "");
             var result = new Dictionary<string, object> { { "performed", false } };
-            if (runtimeId.Length == 0 || !IsActionWindow(hwnd, pid, point))
+            // background: the window may be covered or not in front (quiet / background work
+            // modes); the control is found by its runtimeId inside that window instead of by hit test.
+            bool bg = Args.Bool(r, "background", false);
+            if (runtimeId.Length == 0 || (bg ? !SameWindow(hwnd, pid) : !IsActionWindow(hwnd, pid, point)))
                 throw new Exception("The named target window changed");
 
-            // FromPoint is scoped to the visible hit. Ancestors are searched only
-            // for the exact listed element; no action is attempted on a substitute.
-            var hit = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
             AutomationElement target = null;
-            for (var el = hit; el != null; el = TreeWalker.ControlViewWalker.GetParent(el))
+            if (bg) target = Background.ByRuntimeId(AutomationElement.FromHandle(hwnd), runtimeId);
+            else
             {
-                if (String.Join(",", el.GetRuntimeId()) == runtimeId) { target = el; break; }
-                if (el.Current.ControlType == ControlType.Window) break;
+                // FromPoint is scoped to the visible hit. Ancestors are searched only
+                // for the exact listed element; no action is attempted on a substitute.
+                var hit = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
+                for (var el = hit; el != null; el = TreeWalker.ControlViewWalker.GetParent(el))
+                {
+                    if (String.Join(",", el.GetRuntimeId()) == runtimeId) { target = el; break; }
+                    if (el.Current.ControlType == ControlType.Window) break;
+                }
             }
             // Some providers stop the hit test at a host pane. The caller can
             // re-resolve the control and verify its window before a pointer click.
@@ -118,7 +125,8 @@ namespace DshComputerUse
             }
             else if (action == "focus")
             {
-                if (!target.Current.IsKeyboardFocusable) return result;
+                // Focusing would bring the window forward.
+                if (bg || !target.Current.IsKeyboardFocusable) return result;
             }
             else if (action == "set_checked")
             {
@@ -140,7 +148,7 @@ namespace DshComputerUse
             }
             else return result;
 
-            if (!IsActionWindow(hwnd, pid, point))
+            if (bg ? !SameWindow(hwnd, pid) : !IsActionWindow(hwnd, pid, point))
                 throw new Exception("The named target window changed");
 
             // A provider error after dispatch is indeterminate. Let it surface
@@ -750,6 +758,8 @@ namespace DshComputerUse
             int style = Native.GetWindowLong(h, -16); // GWL_STYLE
             return (style & 0x0020) != 0; // ES_PASSWORD
         }
+
+        internal static bool IsPassword(AutomationElement el) { return IsPasswordElement(el); }
 
         static bool IsPasswordElement(AutomationElement el)
         {

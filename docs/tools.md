@@ -14,7 +14,7 @@
 | `windows` | 列出、聚焦、最小化、最大化、还原或关闭窗口。`tidy` 将原本最小化或在托盘的窗口放回原状态，并列出本轮打开的窗口。 |
 | `clipboard` | 读写剪贴板文本。 |
 | `switch_display` | 列出显示器，或切换截图和坐标所用的屏幕。启用自动截图且模型支持图片时，切换后附上新屏幕截图。 |
-| `request_access` / `list_granted_applications` | 申请目标应用的权限及查询授权状态。 |
+| `request_access` / `list_granted_applications` | 申请目标应用的权限及查询授权状态。后台模式下，操作返回 `NEEDS_FOREGROUND` 后可以传 `foreground: true`，在 DeepSeek Harness 里请用户允许本轮使用前台（切到协作模式）。 |
 | `app_skill` | 通过 `list`、`read`、`append`、`write` 管理应用操作笔记（上限 4000 字），并通过 `save_macro`、`list_macros`、`delete_macro` 管理可重放的参数化动作宏。 |
 
 ## 按名称或坐标定位

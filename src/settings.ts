@@ -50,6 +50,7 @@ export const DEFAULTS: Settings = {
   protectPasswords: true,
   windowChangeGuard: true,
   handOff: true,
+  workMode: 'efficient',
   cdpEnabled: false,
   cdpPort: 0,
 }
@@ -103,6 +104,7 @@ export function resolveConfig(raw: unknown): Settings {
     protectPasswords: bool('protectPasswords'),
     windowChangeGuard: bool('windowChangeGuard'),
     handOff: bool('handOff'),
+    workMode: out.workMode === 'collab' || out.workMode === 'efficient' || out.workMode === 'quiet' || out.workMode === 'background' ? out.workMode : DEFAULTS.workMode,
     cdpEnabled,
     cdpPort,
     typingMode: out.typingMode === 'stream' || out.typingMode === 'type' || out.typingMode === 'paste' ? out.typingMode : DEFAULTS.typingMode,

@@ -386,6 +386,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       await computer.overlay.begin(call.agent, `打开 ${name}`)
       await computer.overlay.yieldToUser(call.signal, false)
       const before = await computer.foreground()
+      const quiet = computer.isQuiet(call.session)
       if (isUrl && !newInstance && before?.exe.toLowerCase() === 'chrome.exe' && before.className.startsWith('Chrome_WidgetWin')) {
         const tab = await readBrowserTab(computer.helper, before)
         if (tab?.tab && typeof tab.url === 'string') {
@@ -415,7 +416,13 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       // Closed to the system tray (QQ, 微信...): click its tray icon like the user
       // would. Launching it again starts a second instance (a second login).
       const hidden = running || isUri || newInstance ? undefined : (await computer.backgroundApps(false)).find(win => !isHostWindow(win) && appMatches(name, win))
-      if (running) {
+      if (running && quiet) {
+        const denial = computer.access.denial(call.session, running, settings.accessMode, settings.blockedApps, 'focus')
+        if (denial) throw new Error(denial)
+        await computer.unminimizeQuietly(running)
+        computer.setWork(running)
+        how = `${running.exe} ("${running.title.slice(0, 60)}") is the work window now; it stays where it is (not brought to the front).`
+      } else if (running) {
         const denial = computer.access.denial(call.session, running, settings.accessMode, settings.blockedApps, 'focus')
         if (denial) throw new Error(denial)
         const result = await computer.focus(running)
@@ -464,7 +471,18 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           }
         }
       }
-      const fg = await computer.foreground()
+      let fg = await computer.foreground()
+      if (quiet && !running) {
+        // A new window takes the foreground when it opens: it becomes the work window and the user gets theirs back.
+        if (fg && !isHostWindow(fg) && fg.hwnd !== before?.hwnd) {
+          computer.setWork(fg)
+          if (before) {
+            await computer.focus(before).catch(() => undefined)
+            how += ` It is the work window now; the user's window ${before.exe} was put back in front.`
+          }
+        }
+      }
+      if (quiet && running) fg = running
       // The user approved this app by name; remember which executable it turned out to be.
       if (fg && !isHostWindow(fg) && settings.accessMode === 'per-app' && (isUrl ? openedUrlWindow?.hwnd === fg.hwnd && openedUrlWindow.pid === fg.pid : computer.access.missing(call.session, [appName]).length === 0)) {
         computer.access.grant(call.session, [fg.exe])
@@ -553,7 +571,11 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           await computer.assertAllowed(call, target, 'close')
         }
         let text: string
-        if (action === 'focus') {
+        if (action === 'focus' && computer.isQuiet(call.session)) {
+          await computer.unminimizeQuietly(target)
+          computer.setWork(target)
+          text = `${target.exe} ("${target.title.slice(0, 60)}") is the work window now; it stays behind the user's windows and your screenshots draw it in.`
+        } else if (action === 'focus') {
           const result = await computer.focus(target)
           text = result.focused ? `Focused ${target.exe} ("${target.title.slice(0, 60)}").` : `Windows refused to focus ${target.exe}; try clicking it.`
         } else {
@@ -588,8 +610,10 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
       if (computer.overlay.isControlStopped?.(call.agent)) throw new Error(CONTROL_STOPPED_MESSAGE)
-      const { hwnd, query, role, diff, marks, include_text: includeText, max, text, ocr, cdp, tail } = args as { hwnd?: number; query?: string; role?: string; diff?: boolean; marks?: boolean; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; cdp?: boolean; tail?: number }
+      const { hwnd: hwndArg, query, role, diff, marks, include_text: includeText, max, text, ocr, cdp, tail } = args as { hwnd?: number; query?: string; role?: string; diff?: boolean; marks?: boolean; include_text?: boolean; max?: number; text?: boolean; ocr?: boolean; cdp?: boolean; tail?: number }
       return computer.lease.withLease(call.session, call.signal, async () => {
+        // Quiet / background modes read the work window (it may be behind the user's windows).
+        const hwnd = hwndArg ?? (computer.isQuiet(call.session) ? (await computer.workWindow())?.hwnd : undefined)
         const targetWin = hwnd === undefined
           ? await computer.foreground().catch(() => undefined)
           : (await computer.windows().catch(() => [])).find(w => w.hwnd === hwnd)
@@ -849,13 +873,20 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     name: 'request_access',
     description: 'Ask the user to let you control specific apps in this session (they approve in DeepSeek Harness). Call it before acting on an app, listing every app the task needs, e.g. ["Chrome", "记事本"]. Input to apps that are not granted is refused.',
     parameters: {
-      apps: { type: 'array', items: { type: 'string' }, required: true, description: 'App names (Start-menu names or .exe names).' },
-      reason: { type: 'string', description: 'One sentence on why, shown to the user.' },
+      apps: { type: 'array', items: { type: 'string' }, description: 'App names (Start-menu names or .exe names).' },
+      foreground: { type: 'boolean', description: 'After NEEDS_FOREGROUND: ask for the foreground.' },
+      reason: { type: 'string', description: 'Why, shown to the user.' },
     },
     output,
     async execute(args, exec): Promise<Value> {
       const call = await host.context(exec)
-      const apps = ((args as { apps: string[] }).apps ?? []).map(String).filter(app => app.trim() !== '')
+      const apps = ((args as { apps?: string[] }).apps ?? []).map(String).filter(app => app.trim() !== '')
+      if ((args as { foreground?: boolean }).foreground === true) {
+        if (computer.settings().workMode !== 'background') return { text: `Not in background mode (work mode is ${computer.settings().workMode}): no foreground grant is needed.` }
+        // The approval itself happened in DeepSeek Harness before this ran (tools/pre-execute).
+        computer.grantForeground(call.session)
+        return { text: `The user let you use the foreground, mouse and keyboard for the rest of this turn (collaborative mode). Keep steps visible and short.${apps.length > 0 ? ' Apps were not granted by this call: call request_access with apps separately if needed.' : ''}` }
+      }
       if (apps.length === 0) throw new Error('apps must list at least one app.')
       if (computer.settings().accessMode === 'allow-all') {
         return { text: 'Access mode is "allow all": every app except DeepSeek Harness and blocked apps can be controlled. No approval needed.' }

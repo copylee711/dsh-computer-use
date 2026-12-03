@@ -244,6 +244,62 @@ namespace DshComputerUse
             }
         }
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern uint GetDpiForWindow(IntPtr hwnd);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+        /**
+         * How much larger the window is on screen than PrintWindow draws it: a
+         * DPI-unaware (or system-aware) window is rendered at its own DPI and
+         * stretched by Windows on a higher-DPI monitor.
+         */
+        static double PrintScale(IntPtr hwnd)
+        {
+            try
+            {
+                uint own = GetDpiForWindow(hwnd);
+                uint mx, my;
+                if (own == 0 || Native.GetDpiForMonitor(MonitorFromWindow(hwnd, 2), 0, out mx, out my) != 0 || mx == 0) return 1;
+                return mx == own ? 1 : (double)mx / own;
+            }
+            catch (Exception) { return 1; }
+        }
+
+        /** Renders a (possibly covered) window with PrintWindow and draws its visible frame at its place. */
+        static void PaintWindow(Bitmap bmp, IntPtr hwnd, int x, int y)
+        {
+            if (!Native.IsWindow(hwnd) || Native.IsIconic(hwnd)) return;
+            Native.RECT wr;
+            if (!Native.GetWindowRect(hwnd, out wr)) return;
+            int ww = wr.Right - wr.Left, wh = wr.Bottom - wr.Top;
+            if (ww <= 0 || wh <= 0 || ww > 16384 || wh > 16384) return;
+            Native.RECT frame;
+            // DWMWA_EXTENDED_FRAME_BOUNDS: without the invisible resize borders.
+            if (Native.DwmGetWindowAttribute(hwnd, 9, out frame, System.Runtime.InteropServices.Marshal.SizeOf(typeof(Native.RECT))) != 0) frame = wr;
+            using (var win = new Bitmap(ww, wh, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(win))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    bool ok;
+                    try { ok = PrintWindow(hwnd, hdc, 2); } // PW_RENDERFULLCONTENT
+                    finally { g.ReleaseHdc(hdc); }
+                    if (!ok) return;
+                }
+                double k = PrintScale(hwnd);
+                var src = new Rectangle((int)Math.Round((frame.Left - wr.Left) / k), (int)Math.Round((frame.Top - wr.Top) / k),
+                    (int)Math.Round((frame.Right - frame.Left) / k), (int)Math.Round((frame.Bottom - frame.Top) / k));
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    if (k != 1) g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(win, new Rectangle(frame.Left - x, frame.Top - y, frame.Right - frame.Left, frame.Bottom - frame.Top), src, GraphicsUnit.Pixel);
+                }
+            }
+        }
+
         public static Dictionary<string, object> Capture(Dictionary<string, object> r)
         {
             int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
@@ -253,6 +309,8 @@ namespace DshComputerUse
             string via;
             using (var bmp = Grab(x, y, w, h, out via))
             {
+                // printHwnd: the window being worked on in the background, drawn over whatever covers it.
+                if (Args.Has(r, "printHwnd")) PaintWindow(bmp, new IntPtr(Convert.ToInt64(r["printHwnd"])), x, y);
                 // ink: strokes the person drew ([[x, y, x, y, ...], ...] in screen px), painted in so the agent sees them.
                 if (r.ContainsKey("ink") && r["ink"] is System.Collections.IEnumerable)
                 {

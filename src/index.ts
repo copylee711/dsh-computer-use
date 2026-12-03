@@ -75,6 +75,8 @@ export interface Config {
   overlay?: boolean
   overlayLabel?: string
   hostWindow?: HostWindowMode
+  petStyle?: 'bar' | 'card' | 'compact' | 'detailed'
+  /** Legacy: superseded by petStyle. */
   petSize?: PetCardSize
   cardOpacity?: number
   /** @deprecated replaced by hostWindow: 'minimize' */
@@ -143,14 +145,23 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '操控期间 DeepSeek Harness 窗口怎么摆放（结束后自动恢复原尺寸和位置）' },
     'en-US': { $description: 'What to do with the DeepSeek Harness window while controlling (restored afterwards)' },
   }),
-  petSize: z.union([
+  petStyle: z.union([
     z.const('bar').i18n({ 'zh-CN': { $description: '顶部胶囊（图标 + 一行滚动思考 + 最近两步，推荐）' }, 'en-US': { $description: 'Top bar (icon, one scrolling line of reasoning, the last two steps; recommended)' } }),
+    z.const('card').i18n({ 'zh-CN': { $description: '标准卡片（单行思考 + 操作进度）' }, 'en-US': { $description: 'Standard card (one-line thinking + action breadcrumb)' } }),
+    z.const('compact').i18n({ 'zh-CN': { $description: '紧凑小卡片（最省视野，单行当前操作）' }, 'en-US': { $description: 'Compact card (minimal footprint, current action line only)' } }),
+    z.const('detailed').i18n({ 'zh-CN': { $description: '详情大卡片（双行思考 + 最近 3 步时间线）' }, 'en-US': { $description: 'Detailed card (two-line thinking + recent 3-step timeline)' } }),
+  ]).volatile().i18n({
+    'zh-CN': { $description: '迷你进度卡片样式（留空时按旧的 petSize 迁移：原默认的标准卡片换成顶部胶囊）' },
+    'en-US': { $description: 'Style of the mini progress card' },
+  }),
+  petSize: z.union([
+    z.const('bar').i18n({ 'zh-CN': { $description: '顶部胶囊' }, 'en-US': { $description: 'Top bar' } }),
     z.const('compact').i18n({ 'zh-CN': { $description: '紧凑小卡片（最省视野，单行当前操作）' }, 'en-US': { $description: 'Compact (minimal footprint, current action line only)' } }),
     z.const('standard').i18n({ 'zh-CN': { $description: '标准卡片（单行思考 + 操作进度）' }, 'en-US': { $description: 'Standard card (one-line thinking + action breadcrumb)' } }),
     z.const('detailed').i18n({ 'zh-CN': { $description: '详情大卡片（双行思考 + 最近 3 步时间线）' }, 'en-US': { $description: 'Detailed (two-line thinking + recent 3-step timeline)' } }),
   ]).default('bar').volatile().i18n({
-    'zh-CN': { $description: '迷你进度卡片尺寸与默认展示的信息量' },
-    'en-US': { $description: 'Size and default information density of the mini progress card' },
+    'zh-CN': { $description: '（兼容旧配置）已被「迷你进度卡片样式」取代。' },
+    'en-US': { $description: '(Legacy) Superseded by petStyle.' },
   }),
   cardOpacity: z.natural().min(30).max(100).default(80).volatile().i18n({
     'zh-CN': { $description: '悬浮卡片不透明度（%）：调低可透过卡片看清下面的操作过程；鼠标停在卡片上时变为不透明' },

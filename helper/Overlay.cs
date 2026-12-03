@@ -1452,6 +1452,7 @@ namespace DshComputerUse
             if (action == "menu") { barMenu = !barMenu; barMenuAt = DateTime.UtcNow; barOutsideTick = Environment.TickCount; RenderPill(); return; }
             if (action.StartsWith("m_")) { barMenu = false; Press(action.Substring(2)); return; }
             barMenu = false;
+            if (action == "steps") action = "expand";
             if (action == "open_host") { Program.EmitEvent("open_host", "button"); RenderPill(); return; }
             if (action == "stop") { paused = false; petWaiting = false; SkipWaitRequested = true; RestoreSystemCursor(false); Program.EmitEvent("stop", "button"); }
             else if (action == "skip_wait") { petWaiting = false; SkipWaitRequested = true; Program.EmitEvent("skip_wait", "button"); }
@@ -2090,6 +2091,12 @@ namespace DshComputerUse
                     prevW = prevShown.Length > 0 ? g.MeasureString(prevShown, fSmall, 100000, fmt).Width : 0;
                     float stepsW = dotW + curW + (prevShown.Length > 0 ? checkW + prevW + chevW : 0);
                     float sx = bx - stepsW;
+                    // The steps are a button: one click opens the full thought and step list.
+                    var stepsHit = new RectangleF(sx - 8f * s, cy - 14f * s, stepsW + 16f * s, 28f * s);
+                    float stepsHover = HoverAmount("steps", dt);
+                    int stepsA = pressedBtn == "steps" ? 46 : (int)(28 * stepsHover);
+                    if (stepsA > 0) using (var path = Rounded(stepsHit, 14f * s)) using (var b = new SolidBrush(Color.FromArgb(stepsA, 255, 255, 255))) g.FillPath(b, path);
+                    buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(stepsHit), "steps"));
                     float ty = cy - g.MeasureString("国", fSmall, 100000, fmt).Height / 2f;
                     if (prevShown.Length > 0)
                     {
@@ -2109,7 +2116,7 @@ namespace DshComputerUse
                     }
                     using (var b = new SolidBrush(Accent)) g.FillEllipse(b, dc.X - 3.5f * s, dc.Y - 3.5f * s, 7f * s, 7f * s);
                     using (var b = new SolidBrush(BarInk)) g.DrawString(curShown, fSmall, b, sx + dotW, ty, fmt);
-                    float divX = bx - stepsW - gap;
+                    float divX = bx - stepsW - gap - 6f * s;
                     using (var pen = new Pen(edge, Math.Max(1f, s))) g.DrawLine(pen, divX, cy - 9f * s, divX, cy + 9f * s);
                     bx = divX - gap;
                 }
@@ -2245,6 +2252,13 @@ namespace DshComputerUse
                     ey += expandTextH + 10f * s;
                     using (var pen = new Pen(edge, Math.Max(1f, s))) g.DrawLine(pen, ex, ey, ex + innerW, ey);
                     ey += 1f * s + 10f * s;
+                    // The step list (and the header line) fold the card back up when clicked.
+                    var listHit = new RectangleF(ex - 8f * s, ey - 6f * s, innerW + 16f * s, listRows * 19f * s - 1f * s);
+                    float listHover = HoverAmount("steps", dt);
+                    int listA = pressedBtn == "steps" ? 30 : (int)(16 * listHover);
+                    if (listA > 0) using (var path = Rounded(listHit, 10f * s)) using (var b = new SolidBrush(Color.FromArgb(listA, 255, 255, 255))) g.FillPath(b, path);
+                    buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(listHit), "steps"));
+                    buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(new RectangleF(logo.Right, body.Y + 6f * s, Math.Max(0, bx - logo.Right), headH - 12f * s)), "steps"));
                     int first = Math.Max(0, petSteps.Count - listRows);
                     float rowH = 12f * s;
                     for (int i = first; i < petSteps.Count; i++)
@@ -2379,6 +2393,7 @@ namespace DshComputerUse
             if (act == "skip_wait") return "跳过等待，立即继续";
             if (act == "resume") return "继续操控 · Esc";
             if (act == "expand") return "收起详情";
+            if (act == "steps") return petExpanded ? "" : "展开思考与步骤";
             if (act == "close") return "关闭";
             return "";
         }

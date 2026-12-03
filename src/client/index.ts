@@ -154,7 +154,7 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     overlay: d.overlay,
     overlayLabel: d.overlayLabel.trim() || DEFAULTS.overlayLabel,
     hostWindow: d.hostWindow,
-    petSize: d.petSize,
+    petStyle: d.petSize === 'standard' ? 'card' : d.petSize,
     cardOpacity: d.cardOpacity,
     typingMode: d.typingMode,
     quickSteps: d.quickSteps,
@@ -558,9 +558,9 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
           h('span', { style: { ...S.hint, fontWeight: 400 } }, draft.hostWindow === 'pet' ? '支持拖动、按钮悬停提示、暂停/停止与输入新指令；正文输出时自动切回对话。' : '操控结束或正文开始输出时，恢复 DSH 窗口。'),
         ),
         h('div', { style: S.label },
-          '迷你进度卡片尺寸',
+          '迷你进度卡片样式',
           h(Select, {
-            label: '迷你进度卡片尺寸', disabled: disabled || draft.hostWindow !== 'pet', value: draft.petSize,
+            label: '迷你进度卡片样式', disabled: disabled || draft.hostWindow !== 'pet', value: draft.petSize,
             options: [
               { value: 'bar', label: '顶部胶囊（一行思考 + 最近两步，推荐）' },
               { value: 'compact', label: '紧凑小卡片（最省视野 · 单行动作）' },
@@ -571,7 +571,7 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
           }),
           h('span', { style: { ...S.hint, fontWeight: 400 } },
             draft.petSize === 'bar'
-              ? '屏幕顶部居中的胶囊：思考时图标上出现 … 气泡；⋯ 菜单里有暂停、跳过等待、展开、输入新指令；橙色按钮停止控制。可拖动。'
+              ? '屏幕顶部居中的胶囊：思考时图标上出现 … 气泡；点右侧步骤可展开完整思考与步骤；⋯ 菜单里有暂停、跳过等待、输入新指令；橙色按钮停止控制。可拖动。'
               : draft.petSize === 'compact'
               ? '约 320px 宽，只展示当前动作与控制按钮；点展开可临时看详情。'
               : draft.petSize === 'detailed'

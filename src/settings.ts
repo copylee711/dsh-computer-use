@@ -4,10 +4,23 @@
  * browser bundle stays small.
  */
 import type { Settings } from './computer.js'
+import type { PetCardSize } from './overlay.js'
 import { httpOrigin } from './browser-host.js'
 
 /** The Loader entry id (settings namespace); see cordis.patch.yml. */
 export const ENTRY_ID = 'copylee-computer-use'
+
+/**
+ * The progress card's style. `petStyle` replaced `petSize` when the top bar became the default:
+ * the old default ("standard") moves to the bar once; a compact or detailed card someone chose stays.
+ * A standard card chosen since then is stored as petStyle "card".
+ */
+export function petStyleOf(style: unknown, legacy: unknown): PetCardSize {
+  if (style === 'card') return 'standard'
+  if (style === 'bar' || style === 'compact' || style === 'detailed') return style
+  if (legacy === 'compact' || legacy === 'detailed') return legacy
+  return 'bar'
+}
 
 export const DEFAULTS: Settings = {
   accessMode: 'per-app',
@@ -70,7 +83,7 @@ export function resolveConfig(raw: unknown): Settings {
     hostWindow: out.hostWindow === 'pet' || out.hostWindow === 'card' || out.hostWindow === 'minimize' || out.hostWindow === 'keep'
       ? out.hostWindow
       : out.minimizeHostWindow === true ? 'minimize' : DEFAULTS.hostWindow,
-    petSize: out.petSize === 'bar' || out.petSize === 'compact' || out.petSize === 'standard' || out.petSize === 'detailed' ? out.petSize : DEFAULTS.petSize,
+    petSize: petStyleOf(out.petStyle, out.petSize),
     cardOpacity: num('cardOpacity', 30, 100),
     autoScreenshot: bool('autoScreenshot'),
     autoScreenshotDetail: out.autoScreenshotDetail === 'compact' || out.autoScreenshotDetail === 'standard' ? out.autoScreenshotDetail : DEFAULTS.autoScreenshotDetail,

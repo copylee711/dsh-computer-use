@@ -125,6 +125,11 @@ describe('Real-time user takeover sensing & semantic feedback (0.12.0)', () => {
 
   it('forwards petSize (compact / standard / detailed) to overlay_show and defaults safely', async () => {
     expect(resolveConfig({}).petSize).toBe('bar')
+    // The old default card moves to the top bar once; a card chosen since then (petStyle "card") stays.
+    expect(resolveConfig({ petSize: 'standard' }).petSize).toBe('bar')
+    expect(resolveConfig({ petStyle: 'card', petSize: 'standard' }).petSize).toBe('standard')
+    expect(resolveConfig({ petStyle: 'bar', petSize: 'detailed' }).petSize).toBe('bar')
+    expect(resolveConfig({ petSize: 'detailed' }).petSize).toBe('detailed')
     expect(resolveConfig({ petSize: 'compact' }).petSize).toBe('compact')
     expect(resolveConfig({ petSize: 'detailed' }).petSize).toBe('detailed')
     expect(resolveConfig({ petSize: 'invalid' as never }).petSize).toBe('bar')

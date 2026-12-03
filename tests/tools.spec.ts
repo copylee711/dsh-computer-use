@@ -176,6 +176,18 @@ describe('browser host and semantic actions', () => {
     await expect(t.run('computer', { action: 'wait', until: 'text:报名成功', gone: true, duration: 0.2 })).rejects.toThrow(/Timed out/)
   })
 
+  it('stops waiting for text that never goes away once the screen has been still', async () => {
+    const t = setup({ mode: 'allow-all', vision: false })
+    t.helper.windowText = { text: '深度思考 回答已经输出完毕', length: 13, truncated: false, source: 'text' }
+    const original = t.helper.call.bind(t.helper)
+    t.helper.call = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> =>
+      cmd === 'frame_delta' ? { changed: 0 } as T : original<T>(cmd, args)
+    const started = Date.now()
+    const result = await t.run('computer', { action: 'wait', until: 'text:深度思考', gone: true, duration: 30 })
+    expect(result.text).toMatch(/Stopped waiting after .*has not changed for 6s.*is still there/)
+    expect(Date.now() - started).toBeLessThan(9000)
+  }, 15_000)
+
   it('opens a work tab in the current Chrome HWND and protects the Web host and browser chrome', async () => {
     const t = setup({ harnessUrl: 'http://127.0.0.1:3080' })
     t.access.grant('s1', ['Chrome'])
@@ -578,10 +590,10 @@ describe('progress card', () => {
     overlay.stream(agent, { type: 'start' })
     overlay.stream(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: '找群' } })
     await new Promise(resolve => setTimeout(resolve, 120))
-    expect(helper.calls.filter(c => c.cmd === 'pet_update').at(-1)?.args).toEqual({ thinking: '找群', steps: ['打开 微信'] })
+    expect(helper.calls.filter(c => c.cmd === 'pet_update').at(-1)?.args).toEqual({ thinking: '找群', steps: ['打开 微信'], total: 1 })
     await overlay.status('点击 (10, 20)')
     await new Promise(resolve => setTimeout(resolve, 120))
-    expect(helper.calls.filter(c => c.cmd === 'pet_update').at(-1)?.args).toEqual({ thinking: '找群', steps: ['打开 微信', '点击 (10, 20)'] })
+    expect(helper.calls.filter(c => c.cmd === 'pet_update').at(-1)?.args).toEqual({ thinking: '找群', steps: ['打开 微信', '点击 (10, 20)'], total: 2 })
   })
 
   it('sends instructions typed into the card to the agent, and says done at the end', async () => {

@@ -144,10 +144,11 @@ export const Config: z<Config> = z.object({
     'en-US': { $description: 'What to do with the DeepSeek Harness window while controlling (restored afterwards)' },
   }),
   petSize: z.union([
+    z.const('bar').i18n({ 'zh-CN': { $description: '顶部胶囊（图标 + 一行滚动思考 + 最近两步，推荐）' }, 'en-US': { $description: 'Top bar (icon, one scrolling line of reasoning, the last two steps; recommended)' } }),
     z.const('compact').i18n({ 'zh-CN': { $description: '紧凑小卡片（最省视野，单行当前操作）' }, 'en-US': { $description: 'Compact (minimal footprint, current action line only)' } }),
-    z.const('standard').i18n({ 'zh-CN': { $description: '标准卡片（单行思考 + 操作进度，推荐）' }, 'en-US': { $description: 'Standard (one-line thinking + action breadcrumb, recommended)' } }),
+    z.const('standard').i18n({ 'zh-CN': { $description: '标准卡片（单行思考 + 操作进度）' }, 'en-US': { $description: 'Standard card (one-line thinking + action breadcrumb)' } }),
     z.const('detailed').i18n({ 'zh-CN': { $description: '详情大卡片（双行思考 + 最近 3 步时间线）' }, 'en-US': { $description: 'Detailed (two-line thinking + recent 3-step timeline)' } }),
-  ]).default('standard').volatile().i18n({
+  ]).default('bar').volatile().i18n({
     'zh-CN': { $description: '迷你进度卡片尺寸与默认展示的信息量' },
     'en-US': { $description: 'Size and default information density of the mini progress card' },
   }),

@@ -16,7 +16,7 @@ export const DEFAULTS: Settings = {
   overlay: true,
   overlayLabel: 'DeepSeek Harness',
   hostWindow: 'pet',
-  petSize: 'standard',
+  petSize: 'bar',
   cardOpacity: 80,
   autoScreenshot: true,
   autoScreenshotDetail: 'standard',
@@ -70,7 +70,7 @@ export function resolveConfig(raw: unknown): Settings {
     hostWindow: out.hostWindow === 'pet' || out.hostWindow === 'card' || out.hostWindow === 'minimize' || out.hostWindow === 'keep'
       ? out.hostWindow
       : out.minimizeHostWindow === true ? 'minimize' : DEFAULTS.hostWindow,
-    petSize: out.petSize === 'compact' || out.petSize === 'standard' || out.petSize === 'detailed' ? out.petSize : DEFAULTS.petSize,
+    petSize: out.petSize === 'bar' || out.petSize === 'compact' || out.petSize === 'standard' || out.petSize === 'detailed' ? out.petSize : DEFAULTS.petSize,
     cardOpacity: num('cardOpacity', 30, 100),
     autoScreenshot: bool('autoScreenshot'),
     autoScreenshotDetail: out.autoScreenshotDetail === 'compact' || out.autoScreenshotDetail === 'standard' ? out.autoScreenshotDetail : DEFAULTS.autoScreenshotDetail,

@@ -39,7 +39,7 @@
 }
 ```
 
-`wait` 可以等 `window:另存为`、`target:保存` 或 `text:报名成功`，也可以用 `gone: true` 等目标消失。文字等待读取开始等待时的窗口，可用时也核对浏览器标签。它依赖应用提供的文字信息。`computer_batch.finish` 支持 `screenshot`、`text` 和 `none`。单独调用 `ui_elements({ text: true })` 默认读取窗口文字的末尾 4000 字。控件列表每行最多 300 字、总共最多约 1.2 万字，超出部分提示用 `query` / `role` / `hwnd` / `max` 缩小范围。
+`wait` 可以等 `window:另存为`、`target:保存` 或 `text:报名成功`，也可以用 `gone: true` 等目标消失。如果画面和窗口文字连续 6 秒没有任何变化（等窗口时为 15 秒），条件却还没满足，等待会提前结束并附上截图，告诉模型页面多半已经完成、这个条件可能永远不会成立（例如等一个页面上常驻的按钮文字消失）。文字等待读取开始等待时的窗口，可用时也核对浏览器标签。它依赖应用提供的文字信息。`computer_batch.finish` 支持 `screenshot`、`text` 和 `none`。单独调用 `ui_elements({ text: true })` 默认读取窗口文字的末尾 4000 字。控件列表每行最多 300 字、总共最多约 1.2 万字，超出部分提示用 `query` / `role` / `hwnd` / `max` 缩小范围。
 
 `type` 结束后会读回焦点输入框（UI Automation ValuePattern，不读密码框）：内容对得上标注 Verified，对不上标注 Unconfirmed，读不到（富文本编辑器等）则不标注。
 

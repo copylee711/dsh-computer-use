@@ -562,14 +562,17 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
           h(Select, {
             label: '迷你进度卡片尺寸', disabled: disabled || draft.hostWindow !== 'pet', value: draft.petSize,
             options: [
+              { value: 'bar', label: '顶部胶囊（一行思考 + 最近两步，推荐）' },
               { value: 'compact', label: '紧凑小卡片（最省视野 · 单行动作）' },
-              { value: 'standard', label: '标准卡片（单行思考 + 操作进度，推荐）' },
+              { value: 'standard', label: '标准卡片（单行思考 + 操作进度）' },
               { value: 'detailed', label: '详情大卡片（双行思考 + 3 步时间线）' },
             ],
             onChange: (value: string) => edit('petSize', value as Settings['petSize']),
           }),
           h('span', { style: { ...S.hint, fontWeight: 400 } },
-            draft.petSize === 'compact'
+            draft.petSize === 'bar'
+              ? '屏幕顶部居中的胶囊：思考时图标上出现 … 气泡；⋯ 菜单里有暂停、跳过等待、展开、输入新指令；橙色按钮停止控制。可拖动。'
+              : draft.petSize === 'compact'
               ? '约 320px 宽，只展示当前动作与控制按钮；点展开可临时看详情。'
               : draft.petSize === 'detailed'
                 ? '约 484px 宽，默认展示双行思考与最近 3 步时间线（展开可达 8 步）。'

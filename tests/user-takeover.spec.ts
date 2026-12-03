@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { AccessControl } from '../src/access.js'
 import { Computer, type CallContext, type Settings, type WindowInfo } from '../src/computer.js'
 import type { HelperEvent, HelperLike } from '../src/helper-client.js'
-import { OverlayController } from '../src/overlay.js'
+import { OverlayController, REPLY_HANDOFF_MS } from '../src/overlay.js'
 import { DEFAULTS, resolveConfig } from '../src/settings.js'
 import { createTools } from '../src/tools.js'
 
@@ -124,10 +124,10 @@ describe('Real-time user takeover sensing & semantic feedback (0.12.0)', () => {
   })
 
   it('forwards petSize (compact / standard / detailed) to overlay_show and defaults safely', async () => {
-    expect(resolveConfig({}).petSize).toBe('standard')
+    expect(resolveConfig({}).petSize).toBe('bar')
     expect(resolveConfig({ petSize: 'compact' }).petSize).toBe('compact')
     expect(resolveConfig({ petSize: 'detailed' }).petSize).toBe('detailed')
-    expect(resolveConfig({ petSize: 'invalid' as never }).petSize).toBe('standard')
+    expect(resolveConfig({ petSize: 'invalid' as never }).petSize).toBe('bar')
 
     const { calls, overlay } = makeHarness({ petSize: 'detailed', showOverlay: true })
     await overlay.begin(undefined, '操作中')
@@ -157,6 +157,25 @@ describe('Real-time user takeover sensing & semantic feedback (0.12.0)', () => {
     expect(latest?.reply).toBeUndefined()
     expect(calls.some(c => c.cmd === 'overlay_hide')).toBe(false)
   })
+
+  it('hands a reply that keeps streaming back to DSH before it ends, but not a note followed by a tool call', async () => {
+    const { calls, overlay } = makeHarness({ hostWindow: 'pet', overlay: true })
+    const agent = { cancel() {} }
+    await overlay.begin(agent, '打开 DeepSeek')
+    // A note, then the next tool call starts streaming: stays on the card.
+    overlay.stream(agent, { type: 'chunk', chunk: { type: 'text-delta', text: '网页已经打开，接下来我点发送按钮，然后等它的回答出来再看看情况。' } })
+    overlay.stream(agent, { type: 'chunk', chunk: { type: 'tool-call-delta', name: 'computer' } })
+    await new Promise(r => setTimeout(r, REPLY_HANDOFF_MS + 300))
+    expect(calls.some(c => c.cmd === 'overlay_hide')).toBe(false)
+    // A reply that keeps going: back to DSH while it is still streaming.
+    overlay.stream(agent, { type: 'start' })
+    overlay.stream(agent, { type: 'chunk', chunk: { type: 'text-delta', text: '已经帮你在 Chrome 里和 DeepSeek 聊了三个回合，' } })
+    await new Promise(r => setTimeout(r, 500))
+    expect(calls.some(c => c.cmd === 'overlay_hide')).toBe(false)
+    overlay.stream(agent, { type: 'chunk', chunk: { type: 'text-delta', text: '它的回答挺有意思：第一回合它说二进制里 1+1=10，第二回合被我拆台后它……' } })
+    await new Promise(r => setTimeout(r, REPLY_HANDOFF_MS))
+    expect(calls.some(c => c.cmd === 'overlay_hide')).toBe(true)
+  }, 10_000)
 
   it('preserves fresh screenshot image when computer_batch stops on a skipped takeover step', async () => {
     const { emit, overlay, computer, call } = makeHarness({ autoScreenshot: false })

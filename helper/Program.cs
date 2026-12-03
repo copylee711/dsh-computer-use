@@ -173,6 +173,7 @@ namespace DshComputerUse
                 case "displays": return Screen2.Displays();
                 case "screenshot": return Screen2.Capture(r);
                 case "settle": return Screen2.Settle(r);
+                case "frame_delta": return Screen2.FrameDelta(r);
                 case "cursor": { Native.POINT p; Native.GetCursorPos(out p); return Pt(p.X, p.Y); }
                 case "move":
                     using (new PassThrough())
@@ -236,7 +237,9 @@ namespace DshComputerUse
                 case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));
                 case "window_uncard": return Windows.Uncard(new IntPtr(Convert.ToInt64(r["hwnd"])));
                 case "overlay_status": Overlay.Status(Args.Str(r, "status", "")); return null;
-                case "pet_update": Overlay.PetUpdate(Args.Str(r, "thinking", ""), Args.Str(r, "reply", ""), Args.Strs(r, "steps")); return null;
+                case "pet_update": Overlay.PetUpdate(Args.Str(r, "thinking", ""), Args.Str(r, "reply", ""), Args.Strs(r, "steps"), Args.Int(r, "total", 0)); return null;
+                case "pet_debug": Overlay.BarDebug(Args.Bool(r, "menu", false), Args.Str(r, "hover", "")); return null;
+                case "click_fx": Overlay.MarkResult(Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Str(r, "button", "left"), Args.Int(r, "count", 1), Args.Str(r, "label", "")); return null;
                 case "pet_finish": Overlay.Finish(Args.Int(r, "holdMs", 4000)); return null;
                 case "overlay_hide": Overlay.Hide(); return null;
                 default: throw new Exception("unknown command: " + cmd);

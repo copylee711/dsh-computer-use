@@ -107,6 +107,31 @@ namespace DshComputerUse
             return n == 0 ? 0 : (double)diff / n;
         }
 
+        static readonly Dictionary<string, byte[]> lastFrames = new Dictionary<string, byte[]>();
+
+        /**
+         * Share of sampled pixels that changed since the previous call with the
+         * same key (1 on the first call). Lets a long poll notice a still screen.
+         */
+        public static Dictionary<string, object> FrameDelta(Dictionary<string, object> r)
+        {
+            int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
+            string key = Args.Str(r, "key", "") + "|" + RectKey(x, y, w, h);
+            if (w <= 0 || h <= 0) throw new Exception("invalid frame rect");
+            byte[] cur = Sample(x, y, w, h);
+            byte[] prev;
+            double delta = 1;
+            lock (lastFrames)
+            {
+                if (lastFrames.TryGetValue(key, out prev) && prev.Length == cur.Length) delta = Changed(prev, cur);
+                if (lastFrames.Count > 16) lastFrames.Clear();
+                lastFrames[key] = cur;
+            }
+            var d = new Dictionary<string, object>();
+            d["changed"] = delta;
+            return d;
+        }
+
         /**
          * Wait until the screen stops changing: at least minMs, then until two
          * consecutive samples (quietMs apart in total) differ in under 0.2% of

@@ -395,8 +395,6 @@ namespace DshComputerUse
         static DateTime markExpiresAt = DateTime.MinValue;
         static bool markActive;
         static bool markIsResting;
-        static LayeredForm clickRippleForm;
-        static DateTime clickRippleExpiresAt = DateTime.MinValue;
         static float cachedMarkScale;
         static bool cachedMarkFlipX, cachedMarkFlipY, cachedMarkRipple, cachedMarkArrow;
         static string cachedMarkText = "";
@@ -493,7 +491,7 @@ namespace DshComputerUse
                 }
                 petAlpha = (byte)Math.Max(90, Math.Min(255, Args.Int(r, "petOpacity", 90) * 255 / 100));
                 string reqSize = Args.Str(r, "petSize", "");
-                if (reqSize == "compact" || reqSize == "standard" || reqSize == "detailed") petSize = reqSize;
+                if (reqSize == "bar" || reqSize == "compact" || reqSize == "standard" || reqSize == "detailed") petSize = reqSize;
                 clickTargetEnabled = Args.Bool(r, "glow", true);
                 string badgeSrc = label.Replace("正在操控你的电脑", "").Replace("正在操控", "").Trim();
                 if (badgeSrc.Length == 0 || badgeSrc.StartsWith("DeepSeek", StringComparison.OrdinalIgnoreCase) || string.Equals(badgeSrc, "DSH", StringComparison.OrdinalIgnoreCase)) cursorBadge = "DSH";
@@ -508,6 +506,8 @@ namespace DshComputerUse
                 petMode = Args.Bool(r, "pet", false);
                 hoveredBtn = "";
                 pressedBtn = "";
+                barMenu = false; barHover = false; hoverAnim.Clear(); tickerText = ""; tickerLag = 0; petTotal = 0;
+                petThinkingAt = DateTime.MinValue;
                 petThinking = Args.Str(r, "thinking", "");
                 petReply = "";
                 petSteps = new List<string>();
@@ -537,14 +537,17 @@ namespace DshComputerUse
                             string hit = "";
                             foreach (var b in buttons) if (b.Key.Contains(e.Location)) { hit = b.Value; break; }
                             pet.Cursor = hit.Length > 0 ? Cursors.Hand : Cursors.SizeAll;
+                            barHover = true;
                             if (hit != hoveredBtn)
                             {
                                 hoveredBtn = hit;
+                                hoverSince = DateTime.UtcNow;
                                 RenderPill();
                             }
                         };
                         pet.MouseLeave += delegate
                         {
+                            barHover = false;
                             if (hoveredBtn.Length > 0 || pressedBtn.Length > 0)
                             {
                                 hoveredBtn = "";
@@ -568,7 +571,11 @@ namespace DshComputerUse
                             Native.ReleaseCapture();
                             Native.SendMessage(pet.Handle, 0xA1, new IntPtr(2), IntPtr.Zero); // WM_NCLBUTTONDOWN, HTCAPTION
                             Native.RECT rc;
-                            if (pet != null && Native.GetWindowRect(pet.Handle, out rc)) petAnchor = new Point(rc.Right - petShadow, rc.Bottom - petShadow);
+                            if (pet != null && Native.GetWindowRect(pet.Handle, out rc))
+                            {
+                                petAnchor = new Point(rc.Right - petShadow, rc.Bottom - petShadow);
+                                barPos = new Point(rc.Left + petShadow, rc.Top + petShadow);
+                            }
                             petDragged = true;
                             RenderPill();
                         };
@@ -756,12 +763,14 @@ namespace DshComputerUse
         }
 
         /** Latest host-provided reasoning, brief reply text, and recent operations, oldest first. */
-        public static void PetUpdate(string thinking, string reply, List<string> steps)
+        public static void PetUpdate(string thinking, string reply, List<string> steps, int total)
         {
             if (thread == null || !visible || !petMode || petFinished) return;
             invoker.BeginInvoke((MethodInvoker)delegate
             {
                 if (petFinished) return;
+                if (thinking != petThinking && thinking.Length > petThinking.Length) petThinkingAt = DateTime.UtcNow;
+                if (total > 0) petTotal = total;
                 petThinking = thinking;
                 petReply = reply ?? "";
                 if (steps.Count > 0) petSteps = steps;
@@ -843,6 +852,10 @@ namespace DshComputerUse
                 RestoreSystemCursor(false);
                 CloseInput(false);
                 petFinished = false;
+                barMenu = false;
+                hoverAnim.Clear();
+                tickerText = "";
+                tickerLag = 0;
                 petWaiting = false;
                 petPhase = "";
                 lastPhaseSec = -1;
@@ -1124,13 +1137,38 @@ namespace DshComputerUse
             if (Native.GetCursorPos(out cur)) { startX = cur.X; startY = cur.Y; }
             else if (hasLastMark) { startX = lastMarkX; startY = lastMarkY; }
             else { startX = x; startY = y; }
-            AnimatePointer(startX, startY, x, y, 0, delegate(int ix, int iy)
+            Ensure();
+            gliding = true;
+            try
             {
-                try { Native.SetCursorPos(ix, iy); } catch (Exception) { }
-                Mark(ix, iy, text, color, holdMs, false, false);
-            });
+                AnimatePointer(startX, startY, x, y, 0, delegate(int ix, int iy)
+                {
+                    try { Native.SetCursorPos(ix, iy); } catch (Exception) { }
+                    // Never wait for the UI thread mid-glide: the latest point wins, older ones are dropped.
+                    glideX = ix; glideY = iy; glideText = text; glideColor = color; glideHold = holdMs;
+                    if (Interlocked.Exchange(ref glidePending, 1) == 0)
+                    {
+                        try { invoker.BeginInvoke((MethodInvoker)PlaceGlideOnUi); }
+                        catch (Exception) { Interlocked.Exchange(ref glidePending, 0); }
+                    }
+                });
+            }
+            finally { gliding = false; }
             try { Native.SetCursorPos(x, y); } catch (Exception) { }
             Mark(x, y, text, color, holdMs, false, false);
+        }
+
+        static volatile bool gliding;
+        static volatile int glideX, glideY, glideHold;
+        static volatile string glideText = "";
+        static Color glideColor;
+        static int glidePending;
+
+        static void PlaceGlideOnUi()
+        {
+            Interlocked.Exchange(ref glidePending, 0);
+            if (!gliding) return;
+            PlaceMarkOnUi(glideX, glideY, glideText, glideColor, glideHold, false, false, false);
         }
 
         /** Glide duration for a move of `dist` pixels: short hops stay quick, long sweeps stay readable. */
@@ -1199,15 +1237,45 @@ namespace DshComputerUse
             Ui(delegate { PlaceMarkOnUi(x, y, text, color, holdMs, capturable, ripple, false); });
         }
 
-        /** Render post-click ripple on a separate capturable form so the live DSH badge never toggles affinity or blinks. */
+        // ---- Click feedback: animated on its own thread so a busy UI thread never makes it stutter. ----
+        static Thread fxThread;
+        static Control fxInvoker;
+        static System.Windows.Forms.Timer fxTimer;
+        static LayeredForm fxForm;
+        static readonly Stopwatch fxClock = new Stopwatch();
+        static int fxX, fxY, fxHold, fxCx, fxCy;
+        static string fxText = "";
+        static Color fxColor;
+        static float fxScale = 1f;
+        static bool fxFlipX, fxFlipY, fxHighRes;
+
+        static void OnFxThread(MethodInvoker action)
+        {
+            if (fxThread == null)
+            {
+                var ready = new ManualResetEvent(false);
+                fxThread = new Thread(delegate ()
+                {
+                    fxInvoker = new Control();
+                    var force = fxInvoker.Handle;
+                    fxTimer = new System.Windows.Forms.Timer();
+                    fxTimer.Interval = 10;
+                    fxTimer.Tick += delegate { FxFrame(); };
+                    ready.Set();
+                    Application.Run();
+                });
+                fxThread.IsBackground = true;
+                fxThread.Priority = ThreadPriority.AboveNormal;
+                fxThread.SetApartmentState(ApartmentState.STA);
+                fxThread.Start();
+                ready.WaitOne();
+            }
+            try { fxInvoker.BeginInvoke(action); } catch (Exception) { }
+        }
+
+        /** The click marker stays capturable, so the next screenshot still shows the model where it clicked. */
         static void ShowClickRippleOnUi(int x, int y, string text, Color color, int holdMs)
         {
-            if (clickRippleForm == null)
-            {
-                clickRippleForm = new LayeredForm(true);
-                clickRippleForm.SetCapturable(true);
-                clickRippleForm.Show();
-            }
             float scale; Rectangle mon;
             MonitorAt(x, y, out scale, out mon);
             float s = Math.Max(0.75f, Math.Min(3f, scale));
@@ -1215,23 +1283,115 @@ namespace DshComputerUse
             int estW = (int)((Math.Max(6, labelText.Length) * 11 + 36) * s);
             bool flipX = !mon.IsEmpty && x + estW > mon.Right;
             bool flipY = !mon.IsEmpty && y + (int)(52 * s) > mon.Bottom;
-            int cx, cy;
-            using (var bmp = DrawMark(labelText, color, scale, flipX, flipY, true, false, out cx, out cy))
+            OnFxThread(delegate
             {
-                clickRippleForm.SetBitmap(bmp, new Rectangle(x - cx, y - cy, bmp.Width, bmp.Height), 255);
-            }
-            clickRippleForm.KeepOnTop();
-            clickRippleExpiresAt = DateTime.UtcNow.AddMilliseconds(holdMs);
-            if (!timer.Enabled) timer.Start();
+                if (fxForm == null)
+                {
+                    fxForm = new LayeredForm(true);
+                    fxForm.SetCapturable(true);
+                    fxForm.Show();
+                }
+                fxX = x; fxY = y; fxText = labelText; fxColor = color; fxHold = Math.Max(420, holdMs);
+                fxScale = scale; fxFlipX = flipX; fxFlipY = flipY;
+                fxClock.Restart();
+                if (!fxHighRes) { try { fxHighRes = Native.timeBeginPeriod(1) == 0; } catch (Exception) { } }
+                FxFrame();
+                fxForm.KeepOnTop();
+                fxTimer.Start();
+            });
         }
 
-        static void HideClickRipple()
+        static void HideClickRipple() { if (fxThread != null) OnFxThread(EndFx); }
+
+        static void EndFx()
         {
-            clickRippleExpiresAt = DateTime.MinValue;
-            if (clickRippleForm != null)
+            if (fxTimer != null) fxTimer.Stop();
+            if (fxHighRes) { try { Native.timeEndPeriod(1); } catch (Exception) { } fxHighRes = false; }
+            if (fxForm != null) { fxForm.Close(); fxForm = null; }
+        }
+
+        static void FxFrame()
+        {
+            if (fxForm == null) { EndFx(); return; }
+            double ms = fxClock.Elapsed.TotalMilliseconds;
+            if (ms >= fxHold) { EndFx(); return; }
+            double fadeOut = Math.Min(1.0, (fxHold - ms) / 180.0);
+            using (var bmp = DrawClickFx(fxText, fxColor, fxScale, fxFlipX, fxFlipY, ms / 1000.0, out fxCx, out fxCy))
+                fxForm.SetBitmap(bmp, new Rectangle(fxX - fxCx, fxY - fxCy, bmp.Width, bmp.Height), (byte)(255 * fadeOut));
+            // Once the motion settles only the fade remains: slow the timer down.
+            fxTimer.Interval = ms < 600 ? 10 : 30;
+        }
+
+        static float EaseOutCubic(double t) { t = Math.Max(0, Math.Min(1, t)); return (float)(1 - Math.Pow(1 - t, 3)); }
+
+        /** One frame of the click feedback, `t` seconds after the click: two rings spread and fade, the dot pops, the tag slides in. */
+        static Bitmap DrawClickFx(string text, Color color, float scale, bool flipX, bool flipY, double t, out int cx, out int cy)
+        {
+            float s = Math.Max(0.75f, Math.Min(3f, scale));
+            float px = 1.333f * s;
+            float maxR = 30f * s, pad = 4f * s;
+            using (var font = new Font("Microsoft YaHei UI", 7.8f * px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fmt = new StringFormat(StringFormat.GenericTypographic))
             {
-                clickRippleForm.Close();
-                clickRippleForm = null;
+                fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+                SizeF textSize;
+                using (var probe = new Bitmap(1, 1)) using (var mg = Graphics.FromImage(probe))
+                    textSize = string.IsNullOrEmpty(text) ? SizeF.Empty : mg.MeasureString(text, font, 10000, fmt);
+                float pillW = textSize.Width > 0 ? (float)Math.Ceiling(textSize.Width + 16f * s) : 0f;
+                float pillH = textSize.Height > 0 ? Math.Max(20f * s, (float)Math.Ceiling(textSize.Height + 7f * s)) : 0f;
+                float tagX = flipX ? (-12f * s - pillW) : 13f * s;
+                float tagY = flipY ? (-12f * s - pillH) : 15f * s;
+                float minX = Math.Min(-maxR, pillW > 0 ? tagX : 0f) - pad, maxX = Math.Max(maxR, pillW > 0 ? tagX + pillW : 0f) + pad;
+                float minY = Math.Min(-maxR, pillH > 0 ? tagY - 6f * s : 0f) - pad, maxY = Math.Max(maxR, pillH > 0 ? tagY + pillH + 8f * s : 0f) + pad;
+                int W = Math.Max(1, (int)Math.Ceiling(maxX - minX)), H = Math.Max(1, (int)Math.Ceiling(maxY - minY));
+                cx = (int)Math.Round(-minX); cy = (int)Math.Round(-minY);
+                var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    // A soft press shadow that blooms and fades.
+                    float pb = EaseOutCubic(t / 0.35);
+                    float fr = (5f + 13f * pb) * s;
+                    using (var b = new SolidBrush(Color.FromArgb((int)(60 * (1 - pb)), color))) g.FillEllipse(b, cx - fr, cy - fr, 2 * fr, 2 * fr);
+                    // Two rings, the second a beat later.
+                    for (int i = 0; i < 2; i++)
+                    {
+                        double p = (t - i * 0.09) / 0.52;
+                        if (p <= 0 || p >= 1) continue;
+                        float e = EaseOutCubic(p);
+                        float r = (6f + (maxR - 8f * s) / s * e) * s;
+                        int a = (int)((i == 0 ? 210 : 140) * Math.Pow(1 - p, 1.6));
+                        using (var pen = new Pen(Color.FromArgb(a, color), Math.Max(1f, (2.6f - 1.6f * e) * s))) g.DrawEllipse(pen, cx - r, cy - r, 2 * r, 2 * r);
+                    }
+                    // The dot: pops slightly past full size, then settles.
+                    double dp = t / 0.22;
+                    float pop = dp >= 1 ? 1f : dp < 0.55 ? (float)(0.35 + 0.95 * EaseOutCubic(dp / 0.55)) : (float)(1.3 - 0.3 * EaseOutCubic((dp - 0.55) / 0.45));
+                    float dr = 3.6f * s * pop;
+                    using (var halo = new SolidBrush(Color.FromArgb(240, 255, 255, 255))) g.FillEllipse(halo, cx - dr - 1.6f * s, cy - dr - 1.6f * s, 2 * (dr + 1.6f * s), 2 * (dr + 1.6f * s));
+                    using (var dot = new SolidBrush(color)) g.FillEllipse(dot, cx - dr, cy - dr, 2 * dr, 2 * dr);
+                    // The tag fades in and slides toward the point.
+                    if (pillW > 0)
+                    {
+                        float ta = EaseOutCubic((t - 0.05) / 0.18);
+                        if (ta > 0.01f)
+                        {
+                            float slide = (1 - ta) * 5f * s * (flipY ? -1 : 1);
+                            var rect = new RectangleF(cx + tagX, cy + tagY + slide, pillW, pillH);
+                            using (var sp = Rounded(new RectangleF(rect.X, rect.Y + 2f * s, rect.Width, rect.Height), pillH / 2f))
+                            using (var sb = new SolidBrush(Color.FromArgb((int)(50 * ta), 0, 0, 0))) g.FillPath(sb, sp);
+                            using (var pp = Rounded(rect, pillH / 2f))
+                            {
+                                using (var fill = new SolidBrush(Color.FromArgb((int)(242 * ta), color))) g.FillPath(fill, pp);
+                                using (var border = new Pen(Color.FromArgb((int)(200 * ta), 255, 255, 255), Math.Max(1f, s))) g.DrawPath(border, pp);
+                            }
+                            using (var fg = new SolidBrush(Color.FromArgb((int)(255 * ta), 255, 255, 255)))
+                                g.DrawString(text, font, fg, rect.X + (pillW - textSize.Width) / 2f, rect.Y + (pillH - textSize.Height) / 2f - 0.5f * s, fmt);
+                        }
+                    }
+                }
+                return bmp;
             }
         }
 
@@ -1289,6 +1449,10 @@ namespace DshComputerUse
         // pause / resume / stop, from Esc or the pill buttons.
         static void Press(string action)
         {
+            if (action == "menu") { barMenu = !barMenu; barMenuAt = DateTime.UtcNow; barOutsideTick = Environment.TickCount; RenderPill(); return; }
+            if (action.StartsWith("m_")) { barMenu = false; Press(action.Substring(2)); return; }
+            barMenu = false;
+            if (action == "open_host") { Program.EmitEvent("open_host", "button"); RenderPill(); return; }
             if (action == "stop") { paused = false; petWaiting = false; SkipWaitRequested = true; RestoreSystemCursor(false); Program.EmitEvent("stop", "button"); }
             else if (action == "skip_wait") { petWaiting = false; SkipWaitRequested = true; Program.EmitEvent("skip_wait", "button"); }
             else if (action == "pause") { paused = true; HideMark(); RestoreSystemCursor(false); Program.EmitEvent("pause", "user"); }
@@ -1362,10 +1526,6 @@ namespace DshComputerUse
 
         static void Tick()
         {
-            if (clickRippleForm != null && DateTime.UtcNow >= clickRippleExpiresAt)
-            {
-                HideClickRipple();
-            }
             if (markActive && DateTime.UtcNow >= markExpiresAt)
             {
                 if (visible && clickTargetEnabled && !petFinished && !paused)
@@ -1379,7 +1539,7 @@ namespace DshComputerUse
             }
             if (!visible)
             {
-                if (!markActive && clickRippleForm == null) timer.Stop();
+                if (!markActive) timer.Stop();
                 return;
             }
             if (visible && clickTargetEnabled && !petFinished && !paused && !markActive)
@@ -1392,6 +1552,16 @@ namespace DshComputerUse
                 Native.POINT cp;
                 if (Native.GetCursorPos(out cp) && (Math.Abs(cp.X - lastMarkX) > 2 || Math.Abs(cp.Y - lastMarkY) > 2))
                     ShowRestingMarkOnUi(cp.X, cp.Y);
+            }
+            if (petMode && BarStyle() && pet != null)
+            {
+                if (barMenu)
+                {
+                    Native.POINT mp; Native.GetCursorPos(out mp);
+                    if (pet.Physical.Contains(mp.X, mp.Y)) barOutsideTick = Environment.TickCount;
+                    else if (unchecked(Environment.TickCount - barOutsideTick) > 1200 || (Native.GetAsyncKeyState(0x01) & 0x8000) != 0) { barMenu = false; RenderPill(); }
+                }
+                if (!gliding && BarAnimating()) RenderPill();
             }
             if (petFinished)
             {
@@ -1556,9 +1726,645 @@ namespace DshComputerUse
             return "";
         }
 
+        // ---- The top progress bar ("bar" pet style): one pill at the top of the screen. ----
+        static readonly Color BarBlue = Color.FromArgb(77, 107, 254);   // #4D6BFE
+        static readonly Color BarGreen = Color.FromArgb(93, 187, 122);  // #5DBB7A
+        static bool barMenu;
+        static DateTime barMenuAt = DateTime.MinValue;
+        static int barOutsideTick;
+        static bool barHover;
+        static Point barPos = Point.Empty;
+        static DateTime barLastFrame = DateTime.UtcNow;
+        static DateTime hoverSince = DateTime.UtcNow;
+        static readonly Dictionary<string, float> hoverAnim = new Dictionary<string, float>();
+        static string tickerText = "";
+        static float tickerLag;
+        static DateTime petThinkingAt = DateTime.MinValue;
+        static int petTotal;
+
+        static bool BarStyle() { return petSize == "bar"; }
+
+        /** Test hook: open the menu and/or pretend the pointer rests on a button. */
+        public static void BarDebug(bool menu, string hover)
+        {
+            if (thread == null) return;
+            Ui(delegate { barMenu = menu; barMenuAt = DateTime.UtcNow.AddSeconds(-1); barOutsideTick = Environment.TickCount + 600000; hoveredBtn = hover; hoverSince = DateTime.UtcNow.AddSeconds(-1); barHover = hover.Length > 0 || menu; if (visible) RenderPill(); });
+        }
+
+        /** Animation clock in seconds since the bar showed. */
+        static double BarClock() { return (DateTime.UtcNow - shownAt).TotalSeconds; }
+
+        /** The model is producing reasoning right now (or the request is in flight). */
+        static bool BarThinking()
+        {
+            if (petFinished || paused || petWaiting || Typing()) return false;
+            if (petReply.Length > 0) return false;
+            if (petPhase == "llm") return true;
+            return (DateTime.UtcNow - petThinkingAt).TotalMilliseconds < 1600;
+        }
+
+        /** Eased per-button hover amount, 0..1, advanced by real time. */
+        static float HoverAmount(string act, float dt)
+        {
+            float cur;
+            if (!hoverAnim.TryGetValue(act, out cur)) cur = 0;
+            float target = hoveredBtn == act ? 1f : 0f;
+            float k = (float)(1 - Math.Exp(-dt / 0.07));
+            cur += (target - cur) * k;
+            if (Math.Abs(target - cur) < 0.01f) cur = target;
+            hoverAnim[act] = cur;
+            return cur;
+        }
+
+        static bool BarAnimating()
+        {
+            foreach (var kv in hoverAnim)
+                if (kv.Value > 0.001f && kv.Value < 0.999f) return true;
+            if (tickerLag > 0.5f) return true;
+            if (barMenu && (DateTime.UtcNow - barMenuAt).TotalMilliseconds < 220) return true;
+            if (hoveredBtn.Length > 0 && (DateTime.UtcNow - hoverSince).TotalMilliseconds < 450) return true;
+            return !petFinished; // the pulsing dot, the thinking bubble and the shimmer
+        }
+
+        static Color Mix(Color a, Color b, float t)
+        {
+            t = Math.Max(0, Math.Min(1, t));
+            return Color.FromArgb((int)(a.A + (b.A - a.A) * t), (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
+
+        static string Elapsed(TimeSpan span)
+        {
+            int sec = (int)Math.Max(0, span.TotalSeconds);
+            if (sec < 60) return sec + " 秒";
+            return (sec / 60) + " 分 " + (sec % 60) + " 秒";
+        }
+
+        /** Fade the first `fade` columns of a transparent text strip to nothing (newest text stays on the right). */
+        static void FadeLeft(Bitmap strip, int fade)
+        {
+            fade = Math.Min(fade, strip.Width);
+            if (fade <= 0) return;
+            var data = strip.LockBits(new Rectangle(0, 0, fade, strip.Height), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                var row = new byte[fade * 4];
+                for (int y = 0; y < strip.Height; y++)
+                {
+                    IntPtr p = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
+                    Marshal.Copy(p, row, 0, row.Length);
+                    for (int x = 0; x < fade; x++)
+                    {
+                        double f = (double)x / fade;
+                        row[x * 4 + 3] = (byte)(row[x * 4 + 3] * f * f);
+                    }
+                    Marshal.Copy(row, 0, p, row.Length);
+                }
+            }
+            finally { strip.UnlockBits(data); }
+        }
+
+        /** A round icon button with eased hover (lift + brighten + halo) and press (shrink) feedback. */
+        static void BarButton(Graphics g, string act, RectangleF hit, string glyph, string fallback, Font fGlyph, bool primary, bool dark, Color ink, float s, float dt)
+        {
+            float h = HoverAmount(act, dt);
+            bool press = pressedBtn == act;
+            float scale = press ? 0.88f : 1f + 0.04f * h;
+            float lift = press ? 0 : -1f * s * h;
+            var c = new PointF(hit.X + hit.Width / 2f, hit.Y + hit.Height / 2f + lift);
+            float r = hit.Width / 2f * scale;
+            var circle = new RectangleF(c.X - r, c.Y - r, 2 * r, 2 * r);
+            if (primary)
+            {
+                if (h > 0.01f)
+                    using (var halo = new SolidBrush(Color.FromArgb((int)(72 * h), Accent)))
+                        g.FillEllipse(halo, RectangleF.Inflate(circle, 4 * s * h, 4 * s * h));
+                Color fill = press ? Color.FromArgb(192, 96, 63) : Mix(Accent, Color.FromArgb(232, 135, 95), h);
+                using (var b = new SolidBrush(fill)) g.FillEllipse(b, circle);
+                // The stop sign: a small white rounded square.
+                float q = 10 * s * scale;
+                using (var path = Rounded(new RectangleF(c.X - q / 2f, c.Y - q / 2f, q, q), 2.4f * s))
+                using (var b = new SolidBrush(Color.White)) g.FillPath(b, path);
+            }
+            else
+            {
+                Color idle = dark ? Color.FromArgb(0, 255, 255, 255) : Color.FromArgb(0, 0, 0, 0);
+                Color hot = dark ? Color.FromArgb(press ? 46 : 30, 255, 255, 255) : Color.FromArgb(press ? 26 : 16, 0, 0, 0);
+                bool on = act == "menu" && barMenu;
+                Color fill = on ? hot : Mix(idle, hot, h);
+                if (fill.A > 0) using (var b = new SolidBrush(fill)) g.FillEllipse(b, circle);
+                var center = new StringFormat(); center.Alignment = StringAlignment.Center; center.LineAlignment = StringAlignment.Center;
+                Color gc = Mix(Color.FromArgb(dark ? 200 : 170, ink), ink, Math.Max(h, on ? 1f : 0f));
+                using (var b = new SolidBrush(gc)) g.DrawString(IconFont().Length > 0 ? glyph : fallback, fGlyph, b, circle, center);
+            }
+            buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(hit), act));
+        }
+
+        /** A small pill button inside the text area ("跳过等待", "继续"). */
+        static void BarChip(Graphics g, string act, RectangleF hit, string text, Font font, float s, float dt)
+        {
+            float h = HoverAmount(act, dt);
+            bool press = pressedBtn == act;
+            var r = press ? RectangleF.Inflate(hit, -1.2f * s, -1.2f * s) : new RectangleF(hit.X, hit.Y - 1f * s * h, hit.Width, hit.Height);
+            using (var path = Rounded(r, r.Height / 2f))
+            {
+                using (var b = new SolidBrush(Color.FromArgb((int)(40 + 50 * h + (press ? 40 : 0)), Accent))) g.FillPath(b, path);
+                using (var pen = new Pen(Color.FromArgb((int)(150 + 90 * h), Accent), Math.Max(1f, s))) g.DrawPath(pen, path);
+            }
+            var center = new StringFormat(); center.Alignment = StringAlignment.Center; center.LineAlignment = StringAlignment.Center;
+            using (var b = new SolidBrush(Mix(AccentHi, Color.White, h))) g.DrawString(text, font, b, r, center);
+            buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(hit), act));
+        }
+
+        static void RenderBar()
+        {
+            if (pet == null) return;
+            Rectangle work = Rectangle.Empty; float scale = 1f;
+            foreach (Dictionary<string, object> dd in Screen2.Displays())
+            {
+                if (work.IsEmpty || (bool)dd["primary"])
+                {
+                    work = new Rectangle((int)dd["workX"], (int)dd["workY"], (int)dd["workWidth"], (int)dd["workHeight"]);
+                    scale = (int)dd["dpi"] / 96f;
+                }
+            }
+            rendered = Key();
+            var now = DateTime.UtcNow;
+            float dt = (float)Math.Max(0.0, Math.Min(0.2, (now - barLastFrame).TotalSeconds));
+            barLastFrame = now;
+            double clock = BarClock();
+            bool dark = DarkTheme();
+            float s = scale, px = 1.333f * scale;
+            byte bgA = (byte)(barHover || barMenu || input != null ? 252 : Math.Max(petAlpha, (byte)242));
+            Color bg = dark ? Color.FromArgb(bgA, 26, 25, 24) : Color.FromArgb(bgA, 252, 252, 251);
+            Color ink = dark ? Color.FromArgb(244, 243, 241) : Color.FromArgb(31, 30, 29);
+            Color muted = dark ? Color.FromArgb(150, 147, 142) : Color.FromArgb(120, 117, 112);
+            Color faint = dark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(20, 0, 0, 0);
+            Color menuBg = dark ? Color.FromArgb(250, 36, 35, 33) : Color.FromArgb(252, 255, 255, 255);
+
+            bool typing = !petFinished && !paused && Typing();
+            bool waiting = !petFinished && !paused && !typing && petWaiting;
+            bool hasReply = !petFinished && petReply.Length > 0;
+            bool llmWait = !petFinished && !paused && !typing && !waiting && petPhase == "llm" && !hasReply && petThinking.Length == 0;
+            bool thinkingNow = BarThinking();
+            int waitSec = (int)Math.Max(0, Math.Floor((now - petWaitingSince).TotalSeconds));
+            int llmSec = (int)Math.Max(0, Math.Floor((now - petPhaseSince).TotalSeconds));
+
+            const float shadowPad = 18f;
+            int sh = (int)(shadowPad * s);
+            float bodyW = Math.Min(660f * s, work.Width - 40f * s);
+            float headH = 44f * s;
+            float textW = bodyW - 32f * s;
+
+            // Expanded: the full reasoning (or reply) and the step list under the header.
+            string fullText = hasReply ? petReply : petThinking;
+            float expandTextH = 0, expandListH = 0;
+            int listRows = 0;
+            if (petExpanded)
+            {
+                using (var probe = new Bitmap(1, 1))
+                using (var pg = Graphics.FromImage(probe))
+                using (var pf = new Font("Microsoft YaHei UI", 9.5f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    string t = fullText.Length > 0 ? fullText : "还没有思考内容";
+                    float need = pg.MeasureString(t, pf, new SizeF(textW, 100000), new StringFormat(StringFormat.GenericTypographic)).Height + 6 * s;
+                    expandTextH = Math.Max(24f * s, Math.Min(118f * s, need));
+                }
+                listRows = Math.Min(6, Math.Max(1, petSteps.Count));
+                expandListH = 12f * s + listRows * 24f * s;
+            }
+            float inputH = input != null ? 48f * s : 0;
+            float bodyH = headH + (petExpanded ? expandTextH + expandListH + 14f * s : 0) + inputH;
+
+            // Menu and tooltip hang under the bar inside the same layered window.
+            var menuItems = new List<string[]>(); // act, glyph, fallback, label, hint
+            if (barMenu && !petFinished)
+            {
+                if (paused) menuItems.Add(new[] { "resume", "", "▶", "继续操控", "Esc" });
+                else menuItems.Add(new[] { "pause", "", "❚❚", "暂停操控", "Esc" });
+                if (petWaiting && !paused) menuItems.Add(new[] { "skip_wait", "", "⏭", "跳过等待", "" });
+                menuItems.Add(new[] { "expand", petExpanded ? "" : "", petExpanded ? "˄" : "˅", petExpanded ? "收起思考与步骤" : "展开思考与步骤", "" });
+                menuItems.Add(new[] { "input", "", "✎", input != null ? "关闭输入框" : "输入新指令", "" });
+                menuItems.Add(new[] { "open_host", "", "↗", "打开 DeepSeek Harness 窗口", "" });
+                menuItems.Add(new[] { "-", "", "", "", "" });
+                menuItems.Add(new[] { "stop", "", "■", "停止控制并回到 DSH", "" });
+            }
+            float itemH = 34f * s, menuPad = 6f * s;
+            float menuW = 236f * s;
+            float menuH = 0;
+            foreach (var it in menuItems) menuH += it[0] == "-" ? 9f * s : itemH;
+            if (menuH > 0) menuH += 2 * menuPad;
+            string tip = barMenu ? "" : ButtonTip(hoveredBtn);
+            bool showTip = tip.Length > 0 && (now - hoverSince).TotalMilliseconds >= 250 && hoveredBtn != "send";
+            float below = Math.Max(menuH > 0 ? menuH + 8f * s : 0, showTip ? 34f * s : 0);
+
+            int W = (int)Math.Ceiling(bodyW) + 2 * sh;
+            int H = (int)Math.Ceiling(bodyH + below) + 2 * sh;
+            if (barPos.IsEmpty) barPos = new Point(work.X + (int)((work.Width - bodyW) / 2), work.Y + (int)(14 * s));
+            int x = Math.Max(work.X - sh, Math.Min(work.Right - W + sh, barPos.X - sh));
+            int y = Math.Max(work.Y - sh, Math.Min(work.Bottom - (int)bodyH - sh, barPos.Y - sh));
+            petBody = new Rectangle(x + sh, y + sh, (int)bodyW, (int)bodyH);
+            petShadow = sh;
+
+            string glyphFont = IconFont();
+            using (var fText = new Font("Microsoft YaHei UI", 9.6f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fSmall = new Font("Microsoft YaHei UI", 8.8f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fMenu = new Font("Microsoft YaHei UI", 9.2f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fGlyph = new Font(glyphFont.Length > 0 ? glyphFont : "Segoe UI Symbol", 9f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fGlyphSmall = new Font(glyphFont.Length > 0 ? glyphFont : "Segoe UI Symbol", 7f * px, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                var fmt = new StringFormat(StringFormat.GenericTypographic);
+                fmt.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+                var wrap = new StringFormat(StringFormat.GenericTypographic);
+                var center = new StringFormat(); center.Alignment = StringAlignment.Center; center.LineAlignment = StringAlignment.Center;
+                buttons.Clear();
+
+                var body = new RectangleF(sh, sh, bodyW, bodyH);
+                float radius = petExpanded || input != null ? 20f * s : bodyH / 2f;
+                // Soft drop shadow (0 8px 28px).
+                for (int i = sh; i > 0; i -= Math.Max(1, (int)s))
+                {
+                    double f = 1.0 - (double)i / sh;
+                    using (var path = Rounded(new RectangleF(body.X - i * 0.6f, body.Y - i * 0.35f + 6f * s, body.Width + i * 1.2f, body.Height + i * 0.9f), radius + i * 0.6f))
+                    using (var brush = new SolidBrush(Color.FromArgb((int)((dark ? 20 : 12) * f * f), 0, 0, 0))) g.FillPath(brush, path);
+                }
+                Color border = petFinished ? Color.FromArgb(180, BarGreen)
+                    : (typing || paused) ? Color.FromArgb(190, Accent)
+                    : dark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 0, 0, 0);
+                using (var path = Rounded(body, radius))
+                {
+                    using (var brush = new SolidBrush(bg)) g.FillPath(brush, path);
+                    using (var pen = new Pen(border, Math.Max(1f, (petFinished || typing || paused ? 1.3f : 1f) * s))) g.DrawPath(pen, path);
+                }
+
+                float cy = body.Y + headH / 2f;
+                // Logo: the whale on a blue disc; a green check when done; dimmed while the user has the computer.
+                float logoD = 30f * s;
+                var logo = new RectangleF(body.X + 7f * s, cy - logoD / 2f, logoD, logoD);
+                if (petFinished)
+                {
+                    using (var b = new SolidBrush(BarGreen)) g.FillEllipse(b, logo);
+                    using (var b = new SolidBrush(Color.White)) g.DrawString(glyphFont.Length > 0 ? "" : "✓", fGlyph, b, logo, center);
+                }
+                else
+                {
+                    int la = typing || paused ? 110 : 255;
+                    using (var b = new SolidBrush(Color.FromArgb(la, BarBlue))) g.FillEllipse(b, logo);
+                    if (icon != null)
+                    {
+                        var ir = RectangleF.Inflate(logo, -6f * s, -6f * s);
+                        var cm = new ColorMatrix(); cm.Matrix33 = la / 255f;
+                        using (var ia = new ImageAttributes())
+                        {
+                            ia.SetColorMatrix(cm);
+                            g.DrawImage(icon, Rectangle.Round(ir), 0, 0, icon.Width, icon.Height, GraphicsUnit.Pixel, ia);
+                        }
+                    }
+                }
+
+                // Right side, right to left: stop (or close), menu, then the last two steps.
+                float bx = body.Right - 6f * s;
+                float btnD = 32f * s;
+                if (petFinished)
+                {
+                    bx -= btnD;
+                    BarButton(g, "close", new RectangleF(bx, cy - btnD / 2f, btnD, btnD), "", "✕", fGlyph, false, dark, ink, s, dt);
+                }
+                else
+                {
+                    bx -= btnD;
+                    BarButton(g, "stop", new RectangleF(bx, cy - btnD / 2f, btnD, btnD), "", "", fGlyph, true, dark, ink, s, dt);
+                    bx -= 4f * s + btnD;
+                    BarButton(g, "menu", new RectangleF(bx, cy - btnD / 2f, btnD, btnD), "", "⋯", fGlyph, false, dark, ink, s, dt);
+                }
+                bx -= 10f * s;
+
+                // Steps: ✓ previous  ›  ● current.
+                string cur = petSteps.Count > 0 ? petSteps[petSteps.Count - 1] : (petFinished ? "" : "准备操作…");
+                string prev = petSteps.Count > 1 ? petSteps[petSteps.Count - 2] : "";
+                float curMax = 150f * s, prevMax = 92f * s;
+                string curShown = cur.Length > 0 ? Ellipsize(g, cur, fSmall, curMax, fmt) : "";
+                string prevShown = prev.Length > 0 && !petFinished ? Ellipsize(g, prev, fSmall, prevMax, fmt) : "";
+                float curW = curShown.Length > 0 ? g.MeasureString(curShown, fSmall, 100000, fmt).Width : 0;
+                float prevW = prevShown.Length > 0 ? g.MeasureString(prevShown, fSmall, 100000, fmt).Width : 0;
+                float dotW = 14f * s, chevW = 16f * s, checkW = 14f * s;
+                float stepsW = curShown.Length > 0 ? dotW + curW : 0;
+                if (prevShown.Length > 0) stepsW += checkW + prevW + chevW;
+                float sx = bx - stepsW;
+                if (stepsW > 0)
+                {
+                    float ty = cy - g.MeasureString("国", fSmall, 100000, fmt).Height / 2f;
+                    if (prevShown.Length > 0)
+                    {
+                        using (var b = new SolidBrush(BarGreen)) g.DrawString(glyphFont.Length > 0 ? "" : "✓", fGlyphSmall, b, new RectangleF(sx, cy - 8 * s, checkW - 2 * s, 16 * s), center);
+                        using (var b = new SolidBrush(muted)) g.DrawString(prevShown, fSmall, b, sx + checkW, ty, fmt);
+                        using (var b = new SolidBrush(Color.FromArgb(120, muted))) g.DrawString(glyphFont.Length > 0 ? "" : "›", fGlyphSmall, b, new RectangleF(sx + checkW + prevW, cy - 8 * s, chevW, 16 * s), center);
+                        sx += checkW + prevW + chevW;
+                    }
+                    if (curShown.Length > 0)
+                    {
+                        var dc = new PointF(sx + 5f * s, cy);
+                        if (petFinished)
+                            using (var b = new SolidBrush(BarGreen)) g.FillEllipse(b, dc.X - 3f * s, dc.Y - 3f * s, 6f * s, 6f * s);
+                        else
+                        {
+                            double pulse = 0.5 + 0.5 * Math.Sin(clock * Math.PI * 2 / 1.4);
+                            float hr = (4f + 3.5f * (float)pulse) * s;
+                            using (var b = new SolidBrush(Color.FromArgb((int)(70 * (1 - pulse) + 20), Accent))) g.FillEllipse(b, dc.X - hr, dc.Y - hr, 2 * hr, 2 * hr);
+                            using (var b = new SolidBrush(Accent)) g.FillEllipse(b, dc.X - 3.2f * s, dc.Y - 3.2f * s, 6.4f * s, 6.4f * s);
+                        }
+                        using (var b = new SolidBrush(ink)) g.DrawString(curShown, fSmall, b, sx + dotW, ty, fmt);
+                    }
+                    float divX = bx - stepsW - 12f * s;
+                    using (var pen = new Pen(faint, Math.Max(1f, s))) g.DrawLine(pen, divX, cy - 9f * s, divX, cy + 9f * s);
+                    bx = divX - 12f * s;
+                }
+
+                // The middle: one scrolling line of reasoning, or what the bar is waiting for.
+                float tx = logo.Right + 10f * s;
+                float avail = Math.Max(20f * s, bx - tx);
+                string prefix = "", line = "", chipAct = "", chipText = "";
+                bool shimmer = false;
+                Color lineColor = ink;
+                if (petFinished)
+                {
+                    int steps = Math.Max(petTotal, petSteps.Count);
+                    line = "已交还电脑控制 · 共 " + steps + " 步，用时 " + Elapsed(finishedAt - shownAt);
+                }
+                else if (paused) { line = input != null ? "正在输入新指令…" : "已暂停 · 按 Esc 继续"; lineColor = AccentHi; if (input == null) { chipAct = "resume"; chipText = "▶ 继续"; } }
+                else if (typing) { line = "你正在操作，已暂停"; lineColor = AccentHi; }
+                else if (waiting) { line = "等待页面加载完成 · " + waitSec + "s"; shimmer = true; chipAct = "skip_wait"; chipText = "跳过"; }
+                else if (llmWait) { line = "等待模型响应 · " + llmSec + "s"; shimmer = true; }
+                else if (hasReply) { prefix = "回复 · "; line = petReply; }
+                else if (petThinking.Length > 0) { prefix = "思考 · "; line = petThinking; }
+                else { line = "正在操作…"; lineColor = muted; }
+
+                if (chipAct.Length > 0)
+                {
+                    float cw = g.MeasureString(chipText, fSmall, 100000, fmt).Width + 20f * s;
+                    var chip = new RectangleF(bx - cw, cy - 12f * s, cw, 24f * s);
+                    BarChip(g, chipAct, chip, chipText, fSmall, s, dt);
+                    avail = Math.Max(20f * s, chip.X - 8f * s - tx);
+                }
+                float lineH = g.MeasureString("国", fText, 100000, fmt).Height;
+                float ly = cy - lineH / 2f;
+                if (prefix.Length > 0)
+                {
+                    using (var b = new SolidBrush(muted)) g.DrawString(prefix, fText, b, tx, ly, fmt);
+                    float pw = g.MeasureString(prefix, fText, 100000, fmt).Width;
+                    tx += pw; avail -= pw;
+                }
+                // Ticker: newest text on the right, sliding in smoothly as it streams; older text fades out on the left.
+                string key = prefix + line;
+                if (key != tickerText)
+                {
+                    string old = tickerText;
+                    tickerText = key;
+                    float add = 0;
+                    if (!shimmer && old.Length >= 6)
+                    {
+                        string tail = old.Substring(old.Length - 6);
+                        int at = key.LastIndexOf(tail, StringComparison.Ordinal);
+                        if (at >= 0 && at + 6 < key.Length) add = g.MeasureString(key.Substring(at + 6), fText, 100000, fmt).Width;
+                    }
+                    tickerLag = Math.Min(avail, tickerLag + add);
+                }
+                tickerLag *= (float)Math.Exp(-dt / 0.09);
+                if (tickerLag < 0.5f) tickerLag = 0;
+                int stripW = (int)Math.Max(1, Math.Ceiling(avail)), stripH = (int)Math.Ceiling(lineH + 4 * s);
+                using (var strip = new Bitmap(stripW, stripH, PixelFormat.Format32bppArgb))
+                {
+                    using (var sg = Graphics.FromImage(strip))
+                    {
+                        sg.Clear(Color.Transparent);
+                        sg.TextRenderingHint = TextRenderingHint.AntiAlias;
+                        string shown = Tail(sg, line, fText, avail * 1.6f + 40 * s, fmt);
+                        float w = sg.MeasureString(shown, fText, 100000, fmt).Width;
+                        float dx = w <= avail ? 0 : avail - w + tickerLag;
+                        if (shimmer)
+                        {
+                            double phase = (clock % 1.6) / 1.6;
+                            float band = 70f * s, cxs = (float)(-band + (w + 2 * band) * phase);
+                            using (var b = new SolidBrush(muted)) sg.DrawString(shown, fText, b, dx, 2 * s, fmt);
+                            var rect = new RectangleF(cxs - band, 0, band * 2, stripH);
+                            using (var lg = new LinearGradientBrush(new RectangleF(rect.X - 1, 0, rect.Width + 2, stripH), Color.FromArgb(0, ink), Color.FromArgb(0, ink), LinearGradientMode.Horizontal))
+                            {
+                                var blend = new ColorBlend(3);
+                                blend.Colors = new[] { Color.FromArgb(0, ink), Color.FromArgb(235, ink), Color.FromArgb(0, ink) };
+                                blend.Positions = new[] { 0f, 0.5f, 1f };
+                                lg.InterpolationColors = blend;
+                                sg.SetClip(rect);
+                                sg.DrawString(shown, fText, lg, dx, 2 * s, fmt);
+                                sg.ResetClip();
+                            }
+                        }
+                        else using (var b = new SolidBrush(lineColor)) sg.DrawString(shown, fText, b, dx, 2 * s, fmt);
+                        if (dx < 0) { sg.Flush(); }
+                    }
+                    if (strip.Width > 0 && tickerText.Length > 0)
+                    {
+                        using (var probe = Graphics.FromImage(strip))
+                        {
+                            float full = probe.MeasureString(line, fText, 100000, fmt).Width;
+                            if (full > avail) FadeLeft(strip, (int)(28 * s));
+                        }
+                    }
+                    g.DrawImageUnscaled(strip, (int)Math.Round(tx), (int)Math.Round(ly - 2 * s));
+                }
+
+                // The "…" thought bubble on the logo while the model is thinking (so the line reads as reasoning, not a reply).
+                if (thinkingNow)
+                {
+                    var bub = new RectangleF(logo.Right - 11f * s, logo.Y - 6f * s, 19f * s, 12f * s);
+                    Color bubBg = dark ? Color.FromArgb(250, 248, 247) : Color.FromArgb(31, 30, 29);
+                    Color bubInk = dark ? Color.FromArgb(31, 30, 29) : Color.White;
+                    using (var path = Rounded(bub, 6f * s))
+                    {
+                        using (var b = new SolidBrush(bubBg)) g.FillPath(b, path);
+                        using (var pen = new Pen(bg.A > 0 ? Color.FromArgb(255, bg) : Color.Black, Math.Max(1f, 1.2f * s))) g.DrawPath(pen, path);
+                    }
+                    using (var b = new SolidBrush(bubBg)) g.FillEllipse(b, bub.X + 1.5f * s, bub.Bottom - 0.5f * s, 3.4f * s, 3.4f * s);
+                    for (int i = 0; i < 3; i++)
+                    {
+                        double ph = clock * Math.PI * 2 / 1.1 - i * 0.9;
+                        float up = (float)Math.Max(0, Math.Sin(ph)) * 1.4f * s;
+                        int a = (int)(140 + 115 * Math.Max(0, Math.Sin(ph)));
+                        using (var b = new SolidBrush(Color.FromArgb(a, bubInk)))
+                            g.FillEllipse(b, bub.X + 4.4f * s + i * 4f * s - 1.3f * s, bub.Y + bub.Height / 2f - 1.3f * s - up, 2.6f * s, 2.6f * s);
+                    }
+                }
+
+                // Expanded: full text, then the step list.
+                float ey = body.Y + headH;
+                if (petExpanded)
+                {
+                    using (var pen = new Pen(faint, Math.Max(1f, s))) g.DrawLine(pen, body.X + 16f * s, ey, body.Right - 16f * s, ey);
+                    ey += 8f * s;
+                    string t = fullText.Length > 0 ? (hasReply ? "回复 · " : "思考 · ") + fullText : "还没有思考内容";
+                    using (var b = new SolidBrush(fullText.Length > 0 ? ink : muted))
+                        g.DrawString(TailWrapped(g, t, fText, textW, expandTextH, wrap), fText, b, new RectangleF(body.X + 16f * s, ey, textW, expandTextH), wrap);
+                    ey += expandTextH + 4f * s;
+                    using (var pen = new Pen(faint, Math.Max(1f, s))) g.DrawLine(pen, body.X + 16f * s, ey, body.Right - 16f * s, ey);
+                    ey += 6f * s;
+                    int first = Math.Max(0, petSteps.Count - listRows);
+                    for (int i = first; i < petSteps.Count; i++)
+                    {
+                        bool isCur = i == petSteps.Count - 1 && !petFinished;
+                        float rcy = ey + 12f * s;
+                        if (isCur) using (var b = new SolidBrush(Accent)) g.FillEllipse(b, body.X + 19f * s, rcy - 3f * s, 6f * s, 6f * s);
+                        else using (var b = new SolidBrush(BarGreen)) g.DrawString(glyphFont.Length > 0 ? "" : "✓", fGlyphSmall, b, new RectangleF(body.X + 14f * s, rcy - 8f * s, 16f * s, 16f * s), center);
+                        string st = Ellipsize(g, petSteps[i], fSmall, textW - 20f * s, fmt);
+                        float sty = rcy - g.MeasureString("国", fSmall, 100000, fmt).Height / 2f;
+                        using (var b = new SolidBrush(isCur ? ink : muted)) g.DrawString(st, fSmall, b, body.X + 34f * s, sty, fmt);
+                        ey += 24f * s;
+                    }
+                    ey += 6f * s;
+                }
+
+                // The instruction field: framed here, a real text box sits on top.
+                if (input != null)
+                {
+                    float fy = body.Bottom - inputH + 6f * s;
+                    float sendD = 32f * s;
+                    var fieldRect = new RectangleF(body.X + 12f * s, fy, bodyW - 24f * s - sendD - 8f * s, 34f * s);
+                    using (var path = Rounded(fieldRect, 17f * s))
+                    {
+                        using (var b = new SolidBrush(dark ? Color.FromArgb(52, 51, 49) : Color.White)) g.FillPath(b, path);
+                        using (var pen = new Pen(Color.FromArgb(160, Accent), Math.Max(1f, 1.2f * s))) g.DrawPath(pen, path);
+                    }
+                    var sendHit = new RectangleF(body.Right - 12f * s - sendD, fy + (34f * s - sendD) / 2f, sendD, sendD);
+                    float sh2 = HoverAmount("send", dt);
+                    var send = pressedBtn == "send" ? RectangleF.Inflate(sendHit, -2f * s, -2f * s) : new RectangleF(sendHit.X, sendHit.Y - sh2 * s, sendHit.Width, sendHit.Height);
+                    if (sh2 > 0.01f) using (var halo = new SolidBrush(Color.FromArgb((int)(70 * sh2), Accent))) g.FillEllipse(halo, RectangleF.Inflate(send, 3f * s * sh2, 3f * s * sh2));
+                    using (var b = new SolidBrush(pressedBtn == "send" ? Color.FromArgb(192, 96, 63) : Mix(Accent, Color.FromArgb(232, 135, 95), sh2))) g.FillEllipse(b, send);
+                    using (var b = new SolidBrush(Color.White)) g.DrawString(glyphFont.Length > 0 ? "" : "➤", fGlyph, b, send, center);
+                    buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(sendHit), "send"));
+                    var boxRect = new Rectangle(x + (int)(fieldRect.X + 14f * s), y + (int)(fieldRect.Y + 4f * s), (int)(fieldRect.Width - 28f * s), (int)(fieldRect.Height - 8f * s));
+                    if (boxRect != inputBounds) { inputBounds = boxRect; input.Place(boxRect); }
+                }
+
+                // The menu drops from under the ⋯ button.
+                if (menuH > 0)
+                {
+                    double age = (now - barMenuAt).TotalMilliseconds;
+                    float t = (float)Math.Min(1.0, age / 160.0);
+                    float ease = 1 - (1 - t) * (1 - t) * (1 - t);
+                    float mx = body.Right - 6f * s - menuW;
+                    float my = body.Bottom + 8f * s - (1 - ease) * 6f * s;
+                    var menuRect = new RectangleF(mx, my, menuW, menuH);
+                    int mw = (int)Math.Ceiling(menuW) + 2, mh = (int)Math.Ceiling(menuH) + 2;
+                    using (var mb = new Bitmap(mw, mh, PixelFormat.Format32bppArgb))
+                    {
+                        using (var mg = Graphics.FromImage(mb))
+                        {
+                            mg.Clear(Color.Transparent);
+                            mg.SmoothingMode = SmoothingMode.AntiAlias;
+                            mg.TextRenderingHint = TextRenderingHint.AntiAlias;
+                            var local = new RectangleF(0.5f, 0.5f, menuW, menuH);
+                            using (var path = Rounded(local, 14f * s))
+                            {
+                                using (var b = new SolidBrush(menuBg)) mg.FillPath(b, path);
+                                using (var pen = new Pen(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0), Math.Max(1f, s))) mg.DrawPath(pen, path);
+                            }
+                            float iy = menuPad;
+                            foreach (var it in menuItems)
+                            {
+                                if (it[0] == "-")
+                                {
+                                    using (var pen = new Pen(faint, Math.Max(1f, s))) mg.DrawLine(pen, 12f * s, iy + 4.5f * s, menuW - 12f * s, iy + 4.5f * s);
+                                    iy += 9f * s;
+                                    continue;
+                                }
+                                string act = it[0];
+                                float h = HoverAmount("m_" + act, dt);
+                                bool danger = act == "stop";
+                                var row = new RectangleF(menuPad, iy, menuW - 2 * menuPad, itemH);
+                                if (h > 0.01f || pressedBtn == "m_" + act)
+                                {
+                                    Color hot = danger ? Color.FromArgb((int)((pressedBtn == "m_" + act ? 60 : 36) * Math.Max(h, 0.5f)), Accent)
+                                        : dark ? Color.FromArgb((int)((pressedBtn == "m_" + act ? 34 : 20) * h), 255, 255, 255) : Color.FromArgb((int)((pressedBtn == "m_" + act ? 22 : 12) * h), 0, 0, 0);
+                                    using (var path = Rounded(row, 9f * s)) using (var b = new SolidBrush(hot)) mg.FillPath(b, path);
+                                }
+                                Color rowInk = danger ? Mix(Accent, AccentHi, h) : ink;
+                                using (var b = new SolidBrush(danger ? rowInk : Color.FromArgb(dark ? 210 : 180, ink)))
+                                    mg.DrawString(glyphFont.Length > 0 ? it[1] : it[2], fGlyph, b, new RectangleF(row.X + 6f * s + h * 1.5f * s, row.Y, 22f * s, itemH), center);
+                                float lty = row.Y + (itemH - mg.MeasureString("国", fMenu, 100000, fmt).Height) / 2f;
+                                using (var b = new SolidBrush(rowInk)) mg.DrawString(it[3], fMenu, b, row.X + 36f * s + h * 1.5f * s, lty, fmt);
+                                if (it[4].Length > 0)
+                                {
+                                    float hw = mg.MeasureString(it[4], fSmall, 100000, fmt).Width;
+                                    var kb = new RectangleF(row.Right - hw - 16f * s, row.Y + 8f * s, hw + 10f * s, itemH - 16f * s);
+                                    using (var path = Rounded(kb, 4f * s)) using (var pen = new Pen(Color.FromArgb(90, muted), Math.Max(1f, s))) mg.DrawPath(pen, path);
+                                    using (var b = new SolidBrush(muted)) mg.DrawString(it[4], fSmall, b, kb, center);
+                                }
+                                buttons.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(new RectangleF(row.X + mx, row.Y + my, row.Width, row.Height)), "m_" + act));
+                                iy += itemH;
+                            }
+                        }
+                        var cm = new ColorMatrix(); cm.Matrix33 = ease;
+                        using (var ia = new ImageAttributes())
+                        {
+                            ia.SetColorMatrix(cm);
+                            // Shadow under the menu, then the menu itself.
+                            for (int i = (int)(12 * s); i > 0; i -= Math.Max(1, (int)s))
+                            {
+                                double f = 1.0 - i / (12.0 * s);
+                                using (var path = Rounded(RectangleF.Inflate(new RectangleF(mx, my + 4f * s, menuW, menuH), i * 0.6f, i * 0.6f), 14f * s + i * 0.6f))
+                                using (var b = new SolidBrush(Color.FromArgb((int)(16 * f * f * ease), 0, 0, 0))) g.FillPath(b, path);
+                            }
+                            g.DrawImage(mb, new Rectangle((int)mx, (int)my, mw, mh), 0, 0, mw, mh, GraphicsUnit.Pixel, ia);
+                        }
+                    }
+                }
+                else if (showTip)
+                {
+                    // Tooltip under the hovered button.
+                    Rectangle hitR = Rectangle.Empty;
+                    foreach (var b in buttons) if (b.Value == hoveredBtn) { hitR = b.Key; break; }
+                    if (!hitR.IsEmpty)
+                    {
+                        float tw = g.MeasureString(tip, fSmall, 100000, fmt).Width + 18f * s;
+                        float th = 24f * s;
+                        float tipX = Math.Max(4f * s, Math.Min(W - tw - 4f * s, hitR.X + hitR.Width / 2f - tw / 2f));
+                        float tipY = body.Bottom + 6f * s;
+                        float age = (float)Math.Min(1.0, ((now - hoverSince).TotalMilliseconds - 250) / 120.0);
+                        var tr = new RectangleF(tipX, tipY + (1 - age) * 3f * s, tw, th);
+                        using (var path = Rounded(tr, 7f * s))
+                        using (var b = new SolidBrush(Color.FromArgb((int)(235 * age), dark ? Color.FromArgb(58, 56, 53) : Color.FromArgb(31, 30, 29))))
+                            g.FillPath(b, path);
+                        using (var b = new SolidBrush(Color.FromArgb((int)(255 * age), 244, 243, 241))) g.DrawString(tip, fSmall, b, tr, center);
+                    }
+                }
+
+                pet.SetBitmap(bmp, new Rectangle(x, y, W, H), 255);
+            }
+            pet.KeepOnTop();
+            if (input != null) Native.SetWindowPos(input.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+        }
+
+        /** `s` cut to `width` with a trailing "…". */
+        static string Ellipsize(Graphics g, string s, Font font, float width, StringFormat fmt)
+        {
+            if (s.Length == 0 || g.MeasureString(s, font, 100000, fmt).Width <= width) return s;
+            int lo = 0, hi = s.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) / 2;
+                if (g.MeasureString(s.Substring(0, mid) + "…", font, 100000, fmt).Width <= width) lo = mid; else hi = mid - 1;
+            }
+            if (lo > 0 && char.IsHighSurrogate(s[lo - 1])) lo--;
+            return s.Substring(0, lo) + "…";
+        }
+
         static void RenderPet()
         {
             if (pet == null) return;
+            if (BarStyle()) { RenderBar(); return; }
             Rectangle work = Rectangle.Empty; float scale = 1f;
             foreach (Dictionary<string, object> d in Screen2.Displays())
             {
@@ -1918,7 +2724,41 @@ namespace DshComputerUse
             pill.KeepOnTop();
         }
 
-        static void InstallHook()
+        static Thread hookThread;
+        static Control hookInvoker;
+
+        /**
+         * Low-level hooks get their own thread and message loop: Windows waits for
+         * the hook callback on every physical mouse move and key press, so a hook on
+         * the busy UI thread (drawing the card, the glow) would make the whole
+         * system's pointer stutter.
+         */
+        static void OnHookThread(MethodInvoker action)
+        {
+            if (hookThread == null)
+            {
+                var ready = new ManualResetEvent(false);
+                hookThread = new Thread(delegate ()
+                {
+                    hookInvoker = new Control();
+                    var force = hookInvoker.Handle;
+                    ready.Set();
+                    Application.Run();
+                });
+                hookThread.IsBackground = true;
+                hookThread.Priority = ThreadPriority.Highest;
+                hookThread.SetApartmentState(ApartmentState.STA);
+                hookThread.Start();
+                ready.WaitOne();
+            }
+            try { hookInvoker.BeginInvoke(action); } catch (Exception) { }
+        }
+
+        static void InstallHook() { OnHookThread(InstallHookCore); }
+
+        static void RemoveHook() { OnHookThread(RemoveHookCore); }
+
+        static void InstallHookCore()
         {
             if (hook == IntPtr.Zero)
             {
@@ -1932,7 +2772,7 @@ namespace DshComputerUse
             }
         }
 
-        static void RemoveHook()
+        static void RemoveHookCore()
         {
             if (hook != IntPtr.Zero)
             {

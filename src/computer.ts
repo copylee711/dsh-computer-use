@@ -226,6 +226,9 @@ export const UNCHANGED_TEXT = 'The screen looks exactly as in your previous scre
 const TARGET_WAIT_MS = 3000
 /** Pause between looks while waiting for a control or a window. */
 const POLL_MS = 200
+/** wait until: give up early once the screen and window text have been still this long. */
+export const WAIT_STILL_MS = 6000
+export const WAIT_STILL_WINDOW_MS = 15000
 
 /** Longest adaptive wait for the screen to settle after an action. */
 export const MAX_SETTLE_MS = 2500
@@ -1053,6 +1056,18 @@ export class Computer {
     const textWindow = kind === 'text' ? await this.foreground() : undefined
     if (kind === 'text' && !textWindow) throw new Error('No foreground window to observe for text.')
     const textTab = textWindow && isBrowser(textWindow) ? (await readBrowserTab(this.helper, textWindow))?.tab : undefined
+    // Fallback for a condition that will never come true (a label that is always on the page,
+    // a reply that already finished in other words): once neither the pixels nor the window
+    // text have moved for a while, stop and hand the screen back to the model.
+    const stillMs = kind === 'window' ? WAIT_STILL_WINDOW_MS : WAIT_STILL_MS
+    const watchRect = await this.settleRect().catch(() => undefined)
+    let lastMotion = started
+    let lastText: string | undefined
+    const noteMotion = async (): Promise<void> => {
+      if (!watchRect) return
+      const delta = await this.helper.call<{ changed: number }>('frame_delta', { ...watchRect, key: 'wait' }, 3000).catch(() => undefined)
+      if (!delta || typeof delta.changed !== 'number' || delta.changed >= 0.002) lastMotion = Date.now()
+    }
     const present = async (): Promise<boolean | undefined> => {
       if (textWindow) {
         const limit = Math.max(100, Math.min(1500, timeout - (Date.now() - started)))
@@ -1062,6 +1077,8 @@ export class Computer {
         }, limit + 1500).catch(() => undefined)
         if (!result || result.hwnd !== textWindow.hwnd || result.pid !== textWindow.pid || result.source === 'none') return undefined
         if (textTab && (await readBrowserTab(this.helper, textWindow))?.tab !== textTab) return undefined
+        if (lastText !== undefined && result.text !== lastText) lastMotion = Date.now()
+        lastText = result.text
         const found = result.text.toLowerCase().includes(needle)
         return !found && result.truncated && gone ? undefined : found
       }
@@ -1098,6 +1115,12 @@ export class Computer {
         // A window that just appeared is still drawing: the screenshot that follows should show it finished.
         await this.settle(signal)
         return text
+      }
+      await noteMotion()
+      if (found !== undefined && Date.now() - lastMotion >= stillMs && !wait?.skipped()) {
+        const what = `${kind === 'window' ? 'window' : kind === 'text' ? 'text' : 'control'} "${subject}"`
+        return `Stopped waiting after ${((Date.now() - started) / 1000).toFixed(1)}s: the screen has not changed for ${Math.round(stillMs / 1000)}s and ${what} ${gone ? 'is still there' : 'has not appeared'}. `
+          + `The page has most likely finished — check the screenshot instead of waiting again; ${gone ? 'this text may be a permanent part of the page (a button or label), so it never disappears.' : 'it may be worded differently or never appear.'}`
       }
       if (Date.now() - started >= timeout) {
         const near = !gone && kind === 'target' && suggestions.length ? ` Controls there now: ${suggestions.map(name => `"${name.slice(0, 40)}"`).join(', ')}.` : ''

@@ -15,7 +15,7 @@ export interface CancellableAgent {
 }
 
 export type HostWindowMode = 'pet' | 'card' | 'minimize' | 'keep'
-export type PetCardSize = 'compact' | 'standard' | 'detailed'
+export type PetCardSize = 'bar' | 'compact' | 'standard' | 'detailed'
 
 /** Sanitized semantic summary of a physical user takeover action during computer control. */
 export interface UserActionEvent {
@@ -86,6 +86,15 @@ const TOOL_NAMES: Record<string, string> = {
 
 /** Thinking kept for the card's one-line view. */
 const KEEP_THINKING = 300
+/**
+ * Reply text hands focus back to DeepSeek Harness only once it keeps streaming on its own:
+ * this long after the first reply character with no reasoning or tool call in between, and
+ * at least REPLY_HANDOFF_CHARS long. A sentence or two before the next tool call does not
+ * flip the window back and forth. A reply this long hands over at once.
+ */
+export const REPLY_HANDOFF_MS = 2200
+export const REPLY_HANDOFF_CHARS = 40
+export const REPLY_HANDOFF_LONG = 260
 /** Recent steps on the card's timeline. */
 const KEEP_STEPS = 8
 /** How long the "done" card stays up after a run (longer while the pointer rests on it). */
@@ -166,8 +175,12 @@ export class OverlayController {
   private reply = ''
   /** Recent steps (tool actions), oldest first. */
   private steps: string[] = []
+  /** Steps this run in all (the list keeps only the last few). */
+  private stepTotal = 0
   private resume: { agent: CancellableAgent; host: WindowRow; target: WindowRow; tab?: string | undefined } | undefined
   private pushTimer: NodeJS.Timeout | undefined
+  /** Pending hand-back to DSH while a reply streams (see REPLY_HANDOFF_MS). */
+  private replyTimer: NodeJS.Timeout | undefined
   /** An instruction the user typed into the progress card. */
   onMessage: ((agent: CancellableAgent, text: string) => void) | undefined
   /** Called when control starts (before the first action), e.g. to remember the window layout. */
@@ -195,6 +208,7 @@ export class OverlayController {
       if (event.event === 'stop') this.stopControl(event.reason ?? 'user')
       else if (event.event === 'skip_wait') this.skipActiveWaits()
       else if (event.event === 'pause') this.paused = true
+      else if (event.event === 'open_host') void this.openHost()
       else if (event.event === 'resume') this.paused = false
       else if (event.event === 'user_input') { this.lastUserInput = Date.now(); this.lastUserKey = event.reason ?? '' }
       else if (event.event === 'user_action' && event.data) {
@@ -365,6 +379,7 @@ export class OverlayController {
       throw new Error(CONTROL_STOPPED_MESSAGE)
     }
     if (agent) this.agent = agent
+    this.cancelReplyHandoff()
     if (!this.controlAbort || this.controlAbort.signal.aborted) {
       this.controlAbort = new AbortController()
     }
@@ -410,6 +425,7 @@ export class OverlayController {
     if (settings.overlay || pet) {
       if (this.streamAgent !== agent) this.thinking = ''
       this.steps = status ? [status] : []
+      this.stepTotal = this.steps.length
       await this.helper.call('overlay_show', {
         label: pet ? `${settings.overlayLabel || 'DeepSeek Harness'} 正在操控` : `${settings.overlayLabel || 'DeepSeek Harness'} 正在操控你的电脑`,
         status,
@@ -438,6 +454,7 @@ export class OverlayController {
     const line = plainLine(text).trim()
     if (line === '' || this.steps.at(-1) === line) return
     this.steps = [...this.steps, line].slice(-KEEP_STEPS)
+    this.stepTotal++
     this.schedulePush()
   }
 
@@ -446,6 +463,7 @@ export class OverlayController {
     if (this.visible && agent !== this.agent) return
     if (agent !== this.streamAgent) { this.streamAgent = agent; this.thinking = ''; this.reply = ''; this.steps = [] }
     if (frame.type === 'start') {
+      this.cancelReplyHandoff()
       this.thinking = ''
       this.reply = ''
       if (this.visible && agent === this.agent) void this.helper.call('overlay_phase', { phase: 'llm' }).catch(() => {})
@@ -458,23 +476,27 @@ export class OverlayController {
     if (chunk.type === 'text-delta' && chunk.text) {
       if (this.visible && this.agent && agent === this.agent && !this.paused && !this.stopping) {
         void this.helper.call('overlay_phase', { phase: '' }).catch(() => {})
+        // Brief mid-turn notes stay on the card; a reply that keeps streaming goes back to DSH
+        // while it is still being written, not only once it is done.
         if (this.settings().hostWindow === 'pet') {
-          // Keep brief 1-2 sentence mid-turn updates inside the Pet card instead of flashing
-          // the DSH window back and immediately minimizing it again on the next tool call.
-          // Only hand focus back mid-turn once a genuinely long final reply is streaming.
           this.reply = plainLine(this.reply + chunk.text).slice(-KEEP_THINKING)
           this.schedulePush()
-          if (this.reply.length >= 260) {
-            void this.end(this.agent, true).catch(error => this.log(`reply handoff: ${String(error)}`))
-          }
-          return
         }
-        if (chunk.text.trim()) {
-          void this.end(this.agent, true).catch(error => this.log(`reply handoff: ${String(error)}`))
+        this.replyChars += chunk.text.length
+        if (this.replyChars >= REPLY_HANDOFF_LONG) this.handOffReply()
+        else if (!this.replyTimer && chunk.text.trim()) {
+          this.replyTimer = setTimeout(() => {
+            this.replyTimer = undefined
+            if (this.replyChars >= REPLY_HANDOFF_CHARS) this.handOffReply()
+            else this.replyChars = 0
+          }, REPLY_HANDOFF_MS)
+          this.replyTimer.unref?.()
         }
       }
       return
     }
+    // Anything else (reasoning, a tool call being written) means the text was only a note.
+    this.cancelReplyHandoff()
     if (chunk.type !== 'reasoning-delta' || !chunk.text) return
     if (this.thinking === '' && this.visible && agent === this.agent) {
       void this.helper.call('overlay_phase', { phase: '' }).catch(() => {})
@@ -484,8 +506,24 @@ export class OverlayController {
     this.schedulePush()
   }
 
+  private replyChars = 0
+
+  private cancelReplyHandoff(): void {
+    if (this.replyTimer) clearTimeout(this.replyTimer)
+    this.replyTimer = undefined
+    this.replyChars = 0
+  }
+
+  private handOffReply(): void {
+    this.cancelReplyHandoff()
+    const agent = this.agent
+    if (!agent || !this.visible || this.paused || this.stopping) return
+    void this.end(agent, true).catch(error => this.log(`reply handoff: ${String(error)}`))
+  }
+
   /** A tool of another plugin started (computer-use tools report their own steps). */
   toolStarted(agent: unknown, name: string, detail: string): void {
+    if (agent === this.agent) this.cancelReplyHandoff()
     if (agent !== this.streamAgent) return
     if (this.visible && agent === this.agent) {
       this.armIdle()
@@ -507,6 +545,7 @@ export class OverlayController {
         thinking: this.thinking.trim(),
         ...(this.reply.trim() ? { reply: this.reply.trim() } : {}),
         steps: this.steps,
+        total: this.stepTotal,
       }).catch(() => {})
     }, 80)
     this.pushTimer.unref?.()
@@ -521,6 +560,7 @@ export class OverlayController {
     if (this.unusedTimer) clearTimeout(this.unusedTimer)
     this.unusedTimer = undefined
     this.otherTools = 0
+    this.cancelReplyHandoff()
     this.agent = undefined
     this.paused = false
     if (this.waitSkippers.size > 0) {
@@ -676,6 +716,18 @@ export class OverlayController {
       this.hostWindows = [...this.hostWindows, ...before.filter(win => !this.hostWindows.some(card => card.hwnd === win.hwnd))]
     } catch (error) {
       this.log(`host window card: ${String(error)}`)
+    }
+  }
+
+  /** The card's menu asked for DeepSeek Harness: bring it back as the see-through corner card. */
+  private async openHost(): Promise<void> {
+    if (!this.visible) return
+    try {
+      for (const win of this.hostWindows.filter(win => win.mode === 'minimize'))
+        await this.helper.call('window_cmd', { hwnd: win.hwnd, op: 'restore' })
+      await this.cardIfShown()
+    } catch (error) {
+      this.log(`open host: ${String(error)}`)
     }
   }
 

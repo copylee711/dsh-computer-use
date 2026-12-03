@@ -176,7 +176,7 @@ const actionProperties = {
   checked: { type: 'boolean', description: 'ui_action (set_checked): desired checked state (true = checked, false = unchecked).' },
   value: { type: 'string', description: 'ui_action (set_value): text value to set directly via UIA ValuePattern.' },
   until: { type: 'string', description: 'wait: observe "window:<title or exe part>", "target:<control name>", or "text:<window text>" instead of waiting a fixed time.' },
-  gone: { type: 'boolean', description: 'wait until: wait for it to disappear instead.' },
+  gone: { type: 'boolean', description: 'wait until: wait for it to disappear instead (never a label that is always on the page). Ends early once the screen is still for 6s.' },
   region: { type: 'array', items: { type: 'number' }, description: 'zoom: [x1, y1, x2, y2] in screenshot pixels.' },
   force: { type: 'boolean', description: 'screenshot / zoom: capture and return a fresh image even when the pixels look identical to your previous view.' },
   detail: { type: 'string', enum: ['high', 'low'], description: 'Screenshot detail: "high" uses full configured resolution; "low" uses a smaller, cheaper image for quick visual confirmation.' },

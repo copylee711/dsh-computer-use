@@ -34,13 +34,14 @@ class Helper implements HelperLike {
   dispose(): void {}
 }
 
-function setup() {
+function setup(withBrowser = false) {
   const helper = new Helper()
   const settings = { ...SETTINGS }
   const overlay = new OverlayController(helper, () => settings, () => {})
   const computer = new Computer(helper, new AccessControl(), overlay, () => settings)
   const tools = createTools({
     computer,
+    ...(withBrowser ? { browser: {} as never } : {}),
     saveImage: async shot => ({ attachmentId: 'att', mediaType: 'image/jpeg', bytes: 4, width: shot.width, height: shot.height }) as never,
     context: async () => ({ session: 's1', agent: { cancel() {} }, signal: new AbortController().signal, vision: true, autoApprove: true }),
   })
@@ -106,7 +107,7 @@ describe('observation budget', () => {
 describe('tool schema size baseline', () => {
   // Every schema goes out with every request: growth here costs tokens on every step.
   it('keeps the model-facing tool definitions under budget', () => {
-    const { tools } = setup()
+    const { tools } = setup(true)
     const size = tools.reduce((sum, t) => sum + t.name.length + t.description.length + JSON.stringify(t.parameters).length, 0)
     console.log(`tool schema chars: ${size} across ${tools.length} tools`)
     expect(size).toBeLessThan(BUDGET)
@@ -114,4 +115,5 @@ describe('tool schema size baseline', () => {
 })
 // 13,057 at 0.16.1; raise deliberately, with a reason, never just to make this pass.
 // 14_300 since show_user (the agent circling things for the user) joined the tool list.
-const BUDGET = 14_300
+// 16_000 since the browser tool (background tabs over the DevTools protocol) joined it in 1.0.
+const BUDGET = 16_000

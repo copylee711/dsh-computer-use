@@ -21,6 +21,7 @@ const SCREENSHOTS_ROUTE = '/api/dsh-computer-use/screenshots'
 const SCREENSHOTS_CLEAN_ROUTE = '/api/dsh-computer-use/screenshots/clean'
 const DIAGNOSTICS_ROUTE = '/api/dsh-computer-use/diagnostics'
 const UPDATE_ROUTE = '/api/dsh-computer-use/update'
+const EXTENSION_ROUTE = '/api/dsh-computer-use/browser-extension'
 
 interface UpdateCheckState {
   ok?: boolean
@@ -92,6 +93,8 @@ interface Draft {
   windowChangeGuard: boolean
   handOff: boolean
   workMode: WorkMode
+  browserLane: Settings['browserLane']
+  agentBrowser: Settings['agentBrowser']
   cdpEnabled: boolean
   cdpPort: string
 }
@@ -127,6 +130,8 @@ function draftFrom(value: unknown): Draft {
     windowChangeGuard: s.windowChangeGuard,
     handOff: s.handOff !== false,
     workMode: s.workMode,
+    browserLane: s.browserLane,
+    agentBrowser: s.agentBrowser,
     cdpEnabled: s.cdpEnabled,
     cdpPort: String(s.cdpPort),
   }
@@ -178,6 +183,8 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     windowChangeGuard: d.windowChangeGuard,
     handOff: d.handOff,
     workMode: d.workMode,
+    browserLane: d.browserLane,
+    agentBrowser: d.agentBrowser,
     cdpEnabled: d.cdpEnabled,
     cdpPort: Math.round(Number(d.cdpPort)),
   }
@@ -232,6 +239,103 @@ const WORK_MODES: ReadonlyArray<{ id: WorkMode; name: string; sub: string; hint:
 ]
 
 /** The work mode slider: four stops from most visible to least intrusive. */
+interface ExtensionState {
+  ok: boolean
+  error?: string
+  installed: boolean
+  connected: boolean
+  product?: string
+  extensionDir: string
+  browsers?: { chrome: boolean; edge: boolean }
+}
+
+/** Background web pages: which browser, and the one-click extension install. */
+function BrowserCard({ draft, disabled, edit }: {
+  draft: Draft
+  disabled: boolean
+  edit<K extends keyof Draft>(key: K, value: Draft[K]): void
+}) {
+  const [ext, setExt] = React.useState<ExtensionState | null>(null)
+  const [busy, setBusy] = React.useState(false)
+  const [note, setNote] = React.useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
+  const refresh = React.useCallback(async () => {
+    try {
+      const response = await fetch(EXTENSION_ROUTE, { credentials: 'same-origin', cache: 'no-store' })
+      setExt(await response.json() as ExtensionState)
+    } catch { setExt(null) }
+  }, [])
+  React.useEffect(() => {
+    void refresh()
+    const timer = setInterval(() => { void refresh() }, 5000)
+    return () => clearInterval(timer)
+  }, [refresh])
+  const run = async (op: 'install' | 'open' | 'uninstall', browser?: 'chrome' | 'edge') => {
+    setBusy(true)
+    setNote(null)
+    try {
+      const response = await fetch(EXTENSION_ROUTE, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, browser }) })
+      const result = await response.json() as ExtensionState
+      setExt(result)
+      if (!result.ok) setNote({ kind: 'error', text: result.error ?? '操作失败' })
+      else if (op === 'install') setNote({ kind: 'ok', text: '已就绪：在打开的扩展程序页开启「开发者模式」，点「加载解压缩的扩展」，选中刚打开的文件夹。' })
+      else if (op === 'uninstall') setNote({ kind: 'ok', text: '已移除本机组件；再在浏览器扩展程序页删除扩展即可。' })
+    } catch (error) {
+      setNote({ kind: 'error', text: (error as Error).message })
+    } finally {
+      setBusy(false)
+    }
+  }
+  const copyPath = async () => {
+    if (!ext) return
+    try { await navigator.clipboard.writeText(ext.extensionDir); setNote({ kind: 'ok', text: '已复制扩展文件夹路径' }) } catch { setNote({ kind: 'error', text: ext.extensionDir }) }
+  }
+  const off = draft.browserLane === 'off'
+  const status = ext === null ? '无法获取扩展状态'
+    : ext.connected ? `扩展已连接：${ext.product ?? '浏览器'}`
+      : ext.installed ? '扩展组件已安装，等待浏览器里的扩展连接（浏览器需开着）'
+        : '未安装浏览器扩展'
+  const which = (ext?.browsers?.edge && !ext.browsers.chrome) ? 'edge' : draft.agentBrowser === 'edge' ? 'edge' : 'chrome'
+  return h('section', { className: 'dshcu-card' },
+    h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '浏览器')),
+    h('p', { style: S.hint }, '网页任务走后台标签页：通过开发者协议直接操作页面，不动你的鼠标、键盘和前台窗口。可以用 AI 自己的浏览器（独立资料、屏幕外运行），也可以装扩展后用你自己的浏览器（带你的登录状态，AI 只碰它自己开的标签页和你共享的标签页）。'),
+    h('div', { style: S.grid2 },
+      h('div', { style: S.label }, '后台网页通道',
+        h(Select, {
+          label: '后台网页通道', disabled, value: draft.browserLane,
+          options: [
+            { value: 'auto', label: '自动（扩展已连接就用你的浏览器）' },
+            { value: 'agent', label: 'AI 自己的浏览器' },
+            { value: 'extension', label: '你的浏览器（需扩展）' },
+            { value: 'off', label: '关闭' },
+          ],
+          onChange: (value: string) => edit('browserLane', value as Draft['browserLane']),
+        })),
+      h('div', { style: S.label }, 'AI 自己的浏览器',
+        h(Select, {
+          label: 'AI 自己的浏览器', disabled: disabled || off, value: draft.agentBrowser,
+          options: [
+            { value: 'auto', label: '自动（Chrome 优先，没有就用 Edge）' },
+            { value: 'chrome', label: 'Google Chrome' },
+            { value: 'edge', label: 'Microsoft Edge' },
+          ],
+          onChange: (value: string) => edit('agentBrowser', value as Draft['agentBrowser']),
+        })),
+    ),
+    off ? null : h('div', { style: S.statusLine },
+      h('span', { style: { ...S.dot, background: ext?.connected ? '#22c55e' : ext?.installed ? '#f59e0b' : '#999' } }),
+      status,
+    ),
+    off ? null : h('div', { style: S.actions },
+      h('button', { type: 'button', className: 'dshcu-btn dshcu-btn-primary', disabled: busy, onClick: () => { void run('install', which) } }, busy ? '处理中…' : ext?.installed ? '重新安装浏览器扩展' : '一键安装浏览器扩展'),
+      ext?.installed ? h('button', { type: 'button', className: 'dshcu-btn', disabled: busy, onClick: () => { void run('open', which) } }, '打开扩展程序页') : null,
+      ext?.installed ? h('button', { type: 'button', className: 'dshcu-btn', onClick: () => { void copyPath() } }, '复制扩展文件夹路径') : null,
+      ext?.installed ? h('button', { type: 'button', className: 'dshcu-btn', disabled: busy, onClick: () => { void run('uninstall') } }, '移除') : null,
+    ),
+    note ? h('p', { className: 'dshcu-toast', style: note.kind === 'error' ? S.error : S.ok }, note.text) : null,
+    off || ext?.connected ? null : h('p', { style: S.hint }, '安装步骤：① 点「一键安装」，插件写好本机组件并打开浏览器的扩展程序页和扩展文件夹；② 打开右上角「开发者模式」；③ 点「加载解压缩的扩展」，选中打开的文件夹。Chrome 和 Edge 都支持。'),
+  )
+}
+
 function WorkModeSlider({ value, disabled, onChange }: { value: WorkMode; disabled: boolean; onChange(value: WorkMode): void }) {
   const index = Math.max(0, WORK_MODES.findIndex(mode => mode.id === value))
   const current = WORK_MODES[index]!
@@ -537,6 +641,8 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
       ),
       h('p', { style: S.hint }, '预览 4 秒：按已保存的设置显示光晕、进度卡片尺寸与按钮悬停效果；诊断报告已脱敏，不含输入文本与截图。'),
     ),
+
+    h(BrowserCard, { draft, disabled, edit }),
 
     // Access & Safety
     h('section', { className: 'dshcu-card' },

@@ -15,6 +15,7 @@ import type { ScreenshotDetail } from './coords.js'
 import { ACTIONS, Computer, UNCHANGED_TEXT, type ActionInput, type CallContext, type Shot, type WindowInfo } from './computer.js'
 import { CONTROL_STOPPED_MESSAGE } from './overlay.js'
 import { pickResult } from './collab.js'
+import { describeSnapshot, type BrowserLanes, type LaneKind, type Tab } from './browser/lane.js'
 
 type ToolDefinition = ReturnType<typeof defineTool>
 
@@ -30,6 +31,8 @@ export interface ToolHost {
   macros?: MacroStore
   /** True when the sibling `@copylee/dsh-office` COM plugin is active in DSH. */
   hasOfficePlugin?: () => boolean
+  /** Background web tabs (agent browser / browser extension); optional: tests run without. */
+  browser?: BrowserLanes
 }
 
 // ----------------------------------------------------------------- output
@@ -410,6 +413,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
       }
       let how: string
       let openedUrlWindow: WindowInfo | undefined
+      let hiddenLaunch: { path: string; label: string } | undefined
       const isUri = isUrl || /^[a-z][a-z0-9+.-]+:(?![\/])/i.test(name)
       const matches = (win: WindowInfo): boolean => !isHostWindow(win) && appMatches(name, win)
       const running = isUri || newInstance ? undefined : before && matches(before) ? before : (await computer.windows()).find(matches)
@@ -433,6 +437,15 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         how = restored.window
           ? `${hidden.exe} was already running in the system tray: restored its window from the tray icon (no second instance started).`
           : `${hidden.exe} is already running in the background${restored.icon ? ' (system tray)' : ''}, but its window did not come back automatically. Open it from its notification-area icon (click ^ "show hidden icons" on the taskbar first). Do not launch it again (that starts a second instance and login), and never force its hidden window visible from a shell (Electron / Qt apps freeze).`
+      } else if (computer.mode(call.session) === 'background' && !isUri && (hiddenLaunch = await backgroundTarget(name)) !== undefined) {
+        // Background mode: the program runs on the hidden background desktop, never on the user's screen.
+        const started = await computer.helper.call<{ pid: number; window?: WindowInfo }>('desktop_launch', { path: hiddenLaunch.path, waitMs: 10_000 }, 25_000)
+        if (started.window) {
+          computer.setWork(started.window)
+          how = `Started "${hiddenLaunch.label}" on the background desktop: its window "${started.window.title.slice(0, 60)}" is the work window. The user cannot see it; work it with background actions and screenshots (they show this window alone), and close it (windows action close) when done. Its window cannot be moved to the user's screen.`
+        } else {
+          how = `Started "${hiddenLaunch.label}" on the background desktop (pid ${started.pid}), but it has shown no window yet: list windows in a moment. If it never shows one, it may hand off to an instance that is already running; then ask the user or use request_access with foreground: true.`
+        }
       } else {
         const apps = isUri ? [] : await computer.helper.call<Array<{ name: string; id: string }>>('apps', { query: name, limit: 5 }, 30_000)
         const app = apps[0]
@@ -483,6 +496,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         }
       }
       if (quiet && running) fg = running
+      if (hiddenLaunch) fg = await computer.workWindow() ?? fg
       // The user approved this app by name; remember which executable it turned out to be.
       if (fg && !isHostWindow(fg) && settings.accessMode === 'per-app' && (isUrl ? openedUrlWindow?.hwnd === fg.hwnd && openedUrlWindow.pid === fg.pid : computer.access.missing(call.session, [appName]).length === 0)) {
         computer.access.grant(call.session, [fg.exe])
@@ -493,6 +507,19 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         : ''
       return `${how} ${await computer.describeForeground()}${officeTip}${skillNote(call.session, name, fg)}`
     }
+  }
+
+  /**
+   * What background mode can start on the hidden desktop: a desktop program
+   * (an .exe, or a shortcut to one), not a Store app or a URL, which Windows
+   * starts on the user's desktop.
+   */
+  async function backgroundTarget(name: string): Promise<{ path: string; label: string } | undefined> {
+    if (/^[a-z]:[\\/].+\.(exe|lnk)$/i.test(name)) return { path: name, label: name.split(/[\\/]/).pop() ?? name }
+    const apps = await computer.helper.call<Array<{ name: string; id: string }>>('apps', { query: name, limit: 5 }, 30_000).catch(() => [])
+    const app = apps[0]
+    const m = app ? /^(exe|lnk):(.+)$/i.exec(app.id) : null
+    return app && m ? { path: m[2]!, label: app.name } : undefined
   }
 
   /** Skills already handed to a session, so each is attached once. */
@@ -983,5 +1010,146 @@ export function createTools(host: ToolHost): ToolDefinition[] {
     presentCall: () => card('已授权应用'),
   }))
 
+  if (host.browser) tools.push(browserTool(host, host.browser))
+
   return tools
+}
+
+const BROWSER_ACTIONS = ['open', 'snapshot', 'click', 'type', 'key', 'scroll', 'select', 'navigate', 'read', 'screenshot', 'dialog', 'show', 'tabs', 'close'] as const
+type BrowserAction = typeof BROWSER_ACTIONS[number]
+
+interface BrowserArgs {
+  action: BrowserAction
+  tab?: string
+  url?: string
+  element?: number
+  coordinate?: number[]
+  text?: string
+  replace?: boolean
+  submit?: boolean
+  direction?: 'up' | 'down' | 'left' | 'right'
+  amount?: number
+  all?: boolean
+  accept?: boolean
+  visible?: boolean
+  lane?: 'agent' | 'user'
+  screenshot?: boolean
+}
+
+const BROWSER_LABEL: Record<BrowserAction, string> = {
+  open: '打开网页', snapshot: '读取网页控件', click: '点击网页', type: '网页输入', key: '网页按键', scroll: '滚动网页', select: '网页选择',
+  navigate: '网页跳转', read: '读取网页文字', screenshot: '网页截图', dialog: '处理网页对话框', show: '展示网页', tabs: '网页标签', close: '关闭网页',
+}
+
+/** Web pages in background tabs, without the user's screen, pointer or keyboard. */
+function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
+  const { computer } = host
+  /** The user's own browser holds their logins: in per-app mode it must be granted like any app. */
+  const checkGrant = (call: CallContext, lane: LaneKind): void => {
+    if (lane !== 'extension' || call.autoApprove) return
+    const s = computer.settings()
+    const exe = /edg/i.test(lanes.extensionProduct ?? '') ? 'msedge.exe' : 'chrome.exe'
+    const reason = computer.access.denial(call.session, { exe, title: '' }, s.accessMode, s.blockedApps, 'work in')
+    if (reason) throw new Error(`${reason} (the extension works in the user's own browser).`)
+  }
+  return defineTool({
+    name: 'browser',
+    description: 'Web pages in background tabs, without the user\'s screen, mouse or keyboard: your own agent browser, or (extension connected) background tabs of the user\'s browser with their logins. open a URL; results number the controls [n]: click / type / select by element. Prefer this to operating a browser on screen.',
+    parameters: {
+      action: { type: 'string', enum: [...BROWSER_ACTIONS], required: true },
+      tab: { type: 'string', description: 'Tab id (t1...); optional with one tab.' },
+      url: { type: 'string', description: 'open / navigate: address; navigate also back | forward | reload.' },
+      element: { type: 'integer', description: 'Control number [n].' },
+      coordinate,
+      text: { type: 'string', description: 'type: text; key: e.g. "Enter", "ctrl+a"; select: option.' },
+      replace: { type: 'boolean' },
+      submit: { type: 'boolean', description: 'type: press Enter after.' },
+      direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+      amount: { type: 'integer' },
+      all: { type: 'boolean', description: 'snapshot: whole page.' },
+      accept: { type: 'boolean' },
+      visible: { type: 'boolean', description: 'show: false hides again.' },
+      lane: { type: 'string', enum: ['agent', 'user'] },
+      screenshot: { type: 'boolean' },
+    },
+    output,
+    timeoutMs: 120_000,
+    async execute(raw, exec): Promise<Value> {
+      const call = await host.context(exec)
+      if (computer.overlay.isControlStopped?.(call.agent)) throw new Error(CONTROL_STOPPED_MESSAGE)
+      const args = raw as BrowserArgs
+      const action = args.action
+      await computer.overlay.begin(call.agent, BROWSER_LABEL[action] ?? '浏览器')
+      await computer.overlay.yieldToUser(call.signal, false)
+      const withShotOf = async (tab: Tab, text: string): Promise<Value> => {
+        if (args.screenshot !== true && action !== 'screenshot') return { text }
+        if (!call.vision) return { text: `${text}\n(The current model cannot view images; use snapshot / read.)` }
+        const shot = await lanes.screenshot(tab)
+        const ref = await host.saveImage(shot, 'page.jpg')
+        return { text: `${text}\nPage screenshot ${shot.width}x${shot.height} attached (its pixels work as coordinate for click).`, image: toJson(ref) }
+      }
+      if (action === 'tabs') {
+        const mine = lanes.list(call.session)
+        return { text: mine.length ? mine.map(tab => `${tab.key} (${tab.lane === 'agent' ? 'agent browser' : 'your browser'}): "${tab.title.slice(0, 60)}" — ${tab.url.slice(0, 160)}`).join('\n') : 'No background tabs open.' }
+      }
+      if (action === 'open') {
+        if (!args.url) throw new Error('open needs url.')
+        const lane = lanes.pick(args.lane === 'user' ? 'extension' : args.lane === 'agent' ? 'agent' : undefined)
+        checkGrant(call, lane)
+        const tab = await lanes.open(call.session, args.url, lane, call.signal)
+        return withShotOf(tab, `Opened in background tab ${tab.key}.\n${capObservation(await lanes.report(tab, true))}`)
+      }
+      const tab = lanes.get(call.session, args.tab)
+      checkGrant(call, tab.lane)
+      let done: string
+      let controls = true
+      switch (action) {
+        case 'snapshot':
+          return withShotOf(tab, capObservation(describeSnapshot(tab, await lanes.snapshot(tab, args.all === true), args.all === true ? 300 : 80)))
+        case 'click': {
+          const at = args.coordinate && args.coordinate.length === 2 ? { x: args.coordinate[0]!, y: args.coordinate[1]! } : {}
+          done = await lanes.click(tab, { ...(args.element !== undefined ? { id: args.element } : {}), ...at }, { signal: call.signal })
+          break
+        }
+        case 'type':
+          done = await lanes.type(tab, args.text ?? '', { ...(args.element !== undefined ? { id: args.element } : {}), replace: args.replace === true, submit: args.submit === true, signal: call.signal })
+          break
+        case 'key':
+          done = await lanes.keys(tab, args.text ?? '')
+          break
+        case 'scroll':
+          done = await lanes.scroll(tab, args.direction ?? 'down', args.amount ?? 5, args.element)
+          break
+        case 'select':
+          if (args.element === undefined || !args.text) throw new Error('select needs element and text (the option).')
+          done = await lanes.select(tab, args.element, args.text)
+          break
+        case 'navigate':
+          if (!args.url) throw new Error('navigate needs url (or back / forward / reload).')
+          done = await lanes.navigate(tab, args.url, call.signal)
+          break
+        case 'dialog':
+          done = await lanes.dialog(tab, args.accept !== false, args.text)
+          break
+        case 'read': {
+          const page = await lanes.read(tab)
+          return { text: capObservation(`Tab ${tab.key}: "${page.title.slice(0, 80)}" — ${page.url.slice(0, 200)}\n${page.text}`, OBSERVATION_MAX_CHARS, 400) }
+        }
+        case 'screenshot':
+          return withShotOf(tab, `Tab ${tab.key}: "${tab.title.slice(0, 80)}" — ${tab.url.slice(0, 200)}`)
+        case 'show': {
+          const display = await computer.display()
+          done = await lanes.show(tab, args.visible !== false, display)
+          controls = false
+          break
+        }
+        case 'close':
+          return { text: await lanes.close(tab) }
+        default:
+          throw new Error(`Unknown browser action: ${String(action)}`)
+      }
+      return withShotOf(tab, capObservation(`${done}\n${await lanes.report(tab, controls)}`))
+    },
+    presentCall: args => card(`浏览器 · ${BROWSER_LABEL[(args as BrowserArgs).action] ?? ''}${(args as BrowserArgs).url ? ` ${(args as BrowserArgs).url}` : ''}`),
+  })
 }

@@ -71,6 +71,10 @@ export interface Settings {
    * efficient (fastest route), quiet (background first, borrow briefly), background (never).
    */
   workMode: WorkMode
+  /** Background web tabs: auto (extension if connected, else the agent browser), agent, extension, off. */
+  browserLane: 'auto' | 'agent' | 'extension' | 'off'
+  /** Which browser the agent browser runs. */
+  agentBrowser: 'auto' | 'chrome' | 'edge'
   /** Explicitly enable the optional local Chromium CDP browser fast-lane (off by default unless enabled or cdpPort > 0). */
   cdpEnabled: boolean
   /** Optional local Chromium remote debugging port for CDP fast-lane (0 = default port 9222 when cdpEnabled is true). */
@@ -97,6 +101,8 @@ export interface WindowInfo extends WindowLike {
   minimized: boolean
   maximized: boolean
   foreground?: boolean
+  /** On the background desktop (programs the agent started in background mode): never on the user's screen. */
+  hidden?: boolean
 }
 
 export interface Shot {
@@ -762,7 +768,7 @@ export class Computer {
     if (this.isQuiet()) {
       const work = await this.workWindow()
       if (work && work.hwnd !== win?.hwnd) {
-        return `Working in ${work.exe} — "${work.title.slice(0, 80)}" in the background (screenshots draw it where it is); the user's foreground window is ${win ? `${win.exe} — "${win.title.slice(0, 60)}"` : 'none'}.`
+        return `Working in ${work.exe} — "${work.title.slice(0, 80)}" in the background (${work.hidden ? 'on the hidden background desktop: screenshots show it alone' : 'screenshots draw it where it is'}); the user's foreground window is ${win ? `${win.exe} — "${win.title.slice(0, 60)}"` : 'none'}.`
       }
     }
     if (!win) return 'Foreground window: none (desktop).'

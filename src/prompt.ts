@@ -2,7 +2,7 @@
 import type { AccessMode } from './access.js'
 import type { WorkMode } from './computer.js'
 
-export function promptText(mode: AccessMode, options: { hasOfficePlugin?: boolean; handOff?: boolean; interactive?: boolean; workMode?: WorkMode } = {}): string {
+export function promptText(mode: AccessMode, options: { hasOfficePlugin?: boolean; handOff?: boolean; interactive?: boolean; workMode?: WorkMode; browser?: boolean } = {}): string {
   const access = mode === 'per-app'
     ? '- Before acting on an app, call request_access once with every app the task needs; the user approves it. Input to apps that are not granted is refused.\n'
     : '- Access mode is allow-all: you do not need to call list_granted_applications or request_access; open or operate apps directly.\n'
@@ -16,14 +16,17 @@ export function promptText(mode: AccessMode, options: { hasOfficePlugin?: boolea
   const workMode = options.workMode === 'quiet'
     ? quiet + '- Steps with no background route (keyboard shortcuts, drags, right clicks, controls UI Automation cannot press) briefly borrow the foreground and give it back; batch such steps together and keep them few.\n'
     : options.workMode === 'background'
-      ? quiet + '- Background mode never takes the foreground: steps with no background route (keyboard shortcuts, drags, right clicks, controls UI Automation cannot press) fail with NEEDS_FOREGROUND. Look for another background route first; if there is none, call request_access with foreground: true and a one-line reason, which asks the user to let you use the foreground for the rest of this turn.\n'
+      ? quiet + '- Desktop programs you start with open_application in background mode run on a hidden background desktop: the user never sees them, your screenshots show that window alone, and only background actions work there. Close them with windows close when done.\n- Background mode never takes the foreground: steps with no background route (keyboard shortcuts, drags, right clicks, controls UI Automation cannot press) fail with NEEDS_FOREGROUND. Look for another background route first; if there is none, call request_access with foreground: true and a one-line reason, which asks the user to let you use the foreground for the rest of this turn.\n'
       : ''
+  const browser = options.browser
+    ? '- Web pages: prefer the browser tool. It opens pages in background tabs (your own off-screen browser, or the user’s own browser with their logins once its extension is connected) and works them over the DevTools protocol without touching the user’s screen, pointer or keyboard: read a page with snapshot or read, act by element number. Use computer on a browser window only for what the browser tool cannot do.\n'
+    : ''
   const interactive = options.interactive || options.workMode === 'collab'
     ? '- Collaboration mode is on: when several candidates fit (which file, contact, row), ring them with show_user choices so the user clicks the one they mean; before an irreversible step, circle it and wait for their go-ahead.\n'
     : ''
   return `# Computer use (Windows desktop)
 You can see and operate the user's Windows computer with the computer, computer_batch, open_application, windows, ui_elements, clipboard and app_skill tools.
-${access}${officeSynergy}${handOff}${workMode}${interactive}- If the task begins with an app, open it right away with open_application (after request_access when the app is not granted yet): it returns the screenshot, so do not take one first. Otherwise start with a screenshot (computer action "screenshot") unless you just received one. All coordinates are pixels of the latest screenshot; the plugin converts them for DPI and scaling.
+${access}${officeSynergy}${handOff}${workMode}${browser}${interactive}- If the task begins with an app, open it right away with open_application (after request_access when the app is not granted yet): it returns the screenshot, so do not take one first. Otherwise start with a screenshot (computer action "screenshot") unless you just received one. All coordinates are pixels of the latest screenshot; the plugin converts them for DPI and scaling.
 - Open or switch apps with open_application (by name; it also finds desktop shortcuts) rather than hunting through the taskbar or Start menu or starting GUI apps from a shell. Use windows to see which windows exist; each line shows the process .exe. Apps closed to the system tray (QQ, 微信...) are still running: open_application restores them from their tray icon. Do not start a second copy of a running app unless the user explicitly asks for one (then pass new_instance: true), and never show or kill its hidden windows from a shell (Electron / Qt apps freeze, and a second QQ / WeChat asks for another login).
 - When the task is done, tidy up: close windows and dialogs you opened that the user no longer needs (keep the one showing the result they asked for), and call windows tidy to minimize again the apps that were minimized or in the tray before you started. Never close windows the user already had open.
 - The "DeepSeek Harness.exe" window is your own chat interface. While you control the computer it floats as a card that only the user sees: your screenshots show what is underneath it and your clicks and scrolls pass through it, so simply ignore it. Never type into DeepSeek Harness; keys go to the window you were working in.

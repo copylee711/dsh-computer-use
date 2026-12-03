@@ -25,11 +25,16 @@ import { demoMessage, sketchContent } from './collab.js'
 import { SkillStore } from './skills.js'
 import { resolveConfig } from './settings.js'
 import { isOperating, lowestEffort, retryMalformed } from './effort.js'
-import { DIAGNOSTICS_ROUTE, PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, UPDATE_ROUTE, WINDOWS_ROUTE, diagnosticsRoute, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute, updateRoute, windowsRoute } from './routes.js'
+import { DIAGNOSTICS_ROUTE, PREVIEW_ROUTE, SCREENSHOTS_CLEAN_ROUTE, SCREENSHOTS_ROUTE, SESSION_ROUTE, STATUS_ROUTE, SKILLS_ROUTE, UPDATE_ROUTE, WINDOWS_ROUTE, EXTENSION_ROUTE, extensionRoute, diagnosticsRoute, sessionRoute, skillsRoute, previewRoute, screenshotsCleanRoute, screenshotsRoute, statusRoute, updateRoute, windowsRoute } from './routes.js'
 import { ScreenshotCache } from './screenshots.js'
 import { offloadOldScreenshots, type RetentionSession } from './retention.js'
 import { SessionGate, parentSessionChain, type AgentLineageLike, type AgentRegistryLike } from './sessions.js'
 import { createTools } from './tools.js'
+import { AgentBrowser } from './browser/agent-browser.js'
+import { BrowserLanes } from './browser/lane.js'
+import { ExtensionBridge, refreshExtensionInstall } from './browser/extension-bridge.js'
+import { DesktopRouter } from './hidden-desktop.js'
+import { isHostWindow as isHostWin } from './access.js'
 
 function readPluginVersion(): string {
   for (const rel of ['../package.json', '../../package.json']) {
@@ -111,6 +116,8 @@ export interface Config {
   windowChangeGuard?: boolean
   handOff?: boolean
   workMode?: WorkMode
+  browserLane?: 'auto' | 'agent' | 'extension' | 'off'
+  agentBrowser?: 'auto' | 'chrome' | 'edge'
   cdpEnabled?: boolean
   cdpPort?: number
 }
@@ -263,6 +270,23 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '工作模式：AI 操作电脑时对你的打扰程度' },
     'en-US': { $description: 'Work mode: how much the agent may use your foreground, mouse and keyboard' },
   }),
+  browserLane: z.union([
+    z.const('auto').i18n({ 'zh-CN': { $description: '自动：连上浏览器扩展时用你的浏览器，否则用 AI 自己的浏览器' }, 'en-US': { $description: 'Auto: your browser when the extension is connected, else the agent browser' } }),
+    z.const('agent').i18n({ 'zh-CN': { $description: 'AI 自己的浏览器（独立资料，屏幕外运行）' }, 'en-US': { $description: 'The agent browser (own profile, off screen)' } }),
+    z.const('extension').i18n({ 'zh-CN': { $description: '你的浏览器（需安装扩展，后台标签页，带你的登录状态）' }, 'en-US': { $description: 'Your browser (extension; background tabs with your logins)' } }),
+    z.const('off').i18n({ 'zh-CN': { $description: '关闭后台浏览器' }, 'en-US': { $description: 'Off' } }),
+  ]).default('auto').volatile().i18n({
+    'zh-CN': { $description: '后台网页：AI 在后台标签页里浏览网页，不占用你的屏幕、鼠标和键盘' },
+    'en-US': { $description: 'Background web pages: the agent browses in background tabs without your screen, mouse or keyboard' },
+  }),
+  agentBrowser: z.union([
+    z.const('auto').i18n({ 'zh-CN': { $description: '自动（优先 Chrome，其次 Edge）' }, 'en-US': { $description: 'Auto (Chrome, else Edge)' } }),
+    z.const('chrome').i18n({ 'zh-CN': { $description: 'Chrome' }, 'en-US': { $description: 'Chrome' } }),
+    z.const('edge').i18n({ 'zh-CN': { $description: 'Edge' }, 'en-US': { $description: 'Edge' } }),
+  ]).default('auto').volatile().i18n({
+    'zh-CN': { $description: 'AI 自己的浏览器用哪个内核' },
+    'en-US': { $description: 'Which browser the agent browser runs' },
+  }),
   handOff: z.boolean().default(true).volatile().i18n({
     'zh-CN': { $description: '允许 AI 暂停等你在屏幕上操作：圈出密码框等你输入、标出候选项等你点选，你点 ▶ 继续后它再接着做。用远程控制、不在电脑前时关闭：AI 只圈出位置提示，改在对话里问你' },
     'en-US': { $description: 'Let the agent pause and wait for you to act on screen (circle a password field for you to fill, mark options for you to pick) until you press continue. Turn off when you drive DSH remotely and cannot click on this screen: the agent then only points and asks in chat' },
@@ -318,10 +342,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   const access = new AccessControl()
   const iconPath = helperAssetPath('deepseek-white.png')
   const overlay = new OverlayController(helper, settings, log, iconPath)
-  const computer = new Computer(helper, access, overlay, settings)
+  // Windows of programs started on the background desktop are reached through it (background mode).
+  const desktop = new DesktopRouter(helper)
+  const computer = new Computer(desktop, access, overlay, settings)
   overlay.onRelease = () => computer.releaseHeld()
   ctx.effect(() => () => {
-    void overlay.end().finally(() => helper.dispose())
+    void desktop.closeAll().finally(() => overlay.end()).finally(() => helper.dispose())
   }, 'computer-use: helper')
 
   // Vision support per provider/model route, resolved once.
@@ -369,11 +395,48 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (typeof reg.list === 'function') return reg.list().some(t => t.name === 'office_open' || t.name === 'office_edit')
     return false
   }
+  const agentBrowser = new AgentBrowser(() => settings().agentBrowser, log)
+  ctx.effect(() => () => { void agentBrowser.stop() }, 'computer-use: agent browser')
+  const extensionBridge = new ExtensionBridge(log)
+  ctx.effect(() => {
+    if (settings().browserLane !== 'off') {
+      extensionBridge.start()
+      void refreshExtensionInstall().catch(error => log(`browser extension refresh: ${error instanceof Error ? error.message : String(error)}`))
+    }
+    return () => extensionBridge.dispose()
+  }, 'computer-use: browser extension bridge')
+  const browser = new BrowserLanes({
+    settings: () => settings(),
+    agent: agentBrowser,
+    extension: extensionBridge,
+    log,
+    // The agent browser's window may take the foreground when it starts: give it back.
+    async keepForeground(work, browserPid) {
+      const before = await computer.foreground().catch(() => undefined)
+      const result = await work()
+      const pid = browserPid()
+      for (let i = 0; i < 10 && before && pid; i++) {
+        const now = await computer.foreground().catch(() => undefined)
+        if (now && now.hwnd !== before.hwnd && (now.pid === pid || now.exe.toLowerCase() === 'chrome.exe' || now.exe.toLowerCase() === 'msedge.exe')) {
+          await computer.focus(before).catch(() => undefined)
+          break
+        }
+        await new Promise(resolve => setTimeout(resolve, 150))
+      }
+      return result
+    },
+    async focusPid(pid) {
+      const win = (await computer.windows().catch(() => [])).find(w => w.pid === pid && !isHostWin(w) && w.width > 200)
+      if (win) await computer.focus(win).catch(() => undefined)
+    },
+  })
+  extensionBridge.onConnect(() => { void browser.wire('extension').catch(() => undefined) })
   const tools = createTools({
     computer,
     skills,
     macros,
     hasOfficePlugin,
+    browser,
     async saveImage(shot, fileName) {
       const ref = await attachments().saveImage({ data: shot.data, mediaType: 'image/jpeg', name: fileName })
       screenshots.record(String(ref.attachmentId))
@@ -690,6 +753,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     route(DIAGNOSTICS_ROUTE, diagnosticsRoute(helper, settings, diagnostics, PLUGIN_VERSION, () => computer.timingSummary()))
     route(UPDATE_ROUTE, updateRoute(PLUGIN_VERSION))
     route(WINDOWS_ROUTE, windowsRoute(helper))
+    route(EXTENSION_ROUTE, extensionRoute(extensionBridge, () => settings().agentBrowser))
   })
 
   // Optional `/cu` slash command for toggling computer use in the current session via keyboard / CLI.
@@ -800,7 +864,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           return ''
         }
         const sessionId = agent ? (agent as { session?: { id?: string } }).session?.id : undefined
-        return promptText(s.accessMode, { hasOfficePlugin: hasOfficePlugin(), handOff: s.handOff !== false, interactive: sessionId !== undefined && interactiveSessions.has(sessionId), workMode: s.workMode })
+        return promptText(s.accessMode, { hasOfficePlugin: hasOfficePlugin(), handOff: s.handOff !== false, interactive: sessionId !== undefined && interactiveSessions.has(sessionId), workMode: s.workMode, browser: s.browserLane !== 'off' })
       },
     }), 'computer-use: prompt')
   })

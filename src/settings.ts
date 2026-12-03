@@ -51,6 +51,8 @@ export const DEFAULTS: Settings = {
   windowChangeGuard: true,
   handOff: true,
   workMode: 'efficient',
+  browserLane: 'auto',
+  agentBrowser: 'auto',
   cdpEnabled: false,
   cdpPort: 0,
 }
@@ -104,6 +106,8 @@ export function resolveConfig(raw: unknown): Settings {
     protectPasswords: bool('protectPasswords'),
     windowChangeGuard: bool('windowChangeGuard'),
     handOff: bool('handOff'),
+    browserLane: out.browserLane === 'auto' || out.browserLane === 'agent' || out.browserLane === 'extension' || out.browserLane === 'off' ? out.browserLane : DEFAULTS.browserLane,
+    agentBrowser: out.agentBrowser === 'auto' || out.agentBrowser === 'chrome' || out.agentBrowser === 'edge' ? out.agentBrowser : DEFAULTS.agentBrowser,
     workMode: out.workMode === 'collab' || out.workMode === 'efficient' || out.workMode === 'quiet' || out.workMode === 'background' ? out.workMode : DEFAULTS.workMode,
     cdpEnabled,
     cdpPort,

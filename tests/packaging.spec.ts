@@ -17,6 +17,8 @@ describe('packaging', () => {
     expect(pkg.files).toContain('helper/host.ps1')
     expect(pkg.files).toContain('lib/native-worker.js')
     expect(pkg.files).toContain('helper/deepseek-white.png')
+    expect(pkg.files).toContain('extension/**/*')
+    expect(pkg.files).toContain('host/browser-host.mjs')
     expect(existsSync(helperSourcePath())).toBe(true)
     const files = helperSourceFiles()
     expect(files.length).toBeGreaterThanOrEqual(7)

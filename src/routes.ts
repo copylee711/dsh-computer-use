@@ -13,6 +13,8 @@ import type { ScreenshotCache } from './screenshots.js'
 import type { SessionGate, SessionToggleStatus } from './sessions.js'
 import type { SkillStore } from './skills.js'
 import { checkForUpdate } from './update-check.js'
+import { findBrowser, type AgentBrowserKind } from './browser/agent-browser.js'
+import { extensionStatus, installExtension, openExtensionPages, uninstallExtension, type ExtensionBridge } from './browser/extension-bridge.js'
 
 export const STATUS_ROUTE = '/api/dsh-computer-use/status'
 export const PREVIEW_ROUTE = '/api/dsh-computer-use/preview'
@@ -23,6 +25,7 @@ export const SESSION_ROUTE = '/api/dsh-computer-use/session'
 export const DIAGNOSTICS_ROUTE = '/api/dsh-computer-use/diagnostics'
 export const UPDATE_ROUTE = '/api/dsh-computer-use/update'
 export const WINDOWS_ROUTE = '/api/dsh-computer-use/windows'
+export const EXTENSION_ROUTE = '/api/dsh-computer-use/browser-extension'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
@@ -265,5 +268,29 @@ export function windowsRoute(helper: HelperLike): Handler {
     } catch (error) {
       json(res, 200, { ok: false, windows: [], error: error instanceof Error ? error.message : String(error) })
     }
+  }
+}
+
+/** The browser extension: GET reports install and connection; POST { op: 'install' | 'open' | 'uninstall' }. */
+export function extensionRoute(bridge: ExtensionBridge, browserKind: () => AgentBrowserKind): Handler {
+  return async (req, res) => {
+    if (req.method === 'POST') {
+      const input = await body(req)
+      const browser = findBrowser(input.browser === 'edge' ? 'edge' : input.browser === 'chrome' ? 'chrome' : browserKind())
+      try {
+        if (input.op === 'install') { await installExtension(); bridge.start(); openExtensionPages(browser?.path) }
+        else if (input.op === 'open') openExtensionPages(browser?.path)
+        else if (input.op === 'uninstall') await uninstallExtension()
+        else { json(res, 400, { ok: false, error: 'unknown op' }); return }
+      } catch (error) {
+        json(res, 200, { ok: false, error: error instanceof Error ? error.message : String(error), ...await extensionStatus(bridge) })
+        return
+      }
+    }
+    json(res, 200, {
+      ok: true,
+      ...await extensionStatus(bridge),
+      browsers: { chrome: Boolean(findBrowser('chrome')?.kind === 'chrome'), edge: Boolean(findBrowser('edge')?.kind === 'edge') },
+    })
   }
 }

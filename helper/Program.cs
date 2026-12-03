@@ -232,6 +232,9 @@ namespace DshComputerUse
                 case "ui_point_click": return Uia.ClickAtPoint(r);
                 case "act_bg": return Background.Act(r);
                 case "occluded": return Background.Occluded(new IntPtr(Convert.ToInt64(r["hwnd"])));
+                case "desktop_launch": return HiddenDesktop.Launch(r);
+                case "desktop_call": return HiddenDesktop.Call(r);
+                case "desktop_close": return HiddenDesktop.Close(r);
                 case "restore_quiet": return Background.Restore(new IntPtr(Convert.ToInt64(r["hwnd"])));
                 case "overlay_show": Overlay.ExcludeFromCapture = Args.Bool(r, "excludeFromCapture", true); Overlay.Show(r); return null;
                 case "overlay_pause": Overlay.SetPaused(Args.Bool(r, "paused", false)); return null;

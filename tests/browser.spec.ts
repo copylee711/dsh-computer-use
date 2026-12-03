@@ -1,0 +1,239 @@
+import { createHmac, randomBytes } from 'node:crypto'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { connect, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { MessageConnection } from '../src/browser/connection.js'
+import { ExtensionBridge, pipeName } from '../src/browser/extension-bridge.js'
+import { BrowserLanes, checkUrl, describeSnapshot, formatItems, type Tab } from '../src/browser/lane.js'
+import { parsePageKeys, type PageSnapshot } from '../src/browser/page.js'
+import { DesktopRouter } from '../src/hidden-desktop.js'
+import type { HelperEvent, HelperLike } from '../src/helper-client.js'
+import { promptText } from '../src/prompt.js'
+
+describe('page keys', () => {
+  it('parses named keys, characters and modifiers', () => {
+    const [enter, selectAll, shiftTab] = parsePageKeys('Enter ctrl+a shift+Tab')
+    expect(enter!.def.key).toBe('Enter')
+    expect(selectAll!.def.code).toBe('KeyA')
+    expect(selectAll!.modifiers).toBe(2)
+    expect(shiftTab!.modifiers).toBe(8)
+  })
+  it('rejects unknown keys and empty input', () => {
+    expect(() => parsePageKeys('ctrl+bogus')).toThrow(/Unknown key/)
+    expect(() => parsePageKeys('  ')).toThrow()
+  })
+})
+
+describe('checkUrl', () => {
+  it('adds https and keeps web and file addresses', () => {
+    expect(checkUrl('example.com')).toBe('https://example.com/')
+    expect(checkUrl('file:///C:/x.html')).toBe('file:///C:/x.html')
+    expect(checkUrl('about:blank')).toBe('about:blank')
+  })
+  it('refuses other schemes and the harness itself', () => {
+    expect(() => checkUrl('javascript:alert(1)')).toThrow(/Only http/)
+    expect(() => checkUrl('chrome://settings')).toThrow(/Only http/)
+    expect(() => checkUrl('http://127.0.0.1:5555/chat', 'http://127.0.0.1:5555/')).toThrow(/DeepSeek Harness/)
+  })
+})
+
+describe('snapshot text', () => {
+  const snap: PageSnapshot = {
+    url: 'https://example.com/', title: 'Example', vw: 1200, vh: 800, scrollY: 0, scrollH: 2000, truncated: false,
+    items: [
+      { id: 1, role: 'button', name: 'Go', x: 0, y: 0, w: 10, h: 10 },
+      { id: 2, role: 'textbox', name: 'Pass', x: 0, y: 0, w: 10, h: 10, value: '', password: true },
+      { id: 3, role: 'checkbox', name: 'Agree', x: 0, y: 0, w: 10, h: 10, checked: false, disabled: true },
+    ],
+  } as PageSnapshot
+  it('numbers controls with their state', () => {
+    expect(formatItems(snap)).toEqual(['[1] button "Go"', '[2] textbox "Pass" value="" password', '[3] checkbox "Agree" unchecked disabled'])
+  })
+  it('heads the list with the tab, lane and scroll position', () => {
+    const tab = { key: 't1', lane: 'extension' } as Tab
+    expect(describeSnapshot(tab, snap)).toMatch(/^Tab t1 \(your browser\): "Example" — https:\/\/example.com\/ \(viewport 1200x800, scrolled 0\/1200\)/)
+  })
+})
+
+class FakeConnection extends MessageConnection {
+  readonly sent: Array<Record<string, unknown>> = []
+  protected write(message: Record<string, unknown>): void {
+    this.sent.push(message)
+    queueMicrotask(() => this.receive({ id: message.id, result: {} }))
+  }
+  emit(method: string, params: Record<string, unknown>): void { this.receive({ method, params }) }
+  close(): void { this.closedByPeer() }
+}
+
+function lanes(conn: FakeConnection | undefined, browserLane: 'auto' | 'agent' | 'extension' | 'off' = 'auto'): BrowserLanes {
+  return new BrowserLanes({
+    settings: () => ({ browserLane, maxLongEdge: 1280, jpegQuality: 75, protectPasswords: true }),
+    agent: {} as never,
+    extension: { connection: conn, product: 'Chrome/140' },
+  })
+}
+
+describe('browser lanes', () => {
+  it('picks the extension in auto mode only while it is connected', () => {
+    const conn = new FakeConnection()
+    expect(lanes(conn).pick()).toBe('extension')
+    expect(lanes(undefined).pick()).toBe('agent')
+    expect(() => lanes(undefined, 'extension').pick()).toThrow(/extension is not connected/)
+    expect(() => lanes(conn, 'off').pick()).toThrow(/turned off/)
+    conn.close()
+    expect(lanes(conn).pick()).toBe('agent')
+  })
+
+  it('lets one session take a tab the user shared, and gives it back when that session lets go', async () => {
+    const conn = new FakeConnection()
+    const l = lanes(conn)
+    await l.wire('extension')
+    expect(conn.sent[0]!.method).toBe('Target.setDiscoverTargets')
+    conn.emit('DSH.tabShared', { targetInfo: { targetId: 'tab-7', url: 'https://example.com/', title: 'Shared' } })
+    expect(l.list('s1').map(tab => tab.title)).toEqual(['Shared'])
+    const tab = l.get('s1', undefined)
+    expect(tab.session).toBe('s1')
+    expect(l.list('s2')).toEqual([])
+    expect(() => l.get('s2', tab.key)).toThrow(/No tab/)
+    l.forget('s1')
+    expect(l.list('s2').map(t => t.key)).toEqual([tab.key])
+  })
+
+  it('drops a destroyed tab and the tabs of a closed connection', async () => {
+    const conn = new FakeConnection()
+    const l = lanes(conn)
+    await l.wire('extension')
+    conn.emit('DSH.tabShared', { targetInfo: { targetId: 'tab-1', url: 'https://a/', title: 'A' } })
+    conn.emit('DSH.tabShared', { targetInfo: { targetId: 'tab-2', url: 'https://b/', title: 'B' } })
+    conn.emit('Target.targetDestroyed', { targetId: 'tab-1' })
+    expect(l.list('s').map(t => t.title)).toEqual(['B'])
+    conn.close()
+    expect(l.list('s')).toEqual([])
+  })
+})
+
+describe.skipIf(process.platform !== 'win32')('extension bridge', () => {
+  let bridge: ExtensionBridge
+  const secret = randomBytes(32)
+  const saved = process.env.LOCALAPPDATA
+  beforeAll(() => {
+    const dir = mkdtempSync(join(tmpdir(), 'dshcu-bridge-'))
+    process.env.LOCALAPPDATA = dir
+    mkdirSync(join(dir, 'dsh-computer-use', 'browser-host'), { recursive: true })
+    writeFileSync(join(dir, 'dsh-computer-use', 'browser-host', 'secret.key'), secret.toString('hex'))
+    bridge = new ExtensionBridge()
+    bridge.start()
+  })
+  afterAll(() => {
+    bridge.dispose()
+    process.env.LOCALAPPDATA = saved
+  })
+
+  const mac = (key: Buffer, nonce: string): string => createHmac('sha256', key).update(nonce).digest('hex')
+  function lines(socket: Socket): () => Promise<Record<string, unknown>> {
+    let buffer = ''
+    const queue: Array<Record<string, unknown>> = []
+    const waiting: Array<(m: Record<string, unknown>) => void> = []
+    socket.setEncoding('utf8')
+    socket.on('data', (chunk: string) => {
+      buffer += chunk
+      for (let at = buffer.indexOf('\n'); at >= 0; at = buffer.indexOf('\n')) {
+        const message = JSON.parse(buffer.slice(0, at)) as Record<string, unknown>
+        buffer = buffer.slice(at + 1)
+        const next = waiting.shift()
+        if (next) next(message); else queue.push(message)
+      }
+    })
+    return () => queue.length ? Promise.resolve(queue.shift()!) : new Promise(resolve => waiting.push(resolve))
+  }
+  const open = (): Promise<Socket> => new Promise((resolve, reject) => {
+    const socket = connect(pipeName())
+    socket.once('connect', () => resolve(socket))
+    socket.once('error', reject)
+  })
+
+  it('refuses a host that does not hold the secret', async () => {
+    const socket = await open()
+    const next = lines(socket)
+    const challenge = await next()
+    const closed = new Promise(resolve => socket.once('close', resolve))
+    socket.write(`${JSON.stringify({ type: 'hello', mac: mac(randomBytes(32), String(challenge.nonce)), nonce: 'n' })}\n`)
+    await closed
+    expect(bridge.connection).toBeUndefined()
+  })
+
+  it('proves itself to the host, then relays protocol messages both ways', async () => {
+    const socket = await open()
+    const next = lines(socket)
+    const challenge = await next()
+    expect(challenge.type).toBe('challenge')
+    const nonce = randomBytes(8).toString('hex')
+    socket.write(`${JSON.stringify({ type: 'hello', mac: mac(secret, String(challenge.nonce)), nonce })}\n`)
+    const welcome = await next()
+    expect(welcome).toEqual({ type: 'welcome', mac: mac(secret, nonce) })
+    const connected = new Promise<void>(resolve => bridge.onConnect(resolve))
+    socket.write(`${JSON.stringify({ type: 'extension-hello', product: 'Edge/158', version: '1.0.0' })}\n`)
+    await connected
+    expect(bridge.product).toBe('Edge/158')
+    const reply = bridge.connection!.send('Browser.getVersion')
+    const request = await next()
+    expect(request.method).toBe('Browser.getVersion')
+    socket.write(`${JSON.stringify({ id: request.id, result: { product: 'Edge/158' } })}\n`)
+    await expect(reply).resolves.toEqual({ product: 'Edge/158' })
+    socket.destroy()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(bridge.connection).toBeUndefined()
+  })
+})
+
+class FakeHelper implements HelperLike {
+  readonly calls: Array<{ cmd: string; args: Record<string, unknown> }> = []
+  async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+    this.calls.push({ cmd, args })
+    if (cmd === 'desktop_launch') return { pid: 9, window: { hwnd: 500, pid: 9, exe: 'charmap.exe', title: 'Map' } } as T
+    if (cmd === 'windows') return [{ hwnd: 100, pid: 1, exe: 'user.exe', title: 'Mine' }] as T
+    if (cmd === 'desktop_call') {
+      const request = args.request as { cmd: string }
+      if (request.cmd === 'windows') return [{ hwnd: 500, pid: 9, exe: 'charmap.exe', title: 'Map' }] as T
+      return { routed: request.cmd } as T
+    }
+    return { direct: cmd } as T
+  }
+  onEvent(_listener: (event: HelperEvent) => void): () => void { return () => {} }
+  dispose(): void {}
+}
+
+describe('background desktop router', () => {
+  it('leaves everything alone until a program is started there', async () => {
+    const inner = new FakeHelper()
+    const router = new DesktopRouter(inner)
+    expect(await router.call('windows')).toHaveLength(1)
+    expect(await router.closeAll()).toBe(0)
+    expect(inner.calls.map(c => c.cmd)).toEqual(['windows'])
+  })
+
+  it('lists hidden windows and sends commands aimed at them to that desktop', async () => {
+    const inner = new FakeHelper()
+    const router = new DesktopRouter(inner)
+    const started = await router.call<{ window: { hidden: boolean } }>('desktop_launch', { path: 'C:/x.exe' })
+    expect(started.window.hidden).toBe(true)
+    const rows = await router.call<Array<{ hwnd: number; hidden?: boolean }>>('windows')
+    expect(rows.map(r => [r.hwnd, r.hidden === true])).toEqual([[100, false], [500, true]])
+    expect(await router.call('ui', { hwnd: 500 })).toEqual({ routed: 'ui' })
+    expect(await router.call('screenshot', { printHwnd: 500 })).toEqual({ routed: 'screenshot' })
+    expect(await router.call('ui', { hwnd: 100 })).toEqual({ direct: 'ui' })
+    expect(await router.call('occluded', { hwnd: 500 })).toEqual({ occluded: false })
+    await expect(router.call('focus', { hwnd: 500 })).rejects.toThrow(/background desktop/)
+  })
+})
+
+describe('prompt', () => {
+  it('points web work at the browser tool and explains the background desktop', () => {
+    expect(promptText('allow-all', { browser: true })).toContain('prefer the browser tool')
+    expect(promptText('allow-all')).not.toContain('prefer the browser tool')
+    expect(promptText('allow-all', { workMode: 'background' })).toContain('hidden background desktop')
+    expect(promptText('allow-all', { workMode: 'quiet' })).not.toContain('hidden background desktop')
+  })
+})

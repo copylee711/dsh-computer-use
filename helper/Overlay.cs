@@ -432,7 +432,21 @@ namespace DshComputerUse
         static int petShadow;
         static Rectangle petBody;
         static byte petAlpha = 230;
-        static bool petDragged, petExpanded, petFinished;
+        static bool petDragged, petDragging, dragSwallowClick, petExpanded, petFinished;
+        static Point dragFrom;
+        static Rectangle dragBody;
+
+        /** A drag ended: keep the card where it was drawn (inside the work area). */
+        static void EndPetDrag()
+        {
+            petDragging = false;
+            if (pet != null && pet.Capture) pet.Capture = false;
+            if (!petDragged) return;
+            petDragged = false;
+            dragSwallowClick = true; // the release that ends a drag is not a click
+            if (BarStyle()) barPos = petBody.Location;
+            else petAnchor = new Point(petBody.Right, petBody.Bottom);
+        }
         static DateTime finishedAt;
         static int finishHoldMs = 4000;
         // The instruction box under the card (a real, focusable window over the card's field).
@@ -524,6 +538,8 @@ namespace DshComputerUse
                 if (status.Length > 0) petSteps.Add(status);
                 pillAtBottom = false;
                 paused = false;
+                // A new run starts where the card belongs (the bar: top center); a drag lasts one run.
+                barPos = Point.Empty; petAnchor = Point.Empty;
                 foreach (var g in glows) g.Close();
                 glows.Clear();
                 if (Args.Bool(r, "glow", true))
@@ -544,6 +560,18 @@ namespace DshComputerUse
                         pet = new LayeredForm(false);
                         pet.MouseMove += delegate (object s, MouseEventArgs e)
                         {
+                            if (petDragging)
+                            {
+                                Point cp = pet.PointToScreen(e.Location);
+                                int dx = cp.X - dragFrom.X, dy = cp.Y - dragFrom.Y;
+                                if (!petDragged && Math.Abs(dx) + Math.Abs(dy) < 4) return;
+                                petDragged = true;
+                                // Move by re-rendering at the new place: one UpdateLayeredWindow per move, never two writers.
+                                if (BarStyle()) barPos = new Point(dragBody.X + dx, dragBody.Y + dy);
+                                else petAnchor = new Point(dragBody.Right + dx, dragBody.Bottom + dy);
+                                RenderPill();
+                                return;
+                            }
                             string hit = "";
                             foreach (var b in buttons) if (b.Key.Contains(e.Location)) { hit = b.Value; break; }
                             pet.Cursor = hit.Length > 0 ? Cursors.Hand : Cursors.SizeAll;
@@ -568,6 +596,7 @@ namespace DshComputerUse
                         pet.MouseDown += delegate (object s, MouseEventArgs e)
                         {
                             if (e.Button != MouseButtons.Left) return;
+                            dragSwallowClick = false;
                             foreach (var b in buttons)
                             {
                                 if (b.Key.Contains(e.Location))
@@ -577,23 +606,23 @@ namespace DshComputerUse
                                     return;
                                 }
                             }
-                            // Drag the card anywhere; it keeps that place until the next run.
-                            Native.ReleaseCapture();
-                            Native.SendMessage(pet.Handle, 0xA1, new IntPtr(2), IntPtr.Zero); // WM_NCLBUTTONDOWN, HTCAPTION
-                            Native.RECT rc;
-                            if (pet != null && Native.GetWindowRect(pet.Handle, out rc))
-                            {
-                                petAnchor = new Point(rc.Right - petShadow, rc.Bottom - petShadow);
-                                barPos = new Point(rc.Left + petShadow, rc.Top + petShadow);
-                            }
-                            petDragged = true;
-                            RenderPill();
+                            // Drag the card anywhere; it keeps that place until the next run. The drag is
+                            // ours (mouse capture), not the system's modal move loop: in that loop the
+                            // animation timer kept redrawing the card at its old place, so it flickered.
+                            dragFrom = pet.PointToScreen(e.Location);
+                            dragBody = petBody;
+                            petDragging = true;
+                            petDragged = false;
+                            dragSwallowClick = false;
+                            pet.Capture = true;
                         };
+                        pet.MouseCaptureChanged += delegate { if (petDragging && !pet.Capture) EndPetDrag(); };
                         pet.MouseUp += delegate (object s, MouseEventArgs e)
                         {
                             bool hadPressed = pressedBtn.Length > 0;
                             pressedBtn = "";
-                            if (petDragged) { petDragged = false; return; }
+                            if (petDragging) EndPetDrag();
+                            if (dragSwallowClick) { dragSwallowClick = false; return; }
                             foreach (var b in buttons)
                                 if (b.Key.Contains(e.Location)) { Press(b.Value); return; }
                             if (hadPressed) RenderPill();
@@ -2392,11 +2421,15 @@ namespace DshComputerUse
                             }
                         }
                         DrawSoftShadow(g, new RectangleF(mx, my, menuW, menuH), 14f * s, 14f * s * ease, 36f * s, 0.32 * ease);
-                        var cm = new ColorMatrix(); cm.Matrix33 = ease;
-                        using (var ia = new ImageAttributes())
+                        if (ease >= 0.999f) g.DrawImageUnscaled(mb, (int)mx, (int)my); // open: the plain (fast) copy
+                        else
                         {
-                            ia.SetColorMatrix(cm);
-                            g.DrawImage(mb, new Rectangle((int)mx, (int)my, mw, mh), 0, 0, mw, mh, GraphicsUnit.Pixel, ia);
+                            var cm = new ColorMatrix(); cm.Matrix33 = ease;
+                            using (var ia = new ImageAttributes())
+                            {
+                                ia.SetColorMatrix(cm);
+                                g.DrawImage(mb, new Rectangle((int)mx, (int)my, mw, mh), 0, 0, mw, mh, GraphicsUnit.Pixel, ia);
+                            }
                         }
                     }
                 }
@@ -2439,9 +2472,57 @@ namespace DshComputerUse
         }
 
         /** CSS-like box shadow: offset `dy`, blur `blur`, peak opacity `opacity`. */
+        /** The last few shadows drawn, as bitmaps: the bar redraws many times a second with the same shape. */
+        static readonly Dictionary<string, Bitmap> shadowCache = new Dictionary<string, Bitmap>();
+
         static void DrawSoftShadow(Graphics g, RectangleF r, float radius, float dy, float blur, double opacity)
         {
             if (opacity <= 0.01) return;
+            int pad = (int)Math.Ceiling(blur * 0.5f + Math.Abs(dy)) + 2;
+            int ox = (int)Math.Floor(r.X) - pad, oy = (int)Math.Floor(r.Y) - pad;
+            string key = string.Join("|", new[] { (r.X - ox).ToString("F2"), (r.Y - oy).ToString("F2"), r.Width.ToString("F2"), r.Height.ToString("F2"), radius.ToString("F2"), dy.ToString("F2"), blur.ToString("F2"), opacity.ToString("F3") });
+            Bitmap cached;
+            if (!shadowCache.TryGetValue(key, out cached))
+            {
+                if (shadowCache.Count > 24) { foreach (var b in shadowCache.Values) b.Dispose(); shadowCache.Clear(); }
+                cached = new Bitmap((int)Math.Ceiling(r.Width) + 2 * pad + 2, (int)Math.Ceiling(r.Height) + 2 * pad + 2, PixelFormat.Format32bppPArgb);
+                using (var sg = Graphics.FromImage(cached))
+                {
+                    sg.SmoothingMode = SmoothingMode.AntiAlias;
+                    PaintSoftShadow(sg, new RectangleF(r.X - ox, r.Y - oy, r.Width, r.Height), radius, dy, blur, opacity);
+                }
+                shadowCache[key] = cached;
+            }
+            g.DrawImageUnscaled(cached, ox, oy);
+        }
+
+        /** The card's layered shadow, drawn once per size and kept like the bar's. */
+        static void DrawCardShadow(Graphics g, RectangleF body, float radius, int shadow, float s)
+        {
+            string key = "card|" + body.Width.ToString("F2") + "|" + body.Height.ToString("F2") + "|" + radius.ToString("F2") + "|" + shadow + "|" + s.ToString("F2");
+            Bitmap cached;
+            if (!shadowCache.TryGetValue(key, out cached))
+            {
+                if (shadowCache.Count > 24) { foreach (var b in shadowCache.Values) b.Dispose(); shadowCache.Clear(); }
+                cached = new Bitmap((int)Math.Ceiling(body.Width) + 2 * shadow + 2, (int)Math.Ceiling(body.Height) + 2 * shadow + 2, PixelFormat.Format32bppPArgb);
+                using (var sg = Graphics.FromImage(cached))
+                {
+                    sg.SmoothingMode = SmoothingMode.AntiAlias;
+                    var local = new RectangleF(shadow, shadow, body.Width, body.Height);
+                    for (int i = shadow; i > 0; i--)
+                    {
+                        double f = 1.0 - (double)i / shadow;
+                        using (var path = Rounded(RectangleF.Inflate(local, i, i - 2 * s), radius + i))
+                        using (var brush = new SolidBrush(Color.FromArgb((int)(16 * f * f), 0, 0, 0))) sg.FillPath(brush, path);
+                    }
+                }
+                shadowCache[key] = cached;
+            }
+            g.DrawImageUnscaled(cached, (int)Math.Round(body.X) - shadow, (int)Math.Round(body.Y) - shadow);
+        }
+
+        static void PaintSoftShadow(Graphics g, RectangleF r, float radius, float dy, float blur, double opacity)
+        {
             int steps = Math.Max(6, (int)(blur / 2f));
             for (int i = steps; i >= 1; i--)
             {
@@ -2580,12 +2661,7 @@ namespace DshComputerUse
 
                 var body = new RectangleF(shadow, shadow, bodyW, bodyH);
                 float radius = (isCompact ? 15f : 18f) * s;
-                for (int i = shadow; i > 0; i--)
-                {
-                    double f = 1.0 - (double)i / shadow;
-                    using (var path = Rounded(RectangleF.Inflate(body, i, i - 2 * s), radius + i))
-                    using (var brush = new SolidBrush(Color.FromArgb((int)(16 * f * f), 0, 0, 0))) g.FillPath(brush, path);
-                }
+                DrawCardShadow(g, body, radius, shadow, s);
                 using (var path = Rounded(body, radius))
                 {
                     using (var brush = new SolidBrush(bg)) g.FillPath(brush, path);

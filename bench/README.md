@@ -68,6 +68,7 @@ node bench/work.mjs --only type
 ```powershell
 node bench/bg.mjs                      # background mode
 node bench/bg.mjs --mode quiet         # the same cases in quiet mode
+node bench/bg.mjs --hidden              # CU Lab on the hidden background desktop
 ```
 
 It opens the lab, then the user window in front of it, covering its lower right. With the work mode set to background, it clicks tabs, small links, a checkbox, radio buttons, buttons, a modal, list items and a covered button, types into a field, scrolls the list and waits. Double and right clicks have no background route, so they must refuse with `NEEDS_FOREGROUND`. For each case it reports:
@@ -76,6 +77,8 @@ It opens the lab, then the user window in front of it, covering its lower right.
 - `fg`: the foreground left the user window
 - `real`: the plugin sent real pointer, keyboard or focus input. The bench records the helper commands the plugin sends, so the user's own mouse doesn't count.
 - `flash`: Chromium brought its window forward on a background action (it does this whenever something in the page takes focus) and the helper gave the foreground back; how many ms it stayed in front. The helper watches for it with a foreground event hook, so this is usually one or two frames.
+
+`--hidden` starts CU Lab on the helper's hidden background desktop, as `open_application` does in background mode, instead of behind the user window. Nothing there can come to the user's front, so `flash` stays 0 and `fg` only counts the lab itself coming forward (the user may switch windows meanwhile). The page origin comes from the page's UI Automation Document, since no pointer can hover it.
 
 It takes about 30 seconds.
 

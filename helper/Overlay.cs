@@ -376,6 +376,7 @@ namespace DshComputerUse
         static Image icon, iconLight;
         static string iconPath = "", iconLightPath = "";
         static int idleMs = 1500;
+        static bool userPauses = true;
         static System.Windows.Forms.Timer timer;
         static DateTime shownAt;
         static int shownTick = int.MinValue / 2;
@@ -520,6 +521,7 @@ namespace DshComputerUse
                 label = Args.Str(r, "label", "");
                 status = Args.Str(r, "status", "");
                 idleMs = Args.Int(r, "idleMs", 1500);
+                userPauses = Args.Bool(r, "userPauses", true);
                 string path = Args.Str(r, "icon", "");
                 string light = Args.Str(r, "iconLight", "");
                 if (light != iconLightPath)
@@ -1648,7 +1650,8 @@ namespace DshComputerUse
             if (visible) RenderPill();
         }
 
-        static bool Typing() { return unchecked(Environment.TickCount - lastTyping) < idleMs; }
+        /** The user is at the keyboard or mouse, so the agent holds (never in quiet / background modes, where it works beside them). */
+        static bool Typing() { return userPauses && unchecked(Environment.TickCount - lastTyping) < idleMs; }
 
         static void Tick()
         {

@@ -1189,7 +1189,8 @@ export class Computer {
             Math.abs(window.x - snap.x) > 16 || Math.abs(window.y - snap.y) > 16
             || Math.abs(window.width - snap.width) > 16 || Math.abs(window.height - snap.height) > 16
           )
-          const userIntervened = this.overlay.userTypedSince?.(snap.at) === true || this.overlay.hasUserActions?.() === true
+          // In quiet / background modes the user's input goes to their own window, not this one.
+          const userIntervened = !this.isQuiet(session) && (this.overlay.userTypedSince?.(snap.at) === true || this.overlay.hasUserActions?.() === true)
           if (snap.hwnd !== window.hwnd || snap.title !== window.title || moved || expired || userIntervened) {
             this.lastMarks = undefined
             throw new Error(`STALE_MARKS: Set-of-Marks #${idx} is no longer valid because the window or screen state changed. Call ui_elements({ marks: true }) again to refresh marks.`)

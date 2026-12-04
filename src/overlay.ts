@@ -112,6 +112,8 @@ export interface OverlaySettings {
   petSize: PetCardSize
   cardOpacity: number
   userIdleMs: number
+  /** Quiet / background modes work beside the user, so their input does not hold the agent. */
+  workMode?: string | undefined
   /** false: never block waiting for the user on screen (they may be away or on remote control). */
   handOff?: boolean | undefined
 }
@@ -605,6 +607,8 @@ export class OverlayController {
         icon: this.iconPath,
         iconLight: this.iconPath.replace(/deepseek-white\.png$/, 'deepseek-black.png'),
         idleMs: settings.userIdleMs,
+        // Quiet / background modes work beside the user: their typing and clicks don't hold the agent.
+        userPauses: settings.workMode !== 'quiet' && settings.workMode !== 'background',
         glow: settings.overlay,
         pet,
         petSize: settings.petSize,

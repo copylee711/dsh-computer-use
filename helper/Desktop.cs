@@ -150,6 +150,10 @@ namespace DshComputerUse
             si.dwFlags = 1; // STARTF_USESHOWWINDOW
             si.wShowWindow = 1; // SW_SHOWNORMAL
             var cmd = new System.Text.StringBuilder("\"" + path + "\"" + (args.Length > 0 ? " " + args : ""));
+            // Windows already there: a Store app started through its alias runs under another pid, so a new window counts too.
+            var before = new HashSet<long>();
+            var existing = Windows();
+            if (existing != null) foreach (var item in existing) { var w = item as Dictionary<string, object>; if (w != null) before.Add(Convert.ToInt64(w["hwnd"])); }
             PROCESS_INFORMATION pi;
             if (!CreateProcess(path, cmd, IntPtr.Zero, IntPtr.Zero, false, CREATE_UNICODE_ENVIRONMENT, IntPtr.Zero, dir.Length > 0 ? dir : Path.GetDirectoryName(path), ref si, out pi))
                 throw new InvalidOperationException("Could not start " + Path.GetFileName(path) + " on the background desktop (error " + Marshal.GetLastWin32Error() + ").");
@@ -161,27 +165,36 @@ namespace DshComputerUse
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < waitMs)
             {
-                var win = MainWindow(pi.dwProcessId);
+                var win = MainWindow(pi.dwProcessId, before);
                 if (win != null) { d["window"] = win; break; }
                 Thread.Sleep(150);
             }
             return d;
         }
 
-        static Dictionary<string, object> MainWindow(int pid)
+        static List<object> Windows()
         {
             var job = new Dictionary<string, object>();
             job["cmd"] = "windows";
             var call = new Dictionary<string, object>();
             call["request"] = job;
-            var list = Call(call) as List<object>;
+            return Call(call) as List<object>;
+        }
+
+        /** The started program's window: one of its pid, else one that is new on this desktop. */
+        static Dictionary<string, object> MainWindow(int pid, HashSet<long> before)
+        {
+            var list = Windows();
             if (list == null) return null;
+            Dictionary<string, object> fresh = null;
             foreach (var item in list)
             {
                 var w = item as Dictionary<string, object>;
-                if (w != null && Convert.ToInt32(w["pid"]) == pid) return w;
+                if (w == null) continue;
+                if (Convert.ToInt32(w["pid"]) == pid) return w;
+                if (fresh == null && !before.Contains(Convert.ToInt64(w["hwnd"]))) fresh = w;
             }
-            return null;
+            return fresh;
         }
 
         /** Close what the agent started here (WM_CLOSE: the app may still ask to save, which the agent can answer). */

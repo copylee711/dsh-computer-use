@@ -2,6 +2,8 @@
  * Model-facing tools. Kept few and terse on purpose: every schema is sent with
  * every request, and the old plugin's ~20 verbose tools cost a lot of tokens.
  */
+import { readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { defineTool, type ToolCallView } from '@deepseek-ai/dsh-tools'
@@ -321,7 +323,8 @@ export function createTools(host: ToolHost): ToolDefinition[] {
             break
           }
           await sleep(60, undefined, { signal: call.signal })
-          if (computer.settings().pauseOnUserInput && (computer.overlay.userTypedSince(stepStart - 1) || computer.overlay.hasUserActions?.())) {
+          // Quiet / background modes work beside the user: their own typing and clicks don't stop the batch.
+          if (computer.settings().pauseOnUserInput && !computer.isQuiet(call.session) && (computer.overlay.userTypedSince(stepStart - 1) || computer.overlay.hasUserActions?.())) {
             const notes = await computer.drainUserActionNotes()
             const kind = notes ? 'intervened with mouse/keyboard' : 'typed on the keyboard'
             failure = `#${index + 1} done, but the user ${kind} meanwhile; remaining actions stopped.${notes} Re-check the screen before continuing.`
@@ -526,15 +529,33 @@ export function createTools(host: ToolHost): ToolDefinition[] {
 
   /**
    * What background mode can start on the hidden desktop: a desktop program
-   * (an .exe, or a shortcut to one), not a Store app or a URL, which Windows
-   * starts on the user's desktop.
+   * (an .exe, or a shortcut to one), or a Store app through its app execution
+   * alias (Notepad, Paint...: packaged desktop apps run on the desktop they are
+   * started on). Not a URL or an app without an alias (Calculator and other UWP
+   * apps), which Windows starts on the user's desktop.
    */
   async function backgroundTarget(name: string): Promise<{ path: string; label: string } | undefined> {
     if (/^[a-z]:[\\/].+\.(exe|lnk)$/i.test(name)) return { path: name, label: name.split(/[\\/]/).pop() ?? name }
     const apps = await computer.helper.call<Array<{ name: string; id: string }>>('apps', { query: name, limit: 5 }, 30_000).catch(() => [])
     const app = apps[0]
-    const m = app ? /^(exe|lnk):(.+)$/i.exec(app.id) : null
-    return app && m ? { path: m[2]!, label: app.name } : undefined
+    if (!app) return undefined
+    const m = /^(exe|lnk):(.+)$/i.exec(app.id)
+    if (m) return { path: m[2]!, label: app.name }
+    const alias = packageAlias(app.id, name)
+    return alias ? { path: alias, label: app.name } : undefined
+  }
+
+  /** The app execution alias of a Store app ("<PackageFamilyName>!App"), if its package has one. */
+  function packageAlias(appId: string, query: string): string | undefined {
+    const family = /^([\w.-]+_[a-z0-9]{13})!/i.exec(appId)?.[1]
+    const local = process.env.LOCALAPPDATA
+    if (!family || !local) return undefined
+    const dir = join(local, 'Microsoft', 'WindowsApps', family)
+    let exes: string[]
+    try { exes = readdirSync(dir).filter(f => /\.exe$/i.test(f)) } catch { return undefined }
+    const q = normalizeApp(query)
+    const best = exes.find(f => q !== '' && normalizeApp(f.replace(/\.exe$/i, '')) === q) ?? exes[0]
+    return best ? join(dir, best) : undefined
   }
 
   /** Skills already handed to a session, so each is attached once. */

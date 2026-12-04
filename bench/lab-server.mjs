@@ -90,20 +90,27 @@ export async function startLab() {
     lab.listeners.add(check)
   })
 
-  /** Open the lab in its own Chromium app window with a throwaway profile (never the user's browser profile). */
-  lab.open = async ({ x = 120, y = 30, width = 1180, height = 760, page = '' } = {}) => {
+  lab.browserExe = () => {
     const exe = [
       join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'),
       join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
       join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'Microsoft\\Edge\\Application\\msedge.exe'),
     ].find(existsSync)
     if (!exe) throw new Error('Chrome or Edge not found')
+    return exe
+  }
+  /** Command line for the lab's app window, on a fresh throwaway profile. */
+  lab.browserArgs = ({ x = 120, y = 30, width = 1180, height = 760, page = '' } = {}) => {
     lab.profile = mkdtempSync(join(tmpdir(), 'cu-lab-'))
-    lab.browser = spawn(exe, [
+    return [
       `--user-data-dir=${lab.profile}`, '--no-first-run', '--no-default-browser-check', '--disable-sync',
       '--disable-features=Translate', `--window-position=${x},${y}`, `--window-size=${width},${height}`,
       `--app=${lab.url}${page}`,
-    ], { stdio: 'ignore', windowsHide: false })
+    ]
+  }
+  /** Open the lab in its own Chromium app window with a throwaway profile (never the user's browser profile). */
+  lab.open = async (opts = {}) => {
+    lab.browser = spawn(lab.browserExe(), lab.browserArgs(opts), { stdio: 'ignore', windowsHide: false })
     const ok = await lab.waitFor(() => lab.windows.main?.rects, 20000)
     if (!ok) throw new Error('lab window did not report in')
     return lab.browser.pid

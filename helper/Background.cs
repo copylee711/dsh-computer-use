@@ -63,10 +63,64 @@ namespace DshComputerUse
             });
             worker.IsBackground = true;
             worker.SetApartmentState(ApartmentState.MTA);
-            worker.Start();
-            if (!worker.Join(Args.Int(r, "timeoutMs", 6000))) throw new Exception("UI Automation timed out on this window");
+            bool guard = action != "scroll" && before != IntPtr.Zero && before != hwnd && Native.GetAncestor(before, 2) != hwnd;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            int takenMs = -1, awayMs = 0;
+            long backAt = -1;
+            WinEventProc onForeground = null;
+            IntPtr hook = IntPtr.Zero;
+            if (guard)
+            {
+                // Chromium activates its own window when something inside it takes focus, and a
+                // background process can't stop that. Give the foreground back the moment it moves,
+                // usually before the next frame is drawn, so the user sees no flash.
+                onForeground = delegate (IntPtr h, uint ev, IntPtr w, int obj, int child, uint thread, uint time)
+                {
+                    if (w == IntPtr.Zero || w == before || Native.GetAncestor(w, 2) != hwnd) return; // GA_ROOT: the work window itself, not a dialog it opened
+                    long t0 = watch.ElapsedMilliseconds;
+                    if (takenMs < 0) takenMs = (int)t0;
+                    GiveBack(before);
+                    awayMs += (int)(watch.ElapsedMilliseconds - t0);
+                    backAt = watch.ElapsedMilliseconds;
+                };
+                hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, onForeground, 0, 0, 0 /* WINEVENT_OUTOFCONTEXT */);
+            }
+            try
+            {
+                worker.Start();
+                int timeout = Args.Int(r, "timeoutMs", 6000);
+                long doneAt = -1;
+                while (true)
+                {
+                    if (doneAt < 0 && !worker.IsAlive) doneAt = watch.ElapsedMilliseconds;
+                    // After the action: watch up to 300 ms for Chromium's late activation, or 40 ms past the last give-back.
+                    if (doneAt >= 0 && (hook == IntPtr.Zero || watch.ElapsedMilliseconds - doneAt >= 300 || (backAt >= 0 && watch.ElapsedMilliseconds - Math.Max(doneAt, backAt) >= 40))) break;
+                    if (doneAt < 0 && watch.ElapsedMilliseconds > timeout) throw new Exception("UI Automation timed out on this window");
+                    if (hook == IntPtr.Zero) { worker.Join(20); continue; }
+                    MsgWaitForMultipleObjects(0, null, false, 10, 0x04FF /* QS_ALLINPUT */);
+                    MSG msg;
+                    while (PeekMessage(out msg, IntPtr.Zero, 0, 0, 1 /* PM_REMOVE */)) { TranslateMessage(ref msg); DispatchMessage(ref msg); }
+                }
+            }
+            finally
+            {
+                if (hook != IntPtr.Zero) UnhookWinEvent(hook);
+                GC.KeepAlive(onForeground);
+            }
             if (error != null) throw error;
-            if (action != "scroll") GiveBackForeground(before, hwnd, result);
+            // Backstop in case the hook missed it.
+            if (guard)
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                if (fg != before && fg != IntPtr.Zero && Native.GetAncestor(fg, 2) == hwnd)
+                {
+                    long t0 = watch.ElapsedMilliseconds;
+                    if (takenMs < 0) takenMs = (int)t0;
+                    GiveBack(before);
+                    awayMs += (int)(watch.ElapsedMilliseconds - t0);
+                }
+            }
+            if (takenMs >= 0) { result["foregroundTakenMs"] = takenMs; result["foregroundAwayMs"] = awayMs; }
             return result;
         }
 
@@ -136,22 +190,31 @@ namespace DshComputerUse
          * window bring itself forward (Chromium does once the user's foreground lock
          * has lapsed). Put the user's window back at once, before they notice.
          */
-        static void GiveBackForeground(IntPtr before, IntPtr hwnd, Dictionary<string, object> result)
+        /** Put the user's window back in front: the quick attach-and-set first, the full Focus only if that didn't take. */
+        static void GiveBack(IntPtr before)
         {
-            if (before == IntPtr.Zero || before == hwnd || Native.GetAncestor(before, 2) == hwnd) return;
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            while (watch.ElapsedMilliseconds < 300)
+            try
             {
                 IntPtr fg = Native.GetForegroundWindow();
-                if (fg != before && fg != IntPtr.Zero && Native.GetAncestor(fg, 2) == hwnd) // GA_ROOT: the work window itself, not a dialog it opened
-                {
-                    try { Windows.Focus(before); } catch (Exception) { }
-                    result["foregroundTakenMs"] = (int)watch.ElapsedMilliseconds;
-                    return;
-                }
-                Thread.Sleep(10);
+                uint pid;
+                uint fgThread = Native.GetWindowThreadProcessId(fg, out pid), cur = Native.GetCurrentThreadId();
+                bool attached = fgThread != 0 && fgThread != cur && Native.AttachThreadInput(cur, fgThread, true);
+                try { Native.BringWindowToTop(before); Native.SetForegroundWindow(before); }
+                finally { if (attached) Native.AttachThreadInput(cur, fgThread, false); }
+                if (Native.GetForegroundWindow() != before) Windows.Focus(before);
             }
+            catch (Exception) { }
         }
+
+        const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
+        [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x; public int y; }
+        [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WinEventProc proc, uint pid, uint thread, uint flags);
+        [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32.dll")] static extern uint MsgWaitForMultipleObjects(uint count, IntPtr[] handles, bool all, uint ms, uint mask);
+        [DllImport("user32.dll")] static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint min, uint max, uint remove);
+        [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+        [DllImport("user32.dll")] static extern IntPtr DispatchMessage(ref MSG msg);
 
         /**
          * Chromium and Electron windows: a click posted to the render widget under

@@ -9,7 +9,7 @@
 //   fg      the foreground window changed away from the user's window
 //   real    the plugin sent real input (pointer / keyboard / focus) to do it
 //   flash   the work window brought itself forward and the helper gave the
-//           foreground straight back after this many ms (a brief flash)
+//           foreground back; how many ms it stayed in front (a brief flash)
 // (The user's own mouse and keyboard stay live, so the bench watches what the
 // plugin sends, not where the pointer is.)
 // Actions with no background route (double / right click, drag) must refuse
@@ -34,7 +34,7 @@ h.helper.call = async (cmd, args, ...rest) => {
   sent.push(cmd)
   const out = await callHelper(cmd, args, ...rest)
   // The work window took the foreground and the helper gave it straight back: a flash the user may see.
-  if (cmd === 'act_bg' && out?.foregroundTakenMs !== undefined) flashes.push(out.foregroundTakenMs)
+  if (cmd === 'act_bg' && out?.foregroundTakenMs !== undefined) flashes.push(out.foregroundAwayMs ?? out.foregroundTakenMs)
   return out
 }
 const lab = await startLab()
@@ -77,7 +77,7 @@ try {
     const ok = refuse ? refused && !stoleFg && real.length === 0 : reached && !stoleFg && real.length === 0
     const row = { name, ok, ms, reached, refused, stoleFg, real, flash: flashes[0], sent: [...new Set(sent)], covered: target ? covered(target) : undefined, note: (error ?? text).split('\n')[0].replace(/^NEEDS_FOREGROUND: .*? taking them\./, 'NEEDS_FOREGROUND:').slice(0, 160) }
     rows.push(row)
-    console.log(`${name.padEnd(22)} ${ok ? 'ok  ' : 'FAIL'} ${String(ms).padStart(5)}ms${row.covered ? ' (covered)' : ''}${stoleFg ? ' FG-STOLEN' : ''}${real.length ? ` REAL-INPUT(${real.join(',')})` : ''}${flashes.length ? ` flash@${flashes[0]}ms` : ''}${!reached && !refuse ? ' NOT-REACHED' : ''}  ${row.note}`)
+    console.log(`${name.padEnd(22)} ${ok ? 'ok  ' : 'FAIL'} ${String(ms).padStart(5)}ms${row.covered ? ' (covered)' : ''}${stoleFg ? ' FG-STOLEN' : ''}${real.length ? ` REAL-INPUT(${real.join(',')})` : ''}${flashes.length ? ` flash ${flashes[0]}ms` : ''}${!reached && !refuse ? ' NOT-REACHED' : ''}  ${row.note}`)
     // Put things back for the next case if a step broke the rules.
     if (stoleFg) await callHelper('focus', { hwnd: userHwnd }).catch(() => {})
     return row
@@ -131,6 +131,7 @@ const summary = {
   foregroundStolen: rows.filter(r => r.stoleFg).length,
   realInput: rows.filter(r => r.real.length > 0).length,
   flashes: rows.filter(r => r.flash !== undefined).length,
+  flashMaxMs: Math.max(0, ...rows.map(r => r.flash ?? 0)),
   medianMs: sorted[sorted.length >> 1],
   p90Ms: sorted[Math.floor(sorted.length * 0.9)],
 }

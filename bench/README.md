@@ -75,7 +75,7 @@ It opens the lab, then the user window in front of it, covering its lower right.
 - whether the page saw the action
 - `fg`: the foreground left the user window
 - `real`: the plugin sent real pointer, keyboard or focus input. The bench records the helper commands the plugin sends, so the user's own mouse doesn't count.
-- `flash`: Chromium brought its window forward on a background click and the helper gave the foreground straight back after this many ms. The user may see a brief flicker.
+- `flash`: Chromium brought its window forward on a background action (it does this whenever something in the page takes focus) and the helper gave the foreground back; how many ms it stayed in front. The helper watches for it with a foreground event hook, so this is usually one or two frames.
 
 It takes about 30 seconds.
 

@@ -364,6 +364,19 @@ export class OverlayController {
     void this.helper.call('overlay_phase', { phase: 'llm' }).catch(() => {})
   }
 
+  /** Immediately show "正在输入" in the pet bar / card (no debounce) while text is being entered. */
+  beginTyping(detail = ''): void {
+    if (!this.visible || this.paused || this.stopping) return
+    const clean = plainLine(detail).trim().slice(0, 40)
+    void this.helper.call('overlay_phase', { phase: 'typing', ...(clean ? { detail: clean } : {}) }).catch(() => {})
+  }
+
+  /** Restore normal tool phase after text entry completes. */
+  endTyping(): void {
+    if (!this.visible || this.paused || this.stopping) return
+    void this.helper.call('overlay_phase', { phase: 'tool' }).catch(() => {})
+  }
+
   private recordUserAction(action: UserActionEvent): void {
     const buffer = this.demoActions ?? this.userActions
     const limit = this.demoActions ? MAX_DEMO_ACTIONS : MAX_USER_ACTIONS

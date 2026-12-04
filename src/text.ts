@@ -54,3 +54,20 @@ export function typingPieces(text: string, size = 60): string[] {
   if (rest !== '') out.push(rest)
   return out
 }
+
+/**
+ * Small Unicode-safe chunks for visible streaming text entry (e.g. in a watched
+ * browser tab or interactive desktop field), bounded to at most `maxSteps` steps
+ * so long replies still finish swiftly without dumping everything in one flash.
+ */
+export function streamChunks(text: string, maxSteps = 60): string[] {
+  if (text === '') return []
+  const chars = Array.from(text)
+  if (chars.length <= 4) return [text]
+  const step = Math.max(2, Math.ceil(chars.length / Math.max(1, maxSteps)))
+  const out: string[] = []
+  for (let i = 0; i < chars.length; i += step) {
+    out.push(chars.slice(i, i + step).join(''))
+  }
+  return out
+}

@@ -1994,27 +1994,44 @@ export class Computer {
    * (Esc / typing); if another window comes to the front meanwhile, stop.
    */
   private async enterText(text: string, call: CallContext, helper: HelperLike = this.helper): Promise<string> {
-    const mode = this.settings().typingMode
-    if (mode === 'paste' && text.length > PASTE_OVER) {
-      await helper.call('paste', { text, restore: true })
-      return `Typed ${text.length} characters (pasted).`
-    }
-    if (mode === 'stream' && text.length > PASTE_OVER) {
-      const blocks = splitBlocks(text)
-      await helper.call('clipboard_hold')
-      try {
-        await this.pieces(blocks, call, async (block, i) => {
-          await this.overlay.status(`输入中 ${i + 1}/${blocks.length}`)
-          await helper.call('paste', { text: block, restore: false, waitMs: 220 })
-        })
-      } finally {
-        await helper.call('clipboard_release').catch(() => {})
+    const s = this.settings()
+    const mode = s.typingMode
+    const quiet = this.isQuiet(call.session)
+    const preview = text.length > 18 ? `“${text.slice(0, 18)}…”` : `“${text}”`
+    this.overlay.beginTyping?.(preview)
+    try {
+      // When the user is not watching (quiet / background mode), take the fastest path.
+      if ((mode === 'paste' || (quiet && mode !== 'type')) && text.length > PASTE_OVER) {
+        await helper.call('paste', { text, restore: true })
+        return `Typed ${text.length} characters (pasted).`
       }
-      return `Typed ${text.length} characters (streamed in ${blocks.length} blocks).`
+      if (mode === 'stream' && text.length > PASTE_OVER) {
+        const blocks = splitBlocks(text)
+        await helper.call('clipboard_hold')
+        try {
+          await this.pieces(blocks, call, async (block, i) => {
+            this.overlay.beginTyping?.(`${i + 1}/${blocks.length} 段 · ${preview}`)
+            await this.overlay.status(`输入中 ${i + 1}/${blocks.length}`)
+            await helper.call('paste', { text: block, restore: false, waitMs: 220 })
+          })
+        } finally {
+          await helper.call('clipboard_release').catch(() => {})
+        }
+        return `Typed ${text.length} characters (streamed in ${blocks.length} blocks).`
+      }
+      const delay = mode === 'paste' || (quiet && mode !== 'type') ? 0 : (s.workMode === 'collab' ? 18 : CHAR_DELAY_MS)
+      const parts = typingPieces(text)
+      let done = 0
+      const total = Array.from(text).length
+      await this.pieces(parts, call, async part => {
+        if (parts.length > 1) this.overlay.beginTyping?.(`${done}/${total} 字 · ${preview}`)
+        await helper.call('type', { text: part, charDelay: delay }, 120_000)
+        done += Array.from(part).length
+      })
+      return `Typed ${text.length} characters.`
+    } finally {
+      this.overlay.endTyping?.()
     }
-    const delay = mode === 'paste' ? 0 : CHAR_DELAY_MS
-    await this.pieces(typingPieces(text), call, part => helper.call('type', { text: part, charDelay: delay }, 120_000).then(() => {}))
-    return `Typed ${text.length} characters.`
   }
 
   /** Run `step` per piece; between pieces yield to the user and make sure the target window is still in front. */

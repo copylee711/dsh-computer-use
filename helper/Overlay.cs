@@ -394,6 +394,7 @@ namespace DshComputerUse
         static volatile bool petWaiting;
         static DateTime petWaitingSince = DateTime.UtcNow;
         static string petPhase = "";
+        static string petPhaseDetail = "";
         static DateTime petPhaseSince = DateTime.UtcNow;
         static int lastPhaseSec = -1;
         public static volatile bool SkipWaitRequested;
@@ -893,19 +894,22 @@ namespace DshComputerUse
             }, 0);
         }
 
-        public static void SetPhase(string phase)
+        public static void SetPhase(string phase, string detail)
         {
             if (thread == null) return;
             UiWithin(delegate
             {
                 string next = phase ?? "";
+                string nextDetail = detail ?? "";
+                bool changed = petPhase != next || petPhaseDetail != nextDetail;
                 if (petPhase != next)
                 {
                     petPhase = next;
                     petPhaseSince = DateTime.UtcNow;
                     lastPhaseSec = -1;
                 }
-                if (visible && !petFinished) RenderPill();
+                petPhaseDetail = nextDetail;
+                if (visible && !petFinished && changed) RenderPill();
             }, 0);
         }
 
@@ -934,6 +938,7 @@ namespace DshComputerUse
                 tickerLag = 0;
                 petWaiting = false;
                 petPhase = "";
+                petPhaseDetail = "";
                 lastPhaseSec = -1;
                 SkipWaitRequested = false;
                 petReply = "";
@@ -1842,7 +1847,7 @@ namespace DshComputerUse
         {
             if (petFinished || paused || petWaiting || Typing()) return false;
             if (petReply.Length > 0) return false;
-            if (petPhase == "llm") return true;
+            if (petPhase == "llm" || petPhase == "typing") return true;
             return (DateTime.UtcNow - petThinkingAt).TotalMilliseconds < 1600;
         }
 
@@ -2317,6 +2322,7 @@ namespace DshComputerUse
                 else if (paused && handoff.Length > 0) { lead = "等你操作"; leadColor = BarOrange; rest = " · " + handoff + " · 完成后点 ▶ 继续"; }
                 else if (paused) { lead = input != null ? "正在输入新指令" : "已暂停"; rest = input != null ? " · Enter 发送，Esc 取消" : " · 按 Esc 或点 ▶ 继续"; }
                 else if (typing) { lead = "你正在操作，已暂停"; rest = " · 停手 " + (idleMs / 1000.0).ToString("0.#") + " 秒后继续"; }
+                else if (petPhase == "typing") { shimmer = true; tickText = petPhaseDetail.Length > 0 ? "正在输入 · " + petPhaseDetail : "正在输入文本…"; }
                 else if (waiting) { shimmer = true; tickText = "等待页面加载完成 · " + waitSec + "s"; }
                 else if (llmWait) { shimmer = true; tickText = "等待模型响应 · " + llmSec + "s"; }
                 else if (hasReply) { ticker = true; tickPrefix = "回复 · "; tickText = petReply; }
@@ -2694,6 +2700,7 @@ namespace DshComputerUse
             int waitSec = petWaiting ? (int)Math.Max(0, Math.Floor((DateTime.UtcNow - petWaitingSince).TotalSeconds)) : 0;
             int llmSec = petPhase == "llm" ? (int)Math.Max(0, Math.Floor((DateTime.UtcNow - petPhaseSince).TotalSeconds)) : 0;
             bool hasReply = !petFinished && petReply.Length > 0;
+            bool showAiTyping = !petFinished && !paused && !petWaiting && petPhase == "typing";
             bool showLlmWait = !petFinished && !paused && !petWaiting && petPhase == "llm" && !hasReply && petThinking.Length == 0;
             string hoverTip = ButtonTip(hoveredBtn);
             string title = hoverTip.Length > 0
@@ -2702,6 +2709,7 @@ namespace DshComputerUse
             string state = hoverTip.Length > 0 ? hoverTip
                 : petFinished ? "" : paused ? (input != null ? "输入指令中…" : "已暂停 · Esc 继续")
                 : Typing() ? "你正在操作，已暂停"
+                : showAiTyping ? "正在输入"
                 : petWaiting ? (isCompact ? ("等待 " + waitSec + "s") : ("等待画面 " + waitSec + "s"))
                 : showLlmWait ? (isCompact ? ("模型响应 " + llmSec + "s") : ("等待模型响应 " + llmSec + "s"))
                 : (isCompact ? "" : "Esc 暂停");
@@ -2723,12 +2731,13 @@ namespace DshComputerUse
             float bodyW = (isCompact ? 320f : isDetailed ? 484f : 420f) * s;
             float pad = (isCompact ? 13f : 16f) * s;
             float headH = (isCompact ? 40f : 44f) * s;
-            bool showThinking = !isCompact || petExpanded || hasReply || petWaiting || showLlmWait;
+            bool showThinking = !isCompact || petExpanded || hasReply || petWaiting || showAiTyping || showLlmWait;
             bool showTimeline = petExpanded || isDetailed;
             float replyH = showThinking ? (isDetailed && !petExpanded ? 42f * s : 26f * s) : 0f;
             string progressPrefix = hasReply ? "说明 · " : "思考 · ";
             string progressBody = hasReply ? petReply : petThinking;
             string progress = petFinished ? "已交还电脑控制"
+                : showAiTyping ? (petPhaseDetail.Length > 0 ? "正在输入 · " + petPhaseDetail : "正在输入文本…")
                 : petWaiting ? ("等待画面变化… " + waitSec + "s（点右上角 ⏭ 可提前继续）")
                 : progressBody.Length > 0 ? progressPrefix + progressBody
                 : showLlmWait ? ("等待模型响应中… " + llmSec + "s")

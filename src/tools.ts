@@ -1133,9 +1133,26 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
           done = await lanes.click(tab, { ...(args.element !== undefined ? { id: args.element } : {}), ...at }, { signal: call.signal })
           break
         }
-        case 'type':
-          done = await lanes.type(tab, args.text ?? '', { ...(args.element !== undefined ? { id: args.element } : {}), replace: args.replace === true, submit: args.submit === true, signal: call.signal })
+        case 'type': {
+          const text = args.text ?? ''
+          const s = computer.settings()
+          const watching = tab.visible === true && s.typingMode !== 'paste' && (s.workMode === 'collab' || s.workMode === 'efficient')
+          const preview = text.length > 18 ? `“${text.slice(0, 18)}…”` : text ? `“${text}”` : ''
+          computer.overlay.beginTyping?.(preview)
+          try {
+            done = await lanes.type(tab, text, {
+              ...(args.element !== undefined ? { id: args.element } : {}),
+              replace: args.replace === true,
+              submit: args.submit === true,
+              signal: call.signal,
+              stream: watching,
+              ...(watching ? { onProgress: (count, total) => computer.overlay.beginTyping?.(`${count}/${total} 字${preview ? ` · ${preview}` : ''}`) } : {}),
+            })
+          } finally {
+            computer.overlay.endTyping?.()
+          }
           break
+        }
         case 'key':
           done = await lanes.keys(tab, args.text ?? '')
           break

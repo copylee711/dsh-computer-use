@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { AgentBrowser } from './agent-browser.js'
 import type { CdpConnection, CdpEvent } from './connection.js'
 import { activeIsPasswordScript, aimScript, focusScript, parsePageKeys, scrollScript, selectScript, snapshotScript, textScript, type PageSnapshot } from './page.js'
+import { streamChunks } from '../text.js'
 
 export type LaneKind = 'agent' | 'extension'
 export type BrowserLaneSetting = 'auto' | 'agent' | 'extension' | 'off'
@@ -48,6 +49,8 @@ export interface Tab {
   navigations: number
   /** The user shared it from the extension: when a session lets go, it goes back to being shared. */
   shared?: true
+  /** Whether this tab has been brought in front of the user (so visible actions like typing can stream smoothly). */
+  visible?: boolean
 }
 
 export interface PageShot { data: Uint8Array; width: number; height: number }
@@ -186,7 +189,7 @@ export class BrowserLanes {
       const info = p.targetInfo as { targetId: string; url?: string; title?: string } | undefined
       const harness = this.o.settings().harnessUrl
       if (info?.url && harness && info.url.toLowerCase().startsWith(harness.toLowerCase())) return
-      if (info && !this.byTarget(lane, info.targetId)) Object.assign(this.add(lane, info.targetId, SHARED, info.url ?? '', info.title ?? ''), { loading: false, shared: true })
+      if (info && !this.byTarget(lane, info.targetId)) Object.assign(this.add(lane, info.targetId, SHARED, info.url ?? '', info.title ?? ''), { loading: false, shared: true, visible: true })
       return
     }
     if (e.method === 'Target.targetCreated') {
@@ -414,7 +417,19 @@ export class BrowserLanes {
     return `Clicked ${what}.${moved}`
   }
 
-  async type(tab: Tab, text: string, options: { id?: number; replace?: boolean; submit?: boolean; signal?: AbortSignal } = {}): Promise<string> {
+  async type(
+    tab: Tab,
+    text: string,
+    options: {
+      id?: number
+      replace?: boolean
+      submit?: boolean
+      signal?: AbortSignal
+      stream?: boolean
+      streamDelayMs?: number
+      onProgress?: (done: number, total: number) => void
+    } = {},
+  ): Promise<string> {
     this.blockedByDialog(tab)
     const { conn, sessionId } = await this.attach(tab)
     const protect = this.o.settings().protectPasswords
@@ -433,7 +448,26 @@ export class BrowserLanes {
       if (protect && await this.evaluate<boolean>(tab, activeIsPasswordScript())) throw new Error('Refused to type into a password field. Show the tab to the user (action "show") and ask them to type it, then continue.')
       if (options.replace) await this.keys(tab, 'ctrl+a')
     }
-    if (text !== '') await conn.send('Input.insertText', { text }, sessionId)
+    if (text !== '') {
+      const chunks = options.stream === true ? streamChunks(text) : [text]
+      const delayMs = options.streamDelayMs ?? 28
+      let done = 0
+      const total = Array.from(text).length
+      for (const [index, chunk] of chunks.entries()) {
+        if (options.signal?.aborted) throw new Error('Cancelled.')
+        await conn.send('Input.insertText', { text: chunk }, sessionId)
+        done += Array.from(chunk).length
+        if (chunks.length > 1) {
+          if (index === 0 || index === chunks.length - 1 || index % 4 === 0) options.onProgress?.(done, total)
+          if (index < chunks.length - 1 && delayMs > 0) {
+            await sleep(delayMs, undefined, { signal: options.signal }).catch(error => {
+              if (options.signal?.aborted) throw new Error('Cancelled.')
+              throw error
+            })
+          }
+        }
+      }
+    }
     if (options.submit) {
       await this.keys(tab, 'Enter')
       await this.settle(tab, options.signal)
@@ -541,6 +575,7 @@ export class BrowserLanes {
   /** Put the tab in front of the user (a login, a CAPTCHA, something to look at). */
   async show(tab: Tab, visible: boolean, screen: { x: number; y: number; width: number; height: number }): Promise<string> {
     const conn = await this.connection(tab.lane)
+    tab.visible = visible
     if (tab.lane === 'extension') {
       await conn.send('DSH.showTab', { targetId: tab.targetId, visible })
       return visible ? `Tab ${tab.key} is now in front in the user's browser.` : `Left tab ${tab.key} in the background.`

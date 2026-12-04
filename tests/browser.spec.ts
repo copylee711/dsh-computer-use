@@ -375,4 +375,49 @@ describe('browser wait action', () => {
     expect(res.text).toContain('found "最终回答"')
     expect(res.text).toContain('最终回答是 42')
   })
+
+  it('streams browser typing and updates pet typing phase only when the tab is visible to the user', async () => {
+    const calls: Array<{ cmd: string; args: Record<string, unknown> }> = []
+    const typeOpts: Array<{ stream?: boolean }> = []
+    const helper: HelperLike = {
+      async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+        calls.push({ cmd, args })
+        if (cmd === 'displays') return [{ x: 0, y: 0, width: 1920, height: 1080, primary: true, dpi: 96, name: 'D1' }] as T
+        if (cmd === 'windows') return [] as T
+        return null as T
+      },
+      onEvent: () => () => {},
+      dispose: () => {},
+    }
+    const settings = { ...DEFAULTS, accessMode: 'allow-all' as const, autoScreenshot: false, workMode: 'collab' as const, typingMode: 'stream' as const }
+    const overlay = new OverlayController(helper, () => settings, () => {})
+    const computer = new Computer(helper, new AccessControl(), overlay, () => settings)
+    const tab = { key: 't1', lane: 'extension' as const, targetId: 'tab-1', session: 's1', url: 'https://chat.example/', title: 'Chat', loading: false, opened: [], shotScale: 1, navigations: 0, visible: true }
+    const fakeLanes = {
+      get: () => tab,
+      type: async (_t: Tab, text: string, opts: { stream?: boolean; onProgress?: (d: number, n: number) => void }) => {
+        typeOpts.push({ stream: opts.stream })
+        opts.onProgress?.(4, text.length)
+        return `Typed ${text.length} characters.`
+      },
+      report: async () => 'ok',
+    } as unknown as BrowserLanes
+    const call = { session: 's1', agent: undefined, signal: new AbortController().signal, vision: true, autoApprove: true }
+    const tools = createTools({
+      computer,
+      browser: fakeLanes,
+      async saveImage(shot, name) { return { attachmentId: 'a', mediaType: 'image/jpeg', bytes: shot.data.length, width: shot.width, height: shot.height, name } },
+      async context() { return call },
+    })
+    const browser = tools.find(t => t.name === 'browser')!
+
+    await browser.execute({ action: 'type', tab: 't1', text: '这是一段用户正在观看的流式输入' }, {} as never)
+    expect(typeOpts[0]?.stream).toBe(true)
+    expect(calls.some(c => c.cmd === 'overlay_phase' && c.args.phase === 'typing')).toBe(true)
+    expect(calls.filter(c => c.cmd === 'overlay_phase').at(-1)?.args.phase).toBe('tool')
+
+    tab.visible = false
+    await browser.execute({ action: 'type', tab: 't1', text: '这是后台不看的快速直输' }, {} as never)
+    expect(typeOpts[1]?.stream).toBe(false)
+  })
 })

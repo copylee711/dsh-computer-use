@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { splitBlocks, typingPieces } from '../src/text.js'
+import { splitBlocks, streamChunks, typingPieces } from '../src/text.js'
 
 const para = (n: number) => `第 ${n} 段：${'这是一段用于测试流式输入的正文内容。'.repeat(4)}`
 
@@ -44,5 +44,18 @@ describe('typingPieces', () => {
     const text = '😀'.repeat(40)
     for (const piece of typingPieces(text, 7)) expect(/^[\uD800-\uDBFF]/.test(piece) || piece === '').toBe(true)
     expect(typingPieces(text, 7).join('')).toBe(text)
+  })
+})
+
+describe('streamChunks', () => {
+  it('keeps very short strings intact and streams longer text without breaking emoji', () => {
+    expect(streamChunks('')).toEqual([])
+    expect(streamChunks('你好')).toEqual(['你好'])
+    const text = '你好世界😀🚀这是一段用于测试可见流式输入的句子！'
+    const chunks = streamChunks(text, 10)
+    expect(chunks.length).toBeGreaterThan(2)
+    expect(chunks.length).toBeLessThanOrEqual(10)
+    expect(chunks.join('')).toBe(text)
+    for (const chunk of chunks) expect(Array.from(chunk).every(cp => cp.codePointAt(0)! > 0)).toBe(true)
   })
 })

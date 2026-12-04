@@ -279,7 +279,7 @@ namespace DshComputerUse
                 case "nogo_clear": Overlay.NoGoClear(); return null;
                 case "overlay_press": Overlay.PressFromHost(Args.Str(r, "action", "")); return null;
                 case "overlay_waiting": Overlay.SetWaiting(Args.Bool(r, "waiting", false)); return null;
-                case "overlay_phase": Overlay.SetPhase(Args.Str(r, "phase", "")); return null;
+                case "overlay_phase": Overlay.SetPhase(Args.Str(r, "phase", ""), Args.Str(r, "detail", "")); return null;
                 case "window_card": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return Windows.Card(new IntPtr(Convert.ToInt64(r["hwnd"])), Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Int(r, "width", 0), Args.Int(r, "height", 0));
                 case "window_uncard": return Windows.Uncard(new IntPtr(Convert.ToInt64(r["hwnd"])));
                 case "overlay_status": Overlay.Status(Args.Str(r, "status", "")); return null;

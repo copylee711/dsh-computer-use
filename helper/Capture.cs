@@ -121,42 +121,121 @@ namespace DshComputerUse
             byte[] cur = Sample(x, y, w, h);
             byte[] prev;
             double delta = 1;
+            bool busy = true;
             lock (lastFrames)
             {
-                if (lastFrames.TryGetValue(key, out prev) && prev.Length == cur.Length) delta = Changed(prev, cur);
+                if (lastFrames.TryGetValue(key, out prev) && prev.Length == cur.Length) {
+                    int cols = (w + 7) / 8, rows = (h + 7) / 8;
+                    var mask = new bool[cols * rows];
+                    MaskFeedback(mask, x, y, cols, rows);
+                    delta = Changed(prev, cur);
+                    busy = Busy(Diff(prev, cur, cols, mask));
+                }
                 if (lastFrames.Count > 16) lastFrames.Clear();
                 lastFrames[key] = cur;
             }
             var d = new Dictionary<string, object>();
             d["changed"] = delta;
+            d["busy"] = busy;
             return d;
         }
 
+        /** What changed between two samples: how many sample points, and the box they lie in (sample-grid cells). */
+        struct Delta
+        {
+            public int Count, MinX, MinY, MaxX, MaxY;
+            public int Width { get { return Count == 0 ? 0 : MaxX - MinX + 1; } }
+            public int Height { get { return Count == 0 ? 0 : MaxY - MinY + 1; } }
+        }
+
+        static Delta Diff(byte[] a, byte[] b, int cols) { return Diff(a, b, cols, null); }
+
+        /** Like Diff, skipping sample cells set in `mask` (our own click feedback). */
+        static Delta Diff(byte[] a, byte[] b, int cols, bool[] mask)
+        {
+            var d = new Delta();
+            d.MinX = int.MaxValue; d.MinY = int.MaxValue; d.MaxX = -1; d.MaxY = -1;
+            if (a.Length != b.Length || cols <= 0)
+            {
+                d.Count = Math.Max(a.Length, b.Length) / 3; d.MinX = 0; d.MinY = 0; d.MaxX = Math.Max(0, cols - 1); d.MaxY = cols > 0 ? d.Count / cols : 0;
+                return d;
+            }
+            for (int i = 0, k = 0; i < a.Length; i += 3, k++)
+            {
+                if (Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]) <= 30) continue;
+                if (mask != null && k < mask.Length && mask[k]) continue;
+                d.Count++;
+                int cx = k % cols, cy = k / cols;
+                if (cx < d.MinX) d.MinX = cx;
+                if (cx > d.MaxX) d.MaxX = cx;
+                if (cy < d.MinY) d.MinY = cy;
+                if (cy > d.MaxY) d.MaxY = cy;
+            }
+            return d;
+        }
+
+        static void MaskFeedback(bool[] mask, int x, int y, int cols, int rows)
+        {
+            List<Rectangle> rects;
+            try { rects = Overlay.FeedbackBounds(); } catch (Exception) { return; }
+            foreach (var r in rects)
+            {
+                int c0 = Math.Max(0, (r.Left - x - 8) / 8), c1 = Math.Min(cols - 1, (r.Right - x + 8) / 8);
+                int r0 = Math.Max(0, (r.Top - y - 8) / 8), r1 = Math.Min(rows - 1, (r.Bottom - y + 8) / 8);
+                for (int cy = r0; cy <= r1; cy++)
+                    for (int cx = c0; cx <= c1; cx++) mask[cy * cols + cx] = true;
+            }
+        }
+
         /**
-         * Wait until the screen stops changing: at least minMs, then until two
-         * consecutive samples (quietMs apart in total) differ in under 0.2% of
-         * the sampled pixels, or maxMs passes (videos, spinners).
+         * Something is still happening: a few sample points changed and they span
+         * more than one sample column. A blinking text caret (one column) does not
+         * count; streamed text, a spinner or a page that redraws does.
+         */
+        static bool Busy(Delta d) { return d.Count >= 3 && d.Width >= 2; }
+
+        /** A change big enough to be worth showing mid-wait (new content, not a spinner or one more line). */
+        static bool Large(Delta d, int cols, int rows)
+        {
+            long cells = (long)cols * rows;
+            return d.Count >= cells * 0.002 || (long)d.Width * d.Height >= cells * 0.02;
+        }
+
+        /**
+         * Wait until the screen stops changing: at least minMs, then until nothing
+         * has been busy for a while, or maxMs passes. "A while" is quickQuietMs
+         * after a short burst (a page that loaded, a dialog that opened) and
+         * quietMs after a long one (an answer streaming in), whose short pauses
+         * are not the end.
          * When waitForChange is true (explicit multi-second waits for async replies),
          * never exit early until the screen actually updates relative to t=0, then
-         * settle cleanly as soon as the burst finishes (or user skips wait).
+         * settle as soon as the activity ends (or the user skips the wait). A
+         * checkpoint returns mid-wait only after a large change, so a spinner or a
+         * growing answer keeps waiting up to maxMs instead of handing back a
+         * half-finished screen.
          */
         public static Dictionary<string, object> Settle(Dictionary<string, object> r)
         {
             int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0), w = Args.Int(r, "width", 0), h = Args.Int(r, "height", 0);
-            int minMs = Args.Int(r, "minMs", 300), maxMs = Args.Int(r, "maxMs", 2500), interval = Args.Int(r, "intervalMs", 120), quietMs = Args.Int(r, "quietMs", 240);
+            int minMs = Args.Int(r, "minMs", 300), maxMs = Args.Int(r, "maxMs", 2500), interval = Math.Max(30, Args.Int(r, "intervalMs", 80)), quietMs = Args.Int(r, "quietMs", 240);
+            int quickQuietMs = Math.Min(quietMs, Args.Int(r, "quickQuietMs", 350));
             bool waitForChange = Args.Bool(r, "waitForChange", false);
             int checkpointMs = Args.Int(r, "checkpointMs", 0);
             int noChangeMaxMs = Args.Int(r, "noChangeMaxMs", 0);
+            // After this long, only large changes keep it waiting: a GIF, a spinner or a blinking badge
+            // somewhere in the window must not hold every action for the full maxMs (0 = always count).
+            int smallCapMs = Args.Int(r, "smallCapMs", 0);
             if (w <= 0 || h <= 0) throw new Exception("invalid settle rect");
+            int cols = (w + 7) / 8, rows = (h + 7) / 8;
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            // Cells our click feedback has covered at any point of this wait (it moves and fades).
+            var mask = new bool[cols * rows];
+            var stepMask = new bool[cols * rows];
+            MaskFeedback(mask, x, y, cols, rows);
             byte[] initial = Sample(x, y, w, h);
             byte[] prev = initial;
-            long quietSince = -1;
-            long firstChangeAt = -1;
-            bool stable = false;
-            bool skipped = false;
-            bool sawChange = false;
-            bool checkpoint = false;
+            long lastBusy = -1, burstStart = -1, firstChangeAt = -1;
+            bool stable = false, skipped = false, sawChange = false, sawLarge = false, lastLarge = false, checkpoint = false;
             while (true)
             {
                 if (Overlay.SkipWaitRequested) { skipped = true; break; }
@@ -164,20 +243,33 @@ namespace DshComputerUse
                 if (Overlay.SkipWaitRequested) { skipped = true; break; }
                 byte[] cur = Sample(x, y, w, h);
                 long now = watch.ElapsedMilliseconds;
-                bool stepDiff = Changed(prev, cur) >= 0.002;
-                if (stepDiff || (!sawChange && Changed(initial, cur) >= 0.002))
+                // Step-to-step: only where the feedback is animating now. Against the
+                // starting frame: anywhere it has been during this wait.
+                Array.Clear(stepMask, 0, stepMask.Length);
+                MaskFeedback(stepMask, x, y, cols, rows);
+                MaskFeedback(mask, x, y, cols, rows);
+                var step = Diff(prev, cur, cols, stepMask);
+                bool busy = Busy(step) && (smallCapMs <= 0 || now <= smallCapMs || Large(step, cols, rows));
+                if (!sawChange && (busy || Busy(Diff(initial, cur, cols, mask)))) { sawChange = true; firstChangeAt = now; }
+                if (busy)
                 {
-                    if (!sawChange) { sawChange = true; firstChangeAt = now; }
+                    if (lastBusy < 0 || now - lastBusy > quietMs) burstStart = now - interval;
+                    lastBusy = now;
+                    lastLarge = Large(step, cols, rows);
+                    if (lastLarge) sawLarge = true;
                 }
-                if (!stepDiff) { if (quietSince < 0) quietSince = now - interval; }
-                else quietSince = -1;
                 prev = cur;
-                if (now >= minMs && quietSince >= 0 && now - quietSince >= quietMs && (!waitForChange || sawChange))
+                long quietFor = lastBusy < 0 ? now : now - lastBusy;
+                long burst = lastBusy < 0 ? 0 : lastBusy - burstStart;
+                // A long run of small changes that just stopped is a stream that may only be pausing;
+                // a long run that ended in a large change (a spinner giving way to the result) is done.
+                int need = burst > 1000 && !lastLarge ? quietMs : quickQuietMs;
+                if (now >= minMs && quietFor >= need && (!waitForChange || sawChange))
                 {
                     stable = true;
                     break;
                 }
-                if (sawChange && checkpointMs > 0 && firstChangeAt >= 0 && now - firstChangeAt >= checkpointMs)
+                if (sawChange && sawLarge && checkpointMs > 0 && firstChangeAt >= 0 && now - firstChangeAt >= checkpointMs)
                 {
                     checkpoint = true;
                     break;

@@ -882,14 +882,15 @@ namespace DshComputerUse
             });
         }
 
-        public static void SetWaiting(bool value)
+        /** `continued`: another wait right after the previous one, so the pill keeps counting from where it was. */
+        public static void SetWaiting(bool value, bool continued)
         {
             if (thread == null) return;
             if (value) SkipWaitRequested = false;
             UiWithin(delegate
             {
                 petWaiting = value;
-                if (value) { petWaitingSince = DateTime.UtcNow; lastPhaseSec = -1; }
+                if (value) { if (!continued) petWaitingSince = DateTime.UtcNow; lastPhaseSec = -1; }
                 if (visible) RenderPill();
             }, 0);
         }
@@ -1152,6 +1153,7 @@ namespace DshComputerUse
                 hasCachedMarkBitmap = false;
             }
             markForm.SetCapturable(capturable || !ExcludeFromCapture);
+            NoteFeedback(markForm.Handle);
             float scale; Rectangle mon;
             MonitorAt(x, y, out scale, out mon);
             float s = Math.Max(0.75f, Math.Min(3f, scale));
@@ -1192,6 +1194,7 @@ namespace DshComputerUse
                 hasCachedMarkBitmap = true;
                 markForm.KeepOnTop();
             }
+            NoteFeedback(markForm.Handle);
             markActive = true;
             markIsResting = resting;
             markExpiresAt = holdMs > 0 ? DateTime.UtcNow.AddMilliseconds(holdMs) : DateTime.MaxValue;
@@ -1320,6 +1323,40 @@ namespace DshComputerUse
         }
 
         // ---- Click feedback: animated on its own thread so a busy UI thread never makes it stutter. ----
+        // Where our click feedback drew recently: rectangle and the tick until which it counts.
+        static readonly List<KeyValuePair<Rectangle, int>> feedbackSpots = new List<KeyValuePair<Rectangle, int>>();
+        const int FeedbackSpotMs = 250;
+
+        static void NoteFeedback(IntPtr hwnd)
+        {
+            Native.RECT r;
+            if (hwnd == IntPtr.Zero || !Native.GetWindowRect(hwnd, out r) || r.Right <= r.Left) return;
+            var rect = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+            int until = Environment.TickCount + FeedbackSpotMs;
+            lock (feedbackSpots)
+            {
+                feedbackSpots.RemoveAll(delegate (KeyValuePair<Rectangle, int> e) { return e.Key == rect || unchecked(e.Value - Environment.TickCount) < 0; });
+                feedbackSpots.Add(new KeyValuePair<Rectangle, int>(rect, until));
+            }
+        }
+
+        /**
+         * Screen rectangles where our own click feedback (pointer badge, click
+         * ripple) moved, animated or disappeared in the last moment. Both are
+         * capturable on purpose, so the model sees where it clicked, but their
+         * animation must not count as the app still changing. A badge resting
+         * in place is not listed, so changes next to it still count.
+         */
+        public static List<Rectangle> FeedbackBounds()
+        {
+            var list = new List<Rectangle>();
+            int now = Environment.TickCount;
+            lock (feedbackSpots)
+                foreach (var e in feedbackSpots)
+                    if (unchecked(e.Value - now) >= 0) list.Add(e.Key);
+            return list;
+        }
+
         static Thread fxThread;
         static Control fxInvoker;
         static System.Windows.Forms.Timer fxTimer;
@@ -1389,7 +1426,7 @@ namespace DshComputerUse
         {
             if (fxTimer != null) fxTimer.Stop();
             if (fxHighRes) { try { Native.timeEndPeriod(1); } catch (Exception) { } fxHighRes = false; }
-            if (fxForm != null) { fxForm.Close(); fxForm = null; }
+            if (fxForm != null) { NoteFeedback(fxForm.Handle); fxForm.Close(); fxForm = null; }
         }
 
         static void FxFrame()
@@ -1400,6 +1437,7 @@ namespace DshComputerUse
             double fadeOut = Math.Min(1.0, (fxHold - ms) / 180.0);
             using (var bmp = DrawClickFx(fxText, fxColor, fxScale, fxFlipX, fxFlipY, ms / 1000.0, out fxCx, out fxCy))
                 fxForm.SetBitmap(bmp, new Rectangle(fxX - fxCx, fxY - fxCy, bmp.Width, bmp.Height), (byte)(255 * fadeOut));
+            NoteFeedback(fxForm.Handle);
             // Once the motion settles only the fade remains: slow the timer down.
             fxTimer.Interval = ms < 600 ? 10 : 30;
         }
@@ -1509,6 +1547,7 @@ namespace DshComputerUse
             markExpiresAt = DateTime.MinValue;
             if (markForm != null)
             {
+                NoteFeedback(markForm.Handle);
                 markForm.SetCapturable(false);
                 markForm.Close();
                 markForm = null;

@@ -273,6 +273,8 @@ const INPUT = new Set<Action>([...MUTATING].filter(action => action !== 'mouse_m
 
 /** Actions whose input goes to the foreground window. */
 const KEYBOARD = new Set<Action>(['type', 'key', 'hold_key'])
+/** Actions that only look: they don't end a run of waits (the pill keeps counting). */
+const LOOK_ONLY = new Set<Action>(['wait', 'screenshot', 'zoom', 'cursor_position'])
 
 /** Below this fraction of changed sample pixels, the screen counts as unchanged. */
 const UNCHANGED_DIFF = 0.0005
@@ -727,8 +729,9 @@ export class Computer {
     const waitForChange = maxMs >= 4000
     const settlePromise = this.helper.call<{ ms: number; skipped?: boolean; changed?: boolean; checkpoint?: boolean } | null>('settle', {
       x: rect.x, y: rect.y, width: rect.width, height: rect.height,
-      minMs: 300, maxMs, quietMs: waitForChange ? 800 : 600,
-      ...(waitForChange ? { waitForChange: true, checkpointMs: 3500, noChangeMaxMs: Math.min(maxMs, 4000) } : {}),
+      // Sample every 80 ms; done 300 ms after a one-off change, 700 ms after a stream (its short pauses are not the end).
+      minMs: 300, maxMs, intervalMs: 80, quietMs: 700, quickQuietMs: 300,
+      ...(waitForChange ? { waitForChange: true, checkpointMs: 3500, noChangeMaxMs: Math.min(maxMs, 3000) } : {}),
     }, maxMs + 10_000).catch(() => null)
     const abortPromise = new Promise<'aborted'>(resolve => {
       if (waitSignal.aborted) { resolve('aborted'); return }
@@ -768,7 +771,7 @@ export class Computer {
     const rect = await this.settleRect()
     const result = await this.helper.call<{ ms: number } | null>('settle', {
       x: rect.x, y: rect.y, width: rect.width, height: rect.height,
-      minMs: s.settleMs, maxMs: Math.max(s.settleMs, MAX_SETTLE_MS),
+      minMs: s.settleMs, maxMs: Math.max(s.settleMs, MAX_SETTLE_MS), smallCapMs: 800,
     }, 15_000).catch(() => null)
     if (result === null) await sleep(s.settleMs, undefined, { signal })
     if (signal.aborted) throw new Error('Cancelled.')
@@ -1304,8 +1307,8 @@ export class Computer {
     let lastText: string | undefined
     const noteMotion = async (): Promise<void> => {
       if (!watchRect) return
-      const delta = await this.helper.call<{ changed: number }>('frame_delta', { ...watchRect, key: 'wait' }, 3000).catch(() => undefined)
-      if (!delta || typeof delta.changed !== 'number' || delta.changed >= 0.002) lastMotion = Date.now()
+      const delta = await this.helper.call<{ changed: number; busy?: boolean }>('frame_delta', { ...watchRect, key: 'wait' }, 3000).catch(() => undefined)
+      if (!delta || typeof delta.changed !== 'number' || delta.busy === true || (delta.busy === undefined && delta.changed >= 0.002)) lastMotion = Date.now()
     }
     const present = async (): Promise<boolean | undefined> => {
       if (textWindow) {
@@ -1699,6 +1702,7 @@ export class Computer {
     const s = this.settings()
     const report = s.reportUserActions && !this.isQuiet(call.session)
     if (KEYBOARD.has(action)) await this.refocusFromHost()
+    if (!LOOK_ONLY.has(action)) this.overlay.breakWaitChain?.()
     try {
     switch (action) {
       case 'screenshot': {
@@ -1724,7 +1728,7 @@ export class Computer {
       case 'wait': {
         // Up to `duration`, but done as soon as the screen has been still for a
         // moment or the user clicks "跳过等待" on the floating card.
-        const wait = this.overlay.beginWait?.(call.signal)
+        const wait = this.overlay.beginWait?.(call.signal, 'screen')
         try {
           if (wait?.ready) await wait.ready
           if (input.until) return { text: await this.waitUntil(input, call.signal, wait) }

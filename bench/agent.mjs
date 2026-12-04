@@ -38,6 +38,17 @@ const TASKS = [
     check: lab => hits(lab, 'btn-14') },
   { id: 'popup', text: '在“CU Lab”窗口打开林夏那条动态的详情窗口；在详情窗口里点“查看全文”，再点“赞”，最后点“关闭”。',
     check: lab => lab.state.detailExpanded === true && lab.state.detailLiked === true && lab.state.detailClosed === true },
+  // Waiting tasks (chat.html): a loading page and AI-chat style streamed answers.
+  // `react` is how long the model took to act after the page finished.
+  { id: 'order', page: 'chat.html', cfg: { loadMs: 4000 }, done: 'orderDone',
+    text: '屏幕上有个“CU Lab 助手”窗口。点右侧的“提交订单”，等它提交完成，告诉我订单编号。',
+    check: (lab, answer) => Boolean(lab.state.orderNo) && answer.includes(lab.state.orderNo) },
+  { id: 'chat', page: 'chat.html', cfg: { thinkMs: 1000, streamMs: 5000 }, done: 'chatDone',
+    text: '在“CU Lab 助手”窗口的输入框里问“怎样提高效率？”并发送，等回答完整显示后，告诉我回答的最后一句话。',
+    check: (lab, answer) => Boolean(lab.state.chatDone) && /祝你今天顺利/.test(answer) },
+  { id: 'chat-short', page: 'chat.html', cfg: { thinkMs: 400, streamMs: 1000 }, done: 'chatDone',
+    text: '在“CU Lab 助手”窗口的输入框里问“你好”并发送，等回答完整显示后，告诉我回答的最后一句话。',
+    check: (lab, answer) => Boolean(lab.state.chatDone) && /祝你今天顺利/.test(answer) },
 ]
 
 /** Run one task through headless DSH, collecting its JSON events with arrival times. */
@@ -50,7 +61,7 @@ function runDsh(text) {
     createInterface({ input: child.stdout }).on('line', line => { try { events.push({ at: Date.now() - t0, ...JSON.parse(line) }) } catch {} })
     child.stderr.on('data', c => { stderr += c })
     const kill = setTimeout(() => child.kill(), 6 * 60_000)
-    child.on('exit', code => { clearTimeout(kill); resolve({ code, ms: Date.now() - t0, events, stderr }) })
+    child.on('exit', code => { clearTimeout(kill); resolve({ code, t0, ms: Date.now() - t0, events, stderr }) })
   })
 }
 
@@ -81,15 +92,20 @@ for (let r = 0; r < rounds; r++) {
     if (only && !only.includes(task.id)) continue
     const lab = await startLab()
     try {
-      await lab.open()
+      lab.cfg = task.cfg ?? {}
+      await lab.open({ page: task.page ?? '' })
       await sleep(600)
       const run = await runDsh(task.text)
       await sleep(500)
       const a = analyse(run)
       const ok = Boolean(task.check(lab, a.answer))
       const clicks = lab.events.filter(e => e.kind === 'mousedown').length
-      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
-      console.log(`${task.id.padEnd(8)} ${ok ? 'ok  ' : 'FAIL'} ${String(Math.round(run.ms / 100) / 10).padStart(5)}s steps ${String(a.steps).padStart(2)} tools ${String(a.tools).padStart(2)} (${(a.toolMs / 1000).toFixed(1)}s) clicks ${clicks} err ${a.errors} tok ${a.tokens.input}/${a.tokens.output}  ${a.reason}  ${a.answer.replace(/\s+/g, ' ').slice(0, 60)}`)
+      // Reaction: from the page finishing to the model's next action (tool call or final answer).
+      const done = task.done && lab.state[task.done]
+      const next = done ? run.events.find(e => (e.type === 'tool_call' || e.type === 'final') && run.t0 + e.at > done) : undefined
+      const react = next ? run.t0 + next.at - done : undefined
+      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, react, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
+      console.log(`${task.id.padEnd(10)} ${ok ? 'ok  ' : 'FAIL'} ${String(Math.round(run.ms / 100) / 10).padStart(5)}s steps ${String(a.steps).padStart(2)} tools ${String(a.tools).padStart(2)} (${(a.toolMs / 1000).toFixed(1)}s) clicks ${clicks} err ${a.errors} tok ${a.tokens.input}/${a.tokens.output}${react !== undefined ? ` react ${(react / 1000).toFixed(1)}s` : ''}  ${a.reason}  ${a.answer.replace(/\s+/g, ' ').slice(0, 60)}`)
     } finally {
       await lab.close()
     }
@@ -97,7 +113,7 @@ for (let r = 0; r < rounds; r++) {
 }
 const passed = rows.filter(r => r.ok)
 const med = xs => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : 0 }
-const summary = { tasks: rows.length, passed: passed.length, medianSeconds: med(rows.map(r => r.ms)) / 1000, medianSteps: med(rows.map(r => r.steps)), toolErrors: rows.reduce((a, r) => a + r.errors, 0), inputTokens: rows.reduce((a, r) => a + r.tokens.input, 0) }
+const summary = { tasks: rows.length, passed: passed.length, medianSeconds: med(rows.map(r => r.ms)) / 1000, medianSteps: med(rows.map(r => r.steps)), toolErrors: rows.reduce((a, r) => a + r.errors, 0), inputTokens: rows.reduce((a, r) => a + r.tokens.input, 0), reactMedian: med(rows.map(r => r.react).filter(x => x !== undefined)) / 1000 }
 console.log('\nsummary', summary)
 mkdirSync(new URL('./results/', import.meta.url), { recursive: true })
 writeFileSync(new URL(`./results/agent-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, import.meta.url), JSON.stringify({ summary, rows }, null, 2))

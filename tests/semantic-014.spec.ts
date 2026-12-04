@@ -231,6 +231,24 @@ describe('0.14.0: Skip-wait early wakeup and stop-control return to DSH', () => 
     expect(waitingCalls).toEqual([true, false])
   })
 
+  it('keeps the pill counting across back-to-back waits, and restarts after another action', async () => {
+    const { computer, calls, makeCall } = makeHarness({}, cmd => {
+      if (cmd === 'displays') return [DISPLAY]
+      if (cmd === 'foreground') return WIN
+      if (cmd === 'windows') return [WIN]
+      if (cmd === 'settle') return { ms: 900, changed: true }
+      return {}
+    })
+    await computer.run({ action: 'wait', duration: 1 }, makeCall('s-chain'))
+    await computer.run({ action: 'wait', duration: 1 }, makeCall('s-chain'))
+    await computer.run({ action: 'screenshot' }, makeCall('s-chain')).catch(() => {})
+    await computer.run({ action: 'wait', duration: 1 }, makeCall('s-chain'))
+    await computer.run({ action: 'key', text: 'a' }, makeCall('s-chain')).catch(() => {})
+    await computer.run({ action: 'wait', duration: 1 }, makeCall('s-chain'))
+    const starts = calls.filter(c => c.cmd === 'overlay_waiting' && c.args.waiting === true).map(c => c.args.continued === true)
+    expect(starts).toEqual([false, true, true, false])
+  })
+
   it('wakes wait({ until: text:..., gone: true }) immediately on skip_wait without throwing Cancelled', async () => {
     const { computer, calls, makeCall, emit } = makeHarness({}, cmd => {
       if (cmd === 'displays') return [DISPLAY]
@@ -312,9 +330,9 @@ describe('0.14.1: Repeat UIA invoke physical-click fallback & waitForChange sett
     const shortRes = await computer.run({ action: 'wait', duration: 2 }, makeCall('s-wait-short'))
     const settles = calls.filter(c => c.cmd === 'settle')
     expect(settles[0]?.args.waitForChange).toBe(true)
-    expect(settles[0]?.args.quietMs).toBe(800)
+    expect(settles[0]?.args.quietMs).toBe(700)
     expect(settles[0]?.args.checkpointMs).toBe(3500)
-    expect(settles[0]?.args.noChangeMaxMs).toBe(4000)
+    expect(settles[0]?.args.noChangeMaxMs).toBe(3000)
     expect(longRes.text).toMatch(/screen updated and settled/i)
     expect(settles[1]?.args.waitForChange).toBeUndefined()
     expect(shortRes.text).toMatch(/settled early/i)

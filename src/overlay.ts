@@ -132,6 +132,8 @@ const IDLE_HIDE_MS = 10 * 60_000
  */
 const UNUSED_HIDE_MS = 90_000
 const UNUSED_AFTER_TOOLS = 3
+/** A wait starting within this long after the previous one ended continues its count. */
+const WAIT_CHAIN_MS = 20_000
 /** A pause longer than this ends the tool call with a message for the model. */
 const MAX_PAUSE_MS = 25 * 60_000
 
@@ -175,6 +177,7 @@ export class OverlayController {
   private reattaching: Promise<void> | undefined
   private stopping = false
   private readonly waitSkippers = new Set<() => void>()
+  private lastWait: { chain: string; endedAt: number } | undefined
   private readonly stoppedAgents = new WeakSet<object>()
   private controlAbort: AbortController | undefined
   /** Progress card lines: host-provided reasoning, brief mid-turn reply, and recent operations. */
@@ -315,7 +318,13 @@ export class OverlayController {
   }
 
   /** Register an active wait so the Pet card / pill exposes the "跳过等待" button. */
-  beginWait(signal: AbortSignal): WaitHandle {
+  /**
+   * `chain` names what is being waited for (the screen, a browser tab). A wait
+   * that follows another on the same thing with no other action in between
+   * (see breakWaitChain) keeps the pill's seconds counting instead of restarting.
+   */
+  beginWait(signal: AbortSignal, chain?: string): WaitHandle {
+    const continued = chain !== undefined && this.lastWait?.chain === chain && Date.now() - this.lastWait.endedAt < WAIT_CHAIN_MS
     const ctrl = new AbortController()
     let wasSkipped = false
     let wasStopped = false
@@ -336,7 +345,7 @@ export class OverlayController {
     if (controlSignal?.aborted) onControlAbort()
     else controlSignal?.addEventListener('abort', onControlAbort, { once: true })
     this.waitSkippers.add(skip)
-    const ready = this.helper.call('overlay_waiting', { waiting: true }, 2000).then(() => {}, () => {})
+    const ready = this.helper.call('overlay_waiting', { waiting: true, ...(continued ? { continued: true } : {}) }, 2000).then(() => {}, () => {})
     return {
       signal: ctrl.signal,
       ready,
@@ -345,6 +354,7 @@ export class OverlayController {
       done: () => {
         if (closed) return
         closed = true
+        this.lastWait = chain !== undefined && !wasSkipped ? { chain, endedAt: Date.now() } : undefined
         this.waitSkippers.delete(skip)
         signal.removeEventListener('abort', onParentAbort)
         controlSignal?.removeEventListener('abort', onControlAbort)
@@ -353,6 +363,11 @@ export class OverlayController {
         }
       },
     }
+  }
+
+  /** Any action other than waiting or looking: the next wait counts from zero again. */
+  breakWaitChain(): void {
+    this.lastWait = undefined
   }
 
   /** Mark that the computer-use tool finished and we are now waiting for the LLM API response. */

@@ -1125,6 +1125,7 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
       }
       const tab = lanes.get(call.session, args.tab)
       checkGrant(call, tab.lane)
+      if (!['wait', 'screenshot', 'snapshot', 'read'].includes(action)) computer.overlay.breakWaitChain?.()
       let done: string
       let controls = true
       switch (action) {
@@ -1183,7 +1184,7 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
           const deadline = Date.now() + seconds * 1000
           const needle = typeof args.until === 'string' && args.until.trim() !== '' ? args.until.trim().toLowerCase() : undefined
           const gone = args.gone === true
-          const wait = computer.overlay.beginWait(call.signal)
+          const wait = computer.overlay.beginWait(call.signal, `tab:${tab.key}`)
           const sleepAbortable = (ms: number): Promise<void> => new Promise(resolve => {
             if (ms <= 0 || wait.signal.aborted) { resolve(); return }
             const timer = setTimeout(() => { wait.signal.removeEventListener('abort', onAbort); resolve() }, ms)

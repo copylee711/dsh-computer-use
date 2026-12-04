@@ -20,6 +20,7 @@ export async function startLab() {
     url: '',
     browser: null,
     profile: '',
+    cfg: {}, // timings the pages read from /cfg (load, think, stream, pause)
   }
   const notify = () => { for (const fn of lab.listeners) fn() }
   const server = createServer((req, res) => {
@@ -40,6 +41,7 @@ export async function startLab() {
       })
       return
     }
+    if ((req.url ?? '').split('?')[0] === '/cfg') { res.setHeader('content-type', 'application/json'); res.setHeader('cache-control', 'no-store'); res.end(JSON.stringify(lab.cfg)); return }
     const name = (req.url ?? '/').split('?')[0] === '/' ? 'index.html' : (req.url ?? '').split('?')[0].replace(/^\/+/, '')
     const file = join(ROOT, name)
     if (!file.startsWith(ROOT) || !existsSync(file)) { res.statusCode = 404; res.end(); return }
@@ -63,7 +65,7 @@ export async function startLab() {
   })
 
   /** Open the lab in its own Chromium app window with a throwaway profile (never the user's browser profile). */
-  lab.open = async ({ x = 120, y = 60, width = 1180, height = 820 } = {}) => {
+  lab.open = async ({ x = 120, y = 30, width = 1180, height = 760, page = '' } = {}) => {
     const exe = [
       join(process.env['ProgramFiles'] ?? 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'),
       join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
@@ -74,7 +76,7 @@ export async function startLab() {
     lab.browser = spawn(exe, [
       `--user-data-dir=${lab.profile}`, '--no-first-run', '--no-default-browser-check', '--disable-sync',
       '--disable-features=Translate', `--window-position=${x},${y}`, `--window-size=${width},${height}`,
-      `--app=${lab.url}`,
+      `--app=${lab.url}${page}`,
     ], { stdio: 'ignore', windowsHide: false })
     const ok = await lab.waitFor(() => lab.windows.main?.rects, 20000)
     if (!ok) throw new Error('lab window did not report in')

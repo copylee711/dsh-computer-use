@@ -117,6 +117,7 @@ namespace DshComputerUse
             string trace = elevated ? null : Environment.GetEnvironmentVariable("DSH_CU_TRACE");
             if (string.IsNullOrEmpty(trace)) trace = null;
             else Overlay.WatchUi(trace);
+            StartWatchdog();
             try {
             string line;
             while ((line = input.ReadLine()) != null)
@@ -130,7 +131,11 @@ namespace DshComputerUse
                     if (req.ContainsKey("id")) id = req["id"];
                     reply["id"] = id;
                     long t0 = trace != null ? Environment.TickCount : 0;
-                    reply["result"] = Commands.Run(req);
+                    Commands.Phase = "";
+                    runningCmd = Args.Str(req, "cmd", "");
+                    runningSince = Environment.TickCount;
+                    try { reply["result"] = Commands.Run(req); }
+                    finally { runningCmd = null; }
                     reply["ok"] = true;
                     if (trace != null)
                     {
@@ -157,6 +162,39 @@ namespace DshComputerUse
                 }
             }
             return 0;
+        }
+
+        static volatile string runningCmd;
+        static volatile int runningSince;
+
+        /**
+         * Commands run one at a time, so one that hangs stalls every later call.
+         * Report a command still running after 3 s once, with the phase it is
+         * in, so the plugin can say where it got stuck.
+         */
+        static void StartWatchdog()
+        {
+            var t = new Thread(delegate ()
+            {
+                string reported = null;
+                int reportedSince = 0;
+                while (true)
+                {
+                    Thread.Sleep(500);
+                    string cmd = runningCmd;
+                    int since = runningSince;
+                    if (cmd == null || unchecked(Environment.TickCount - since) < 3000) continue;
+                    if (reported == cmd && reportedSince == since) continue;
+                    reported = cmd; reportedSince = since;
+                    var data = new Dictionary<string, object>();
+                    data["cmd"] = cmd;
+                    data["phase"] = Commands.Phase ?? "";
+                    data["ms"] = unchecked(Environment.TickCount - since);
+                    EmitDataEvent("slow_command", data);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         public static void Emit(Dictionary<string, object> msg)
@@ -195,6 +233,17 @@ namespace DshComputerUse
 
     internal static class Commands
     {
+        /** What the running command is doing right now, for the slow-command watchdog. */
+        public static volatile string Phase = "";
+
+        static Native.POINT PointOrCursor(Dictionary<string, object> r, string kx, string ky)
+        {
+            if (Args.Has(r, kx)) return new Native.POINT(Args.Int(r, kx, 0), Args.Int(r, ky, 0));
+            Native.POINT p;
+            Native.GetCursorPos(out p);
+            return p;
+        }
+
         public static object Run(Dictionary<string, object> r)
         {
             string cmd = Args.Str(r, "cmd", "");
@@ -207,7 +256,7 @@ namespace DshComputerUse
                 case "frame_delta": return Screen2.FrameDelta(r);
                 case "cursor": { Native.POINT p; Native.GetCursorPos(out p); return Pt(p.X, p.Y); }
                 case "move":
-                    using (new PassThrough())
+                    using (new PassThrough(new Native.POINT(Args.Int(r, "x", 0), Args.Int(r, "y", 0))))
                     {
                         int mx = Args.Int(r, "x", 0), my = Args.Int(r, "y", 0);
                         Overlay.Dodge(mx, my);
@@ -219,11 +268,15 @@ namespace DshComputerUse
                     Native.POINT clickPoint;
                     if (Args.Has(r, "x")) clickPoint = new Native.POINT(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
                     else if (!Native.GetCursorPos(out clickPoint)) throw new Exception("Cannot read cursor position");
+                    Phase = "uncover";
                     using (CardLayer.UncoverClick(clickPoint))
-                    using (new PassThrough()) return Input.Click(r);
-                case "button": using (new PassThrough()) return Input.Button(r);
-                case "drag": using (new PassThrough()) return Input.Drag(r);
-                case "scroll": using (new PassThrough()) return Input.Scroll(r);
+                    {
+                        Phase = "passthrough";
+                        using (new PassThrough(clickPoint)) return Input.Click(r);
+                    }
+                case "button": using (new PassThrough(PointOrCursor(r, "x", "y"))) return Input.Button(r);
+                case "drag": using (new PassThrough(PointOrCursor(r, "x1", "y1"), PointOrCursor(r, "x2", "y2"))) return Input.Drag(r);
+                case "scroll": using (new PassThrough(PointOrCursor(r, "x", "y"))) return Input.Scroll(r);
                 case "keys": return Input.Keys(r);
                 case "key_state": return Input.KeyState(r);
                 case "type": return Input.Type(Args.Str(r, "text", ""), Args.Int(r, "chunkDelay", 8), Args.Int(r, "charDelay", 0));

@@ -114,7 +114,7 @@ describe('0.13.0 P0: CDP strict active-tab matching, WS validation, and toggle',
 describe('0.13.0 P1: Tri-state ui_point_click prevents double-submit on timeout/uncertain', () => {
   it('never falls back to physical click when ui_point_click times out or returns uncertain', async () => {
     // Case 1: helper reports uncertain: true (Invoke started and blocked on modal dialog)
-    const h1 = makeHarness({ elementFirstClick: true }, cmd => {
+    const h1 = makeHarness({ uiaPointClick: true }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return CHROME
       if (cmd === 'ui_point_click') return { ok: false, uncertain: true, reason: 'uia_invoke_timeout' }
@@ -130,7 +130,7 @@ describe('0.13.0 P1: Tri-state ui_point_click prevents double-submit on timeout/
     expect(h1.calls.some(c => c.cmd === 'click')).toBe(false)
 
     // Case 2: helper call throws / times out
-    const h2 = makeHarness({ elementFirstClick: true }, cmd => {
+    const h2 = makeHarness({ uiaPointClick: true }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return CHROME
       if (cmd === 'ui_point_click') throw new Error('computer-use helper timed out on "ui_point_click"')
@@ -148,7 +148,7 @@ describe('0.13.0 P1: Tri-state ui_point_click prevents double-submit on timeout/
 describe('0.13.0 P1: Auto-invalidating Set-of-Marks (#N)', () => {
   it('expires #N after any mutating action or window title/geometry change', async () => {
     let curWin = { ...CHROME }
-    const { tools } = makeHarness({ elementFirstClick: false }, cmd => {
+    const { tools } = makeHarness({ uiaPointClick: false }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return curWin
       if (cmd === 'marks') {

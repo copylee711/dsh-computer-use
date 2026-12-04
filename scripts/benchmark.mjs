@@ -116,7 +116,7 @@ const scenarios = [
   {
     name: '4. Tri-state ui_point_click double-submit guard',
     async run() {
-      const { computer, calls, makeCall } = buildHarness({ elementFirstClick: true }, (cmd) => {
+      const { computer, calls, makeCall } = buildHarness({ uiaPointClick: true }, (cmd) => {
         if (cmd === 'displays') return [DISPLAY]
         if (cmd === 'foreground' || cmd === 'window_at') return CHROME
         if (cmd === 'ui_point_click') return { ok: false, uncertain: true, reason: 'uia_invoke_timeout' }
@@ -131,7 +131,7 @@ const scenarios = [
   {
     name: '5. Set-of-Marks #N auto-invalidation on mutation',
     async run() {
-      const { tools } = buildHarness({ elementFirstClick: false }, (cmd) => {
+      const { tools } = buildHarness({ uiaPointClick: false }, (cmd) => {
         if (cmd === 'displays') return [DISPLAY]
         if (cmd === 'foreground' || cmd === 'window_at') return CHROME
         if (cmd === 'marks') return { ...CHROME, data: Buffer.from('jpg').toString('base64'), width: 1280, height: 720, elements: [{ role: 'Button', name: '批准', x: 500, y: 300, width: 80, height: 30, mark: 1, runtimeId: '1,2' }] }

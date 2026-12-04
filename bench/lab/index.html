@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CU Lab</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 "Microsoft YaHei UI", system-ui, sans-serif; color: #1f2329; background: #f4f5f7; }
+  button, .tab, .ico, .act, .more, #knob, #list { user-select: none; }
+  header { display: flex; align-items: center; gap: 4px; height: 48px; padding: 0 16px; background: #fff; border-bottom: 1px solid #e5e6eb; }
+  header .logo { font-weight: 700; margin-right: 24px; }
+  .tab { padding: 6px 14px; border-radius: 6px; cursor: pointer; }
+  .tab.on { background: #e8f0ff; color: #1d5bd8; }
+  main { display: grid; grid-template-columns: 56px 1fr 300px; gap: 12px; padding: 12px; }
+  .rail { display: flex; flex-direction: column; gap: 10px; align-items: center; padding-top: 4px; }
+  .ico { width: 28px; height: 28px; border-radius: 8px; background: #dfe3ea; display: grid; place-items: center; font-size: 13px; cursor: pointer; }
+  .ico:hover { background: #c9d3e6; }
+  .card { background: #fff; border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(0,0,0,.05); }
+  .post { display: grid; grid-template-columns: 40px 1fr; gap: 10px; padding: 10px 0; border-bottom: 1px solid #f0f1f3; }
+  .avatar { width: 40px; height: 40px; border-radius: 50%; cursor: pointer; }
+  .name { color: #1d5bd8; cursor: pointer; font-weight: 600; }
+  .time { color: #8a9099; font-size: 12px; cursor: pointer; }
+  .text { margin: 4px 0; max-height: 42px; overflow: hidden; }
+  .text.full { max-height: none; }
+  .more { color: #1d5bd8; font-size: 12px; cursor: pointer; }
+  .acts { display: flex; gap: 14px; margin-top: 4px; }
+  .act { width: 16px; height: 16px; border-radius: 3px; background: #c5cad3; cursor: pointer; }
+  .grid { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button { font: inherit; border: 1px solid #c9cdd4; background: #fff; border-radius: 6px; cursor: pointer; padding: 0; }
+  button:active { background: #eef3ff; }
+  #b-80 { width: 80px; height: 32px; } #b-40 { width: 40px; height: 24px; } #b-24 { width: 24px; height: 18px; font-size: 11px; } #b-14 { width: 14px; height: 12px; font-size: 8px; }
+  input[type=text], textarea { font: inherit; border: 1px solid #c9cdd4; border-radius: 6px; padding: 4px 8px; width: 100%; }
+  #list { height: 180px; overflow: auto; border: 1px solid #e5e6eb; border-radius: 6px; }
+  #list div { padding: 4px 10px; border-bottom: 1px solid #f3f4f6; }
+  #list div.sel { background: #e8f0ff; }
+  #slider { position: relative; height: 24px; background: #eef0f3; border-radius: 12px; }
+  #knob { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: #1d5bd8; cursor: grab; }
+  #menu { position: fixed; display: none; background: #fff; border: 1px solid #d0d4db; border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.15); padding: 4px 0; min-width: 120px; }
+  #menu div { padding: 4px 14px; cursor: pointer; } #menu div:hover { background: #eef3ff; }
+  #modal { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; place-items: center; }
+  #modal .dlg { width: 360px; background: #fff; border-radius: 10px; padding: 16px; }
+  #toast { position: fixed; right: 16px; bottom: 16px; background: #1f2329; color: #fff; padding: 6px 12px; border-radius: 6px; opacity: 0; transition: opacity .2s; }
+  #pad { height: 40px; border: 1px dashed #c9cdd4; border-radius: 6px; color: #8a9099; display: grid; place-items: center; font-size: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+  .late { color: #8a9099; }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">CU Lab</span>
+  <span class="tab on" data-t="tab-feed">动态</span>
+  <span class="tab" data-t="tab-forms">表单</span>
+  <span class="tab" data-t="tab-about">关于</span>
+</header>
+<main>
+  <nav class="rail">
+    <div class="ico" data-t="rail-msg" title="消息">消</div>
+    <div class="ico" data-t="rail-contacts" title="联系人">联</div>
+    <div class="ico" data-t="rail-space" title="空间">★</div>
+    <div class="ico" data-t="rail-docs" title="文档">文</div>
+    <div class="ico" data-t="rail-more" title="更多">≡</div>
+  </nav>
+  <section>
+    <div class="card" id="feed">
+      <div class="post">
+        <svg class="avatar" data-t="avatar-1" viewBox="0 0 40 40"><circle cx="20" cy="20" r="20" fill="#f6a35c"/></svg>
+        <div>
+          <span class="name" data-t="name-1">成子轩</span> <span class="time" data-t="time-1">今天 17:20</span>
+          <div class="text" id="text-1">今天下班路上想了很久，我觉得每个人都可以回家找个班上，也可以继续上学、转行或者去当教练。第二句话写得再长一点，这样两行放不下，后面的内容就会被折叠起来。第三句话说的是周末的安排：先去图书馆还书，再去菜市场买菜，晚上和朋友一起吃火锅。第四句话是一些零碎的感想，关于工作、关于学习、也关于怎么照顾好自己的身体。最后一句话是：记得按时吃饭，早点睡觉。</div>
+          <span class="more" data-t="more-1">查看全文</span>
+          <div class="acts"><span class="act" data-t="like-1" title="赞"></span><span class="act" data-t="comment-1" title="评论"></span><span class="act" data-t="share-1" title="转发"></span></div>
+        </div>
+      </div>
+      <div class="post">
+        <svg class="avatar" data-t="avatar-2" viewBox="0 0 40 40"><circle cx="20" cy="20" r="20" fill="#6c9ef8"/></svg>
+        <div>
+          <span class="name" data-t="name-2">林夏</span> <span class="time" data-t="time-2">昨天 21:03</span>
+          <div class="text">周末去爬山，天气很好。</div>
+          <span class="more" data-t="detail-2">打开详情窗口</span>
+          <div class="acts"><span class="act" data-t="like-2" title="赞"></span><span class="act" data-t="comment-2" title="评论"></span></div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row">尺寸：<div class="grid">
+        <button id="b-80" data-t="btn-80">确定</button>
+        <button id="b-40" data-t="btn-40">好</button>
+        <button id="b-24" data-t="btn-24">×</button>
+        <button id="b-14" data-t="btn-14">·</button>
+      </div></div>
+      <div class="row"><label><input type="checkbox" data-t="check-1"> 自动登录</label>
+        <label><input type="radio" name="r" data-t="radio-a"> 甲</label><label><input type="radio" name="r" data-t="radio-b"> 乙</label></div>
+      <div class="row"><input type="text" id="search" data-t="input-search" placeholder="搜索"></div>
+      <div class="row"><span data-t="dbl-1" style="padding:4px 10px;background:#eef0f3;border-radius:6px">双击我</span>
+        <span data-t="ctx-1" style="padding:4px 10px;background:#eef0f3;border-radius:6px">右键我</span>
+        <button data-t="open-modal" style="padding:4px 10px">打开弹窗</button>
+        <button data-t="late-btn" style="padding:4px 10px">加载</button><span id="late" class="late"></span></div>
+    </div>
+  </section>
+  <aside>
+    <div class="card"><div id="pad" data-t="pad">校准区</div></div>
+    <div class="card"><div id="list" data-t="list"></div></div>
+    <div class="card"><div id="slider" data-t="slider"><div id="knob" data-t="knob"></div></div><div class="row">值：<span id="sval">0</span></div></div>
+  </aside>
+</main>
+<div id="menu"><div data-t="menu-copy">复制</div><div data-t="menu-delete">删除</div></div>
+<div id="modal"><div class="dlg" data-t="dialog">
+  <div style="font-weight:600;margin-bottom:8px">确认操作</div>
+  <div class="row">是否继续？<span class="more" data-t="dialog-link">了解更多</span></div>
+  <div class="row" style="justify-content:flex-end"><button data-t="dialog-cancel" style="padding:4px 12px">取消</button><button data-t="dialog-ok" style="padding:4px 12px">确定</button></div>
+</div></div>
+<div id="toast"></div>
+<script src="/lab.js"></script>
+<script>
+  const list = document.getElementById('list')
+  for (let i = 1; i <= 60; i++) { const d = document.createElement('div'); d.textContent = '项目 ' + i; d.dataset.t = 'item-' + i; list.appendChild(d) }
+  const menu = document.getElementById('menu'), modal = document.getElementById('modal')
+  const toast = text => { const t = document.getElementById('toast'); t.textContent = text; t.style.opacity = 1; clearTimeout(toast.h); toast.h = setTimeout(() => t.style.opacity = 0, 1500) }
+  document.addEventListener('click', e => {
+    const id = e.target.closest('[data-t]')?.dataset.t
+    if (!id) return
+    if (id.startsWith('tab-')) { document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.t === id)); LAB.state('tab', id) }
+    if (id === 'more-1') { document.getElementById('text-1').classList.add('full'); e.target.textContent = '收起'; LAB.state('expanded', true) }
+    if (id === 'detail-2') window.open('/detail.html', 'detail', 'popup,width=520,height=420,left=220,top=160')
+    if (id.startsWith('item-')) { list.querySelectorAll('.sel').forEach(x => x.classList.remove('sel')); e.target.classList.add('sel'); LAB.state('selected', id) }
+    if (id === 'open-modal') { modal.style.display = 'grid'; LAB.state('modal', true) }
+    if (id === 'dialog-ok' || id === 'dialog-cancel') { modal.style.display = 'none'; LAB.state('modal', false); LAB.state('dialog', id) }
+    if (id.startsWith('menu-')) { menu.style.display = 'none'; LAB.state('menu', id) }
+    if (id === 'late-btn') setTimeout(() => { document.getElementById('late').textContent = '已加载'; LAB.state('loaded', true) }, 1500)
+    if (/^(btn|like|avatar|name|time|rail)-/.test(id)) toast('点击了 ' + id)
+    if (!e.target.closest('#menu')) menu.style.display = 'none'
+  })
+  document.addEventListener('contextmenu', e => {
+    if (e.target.closest('[data-t="ctx-1"]')) { e.preventDefault(); menu.style.left = e.clientX + 'px'; menu.style.top = e.clientY + 'px'; menu.style.display = 'block'; LAB.state('menuOpen', true) }
+  })
+  document.addEventListener('dblclick', e => { if (e.target.closest('[data-t="dbl-1"]')) LAB.state('dbl', true) })
+  const knob = document.getElementById('knob'), slider = document.getElementById('slider')
+  knob.addEventListener('mousedown', e => {
+    const move = m => { const r = slider.getBoundingClientRect(); const v = Math.max(0, Math.min(1, (m.clientX - r.left - 12) / (r.width - 24))); knob.style.left = (2 + v * (r.width - 24)) + 'px'; document.getElementById('sval').textContent = Math.round(v * 100) }
+    const up = () => { removeEventListener('mousemove', move); removeEventListener('mouseup', up); LAB.state('slider', +document.getElementById('sval').textContent) }
+    addEventListener('mousemove', move); addEventListener('mouseup', up)
+  })
+  document.getElementById('search').addEventListener('input', e => LAB.state('search', e.target.value))
+  document.querySelectorAll('input[type=checkbox],input[type=radio]').forEach(x => x.addEventListener('change', () => LAB.state(x.dataset.t, x.checked)))
+  list.addEventListener('scroll', () => LAB.state('listTop', list.scrollTop))
+</script>
+</body>
+</html>

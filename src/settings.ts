@@ -45,7 +45,7 @@ export const DEFAULTS: Settings = {
   typingMode: 'stream',
   quickSteps: false,
   nativeHelper: true,
-  elementFirstClick: true,
+  uiaPointClick: false,
   restorePointer: false,
   protectPasswords: true,
   windowChangeGuard: true,
@@ -71,7 +71,7 @@ export function resolveConfig(raw: unknown): Settings {
     const value = out[key]
     return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : DEFAULTS[key]
   }
-  const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'reportUserActions' | 'quickSteps' | 'nativeHelper' | 'elementFirstClick' | 'restorePointer' | 'protectPasswords' | 'windowChangeGuard' | 'handOff' | 'cdpEnabled'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
+  const bool = (key: 'defaultSessionEnabled' | 'overlay' | 'autoScreenshot' | 'pauseOnUserInput' | 'reportUserActions' | 'quickSteps' | 'nativeHelper' | 'uiaPointClick' | 'restorePointer' | 'protectPasswords' | 'windowChangeGuard' | 'handOff' | 'cdpEnabled'): boolean => typeof out[key] === 'boolean' ? out[key] : DEFAULTS[key]
   const cdpPort = num('cdpPort', 0, 65535)
   const cdpEnabled = typeof out.cdpEnabled === 'boolean' ? out.cdpEnabled : cdpPort > 0
   const sessionMode: Settings['sessionMode'] = out.sessionMode === 'off' || out.sessionMode === 'on' || out.sessionMode === 'always'
@@ -101,7 +101,7 @@ export function resolveConfig(raw: unknown): Settings {
     userIdleMs: num('userIdleMs', 300, 10_000),
     quickSteps: bool('quickSteps'),
     nativeHelper: bool('nativeHelper'),
-    elementFirstClick: bool('elementFirstClick'),
+    uiaPointClick: bool('uiaPointClick'),
     restorePointer: bool('restorePointer'),
     protectPasswords: bool('protectPasswords'),
     windowChangeGuard: bool('windowChangeGuard'),

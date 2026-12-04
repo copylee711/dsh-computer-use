@@ -10,7 +10,7 @@ import { createTools } from '../src/tools.js'
 const SETTINGS = {
   accessMode: 'allow-all', defaultSessionEnabled: false, blockedApps: [], overlay: true, overlayLabel: 'DeepSeek Harness', hostWindow: 'keep', cardOpacity: 80,
   maxLongEdge: 1280, maxPixels: 1_150_000, jpegQuality: 80, autoScreenshot: true, autoScreenshotDetail: 'standard', settleMs: 0, pauseOnUserInput: true, userIdleMs: 50,
-  typingMode: 'paste', quickSteps: false, nativeHelper: true, handOff: true, elementFirstClick: true, workMode: 'quiet',
+  typingMode: 'paste', quickSteps: false, nativeHelper: true, handOff: true, uiaPointClick: true, workMode: 'quiet',
 } as Settings
 /** The agent's work window, behind the user's. */
 const WORK = { hwnd: 11, exe: 'notepad.exe', title: 'notes', pid: 1, className: 'Notepad', path: '', x: 0, y: 0, width: 1200, height: 800, minimized: false, maximized: false }

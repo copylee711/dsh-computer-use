@@ -1255,7 +1255,8 @@ namespace DshComputerUse
         /** Glide duration for a move of `dist` pixels: short hops stay quick, long sweeps stay readable. */
         public static double GlideDurationMs(double dist)
         {
-            return Math.Max(150.0, Math.Min(420.0, 110.0 + Math.Sqrt(dist) * 9.5));
+            // Quick but still readable: ~120 ms for a short hop, at most 240 ms across the screen.
+            return Math.Max(90.0, Math.Min(240.0, 60.0 + Math.Sqrt(dist) * 5.0));
         }
 
         /** Minimum-jerk position profile (10t^3 - 15t^4 + 6t^5): zero velocity and acceleration at both ends. */

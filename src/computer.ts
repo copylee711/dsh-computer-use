@@ -58,7 +58,7 @@ export interface Settings {
   /** Run screenshots, display / window queries and idle input in-process through DSH's koffi instead of the C# helper. */
   nativeHelper: boolean
   /** Try background UIA semantic click at coordinate before falling back to a physical pointer click. */
-  elementFirstClick: boolean
+  uiaPointClick: boolean
   /** Restore the user's physical mouse position right after a physical click. */
   restorePointer: boolean
   /** Refuse automated typing into password fields (UIA IsPassword / Win32 ES_PASSWORD) and mask values. */
@@ -282,6 +282,8 @@ export const UNCHANGED_TEXT = 'Compared with the previous screenshot, the action
 
 /** How long a named control may take to appear before the action gives up. */
 const TARGET_WAIT_MS = 3000
+/** A click (glide, press, feedback) takes well under a second; longer means something is stuck. */
+const CLICK_TIMEOUT_MS = 8000
 /** Pause between looks while waiting for a control or a window. */
 const POLL_MS = 200
 /** wait until: give up early once the screen and window text have been still this long. */
@@ -1784,7 +1786,7 @@ export class Computer {
         // If the model explicitly retries the exact same spot in the same session/window
         // after a prior UIA invoke (e.g. Qt/WeChat/Electron controls whose InvokePattern is
         // a no-op — excluding destructive/submit buttons), upgrade to a real physical click.
-        if (action === 'left_click' && !named && p && modifiers.length === 0 && s.elementFirstClick && !retryAfterUia) {
+        if (action === 'left_click' && !named && p && modifiers.length === 0 && s.uiaPointClick && !retryAfterUia) {
           let hit: { ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null = null
           let uncertainReason: string | undefined
           try {
@@ -1826,7 +1828,7 @@ export class Computer {
           count,
           modifiers,
           ...(s.restorePointer ? { restorePointer: true } : {}),
-        })
+        }, CLICK_TIMEOUT_MS)
         const clickedAt = p ?? (typeof clickRes?.x === 'number' && typeof clickRes?.y === 'number' ? { x: clickRes.x, y: clickRes.y } : undefined)
         const repeat = this.noteClick(clickedAt, clickRes?.repeat, 'physical', { session: call.session, ...(clickHwnd !== undefined ? { hwnd: clickHwnd } : {}) })
         const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
@@ -1867,7 +1869,7 @@ export class Computer {
         const direction = input.scroll_direction ?? 'down'
         const dy = direction === 'down' ? amount : direction === 'up' ? -amount : 0
         const dx = direction === 'right' ? amount : direction === 'left' ? -amount : 0
-        await h.call('scroll', { ...(p ?? {}), dx, dy, modifiers: parseModifiers(input.modifiers) })
+        await h.call('scroll', { ...(p ?? {}), dx, dy, modifiers: parseModifiers(input.modifiers) }, CLICK_TIMEOUT_MS)
         return { text: `Scrolled ${direction} ${amount}.` }
       }
       case 'type': {
@@ -1887,7 +1889,7 @@ export class Computer {
             if (named) p = await this.namedClickPoint(call, input.target!, named)
             else clickWin = await this.checkPointer(call, p, 'click')
             const ch = await this.helperFor(call, clickWin, 'click')
-            await ch.call('click', { ...(p ?? {}), button: 'left', count: 1, modifiers: [] })
+            await ch.call('click', { ...(p ?? {}), button: 'left', count: 1, modifiers: [] }, CLICK_TIMEOUT_MS)
           }
           await sleep(120, undefined, { signal: call.signal })
           if (named) await this.checkNamed(call, named.window)

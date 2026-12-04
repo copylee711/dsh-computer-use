@@ -698,7 +698,18 @@ namespace DshComputerUse
             string text = ""; string source = "none"; Exception error = null;
             var worker = new Thread(delegate ()
             {
-                try { text = Read(hwnd, out source); }
+                try
+                {
+                    // Chromium and Electron build their page tree only once a client asks for it.
+                    IntPtr render = ChromiumRoot(hwnd);
+                    if (render != hwnd) WakeAccessibility(render);
+                    text = Read(hwnd, out source);
+                    if (render != hwnd && text.Trim().Length < 40)
+                    {
+                        Thread.Sleep(500);
+                        text = Read(hwnd, out source);
+                    }
+                }
                 catch (Exception ex) { error = ex; }
             });
             worker.IsBackground = true;

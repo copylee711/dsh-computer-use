@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CU Lab 详情</title>
+<style>
+  body { margin: 0; font: 14px/1.6 "Microsoft YaHei UI", system-ui, sans-serif; background: #fff; color: #1f2329; }
+  .wrap { padding: 16px; }
+  .more { color: #1d5bd8; font-size: 12px; cursor: pointer; }
+  .text { max-height: 24px; overflow: hidden; } .text.full { max-height: none; }
+  button { font: inherit; padding: 4px 12px; border: 1px solid #c9cdd4; background: #fff; border-radius: 6px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div style="font-weight:600">林夏 · 昨天 21:03</div>
+  <div class="text" id="dt">周末去爬山，天气很好。山顶的风很大，拍了很多照片，下山的时候遇到了下雨，大家一起躲在凉亭里聊天，等雨停了才继续走。这一段同样需要点“查看全文”才能看到全部内容。回来的路上又去吃了一碗热汤面，老板说这家店开了二十多年，墙上贴满了以前客人的照片。到家以后整理照片花了一个多小时，挑了九张发出来，剩下的留着以后慢慢看。下周还想去另一座山，听说那里的日出很好看，要凌晨四点出发。最后一句：下次见。</div>
+  <span class="more" data-t="detail-more">查看全文</span>
+  <div style="margin-top:12px"><button data-t="detail-like">赞</button> <button data-t="detail-close">关闭</button></div>
+</div>
+<script src="/lab.js"></script>
+<script>
+  document.addEventListener('click', e => {
+    const id = e.target.closest('[data-t]')?.dataset.t
+    if (id === 'detail-more') { document.getElementById('dt').classList.add('full'); LAB.state('detailExpanded', true) }
+    if (id === 'detail-like') LAB.state('detailLiked', true)
+    if (id === 'detail-close') { LAB.state('detailClosed', true); setTimeout(() => window.close(), 50) }
+  })
+</script>
+</body>
+</html>

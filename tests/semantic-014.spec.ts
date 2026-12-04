@@ -278,7 +278,7 @@ describe('0.14.0: Skip-wait early wakeup and stop-control return to DSH', () => 
 
 describe('0.14.1: Repeat UIA invoke physical-click fallback & waitForChange settle', () => {
   it('upgrades a retried left_click at the same spot from silent UIA invoke to a physical click', async () => {
-    const { computer, calls, makeCall } = makeHarness({ elementFirstClick: true }, cmd => {
+    const { computer, calls, makeCall } = makeHarness({ uiaPointClick: true }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return WIN
       if (cmd === 'windows') return [WIN]

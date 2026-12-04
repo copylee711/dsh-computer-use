@@ -111,7 +111,7 @@ export interface Config {
   typingMode?: TypingMode
   quickSteps?: boolean
   nativeHelper?: boolean
-  elementFirstClick?: boolean
+  uiaPointClick?: boolean
   restorePointer?: boolean
   protectPasswords?: boolean
   windowChangeGuard?: boolean
@@ -246,9 +246,9 @@ export const Config: z<Config> = z.object({
     'zh-CN': { $description: '截图、显示器与窗口查询、无浮层时的输入改由 DeepSeek Harness 自带的 koffi 在进程内完成（更快，也不受智能应用控制拦截）；关闭则全部交给 C# 辅助程序' },
     'en-US': { $description: 'Take screenshots, display and window queries, and input while no overlay is shown in-process through the koffi that DeepSeek Harness ships (faster, and not blocked by Smart App Control); off sends everything to the C# helper' },
   }),
-  elementFirstClick: z.boolean().default(true).volatile().i18n({
-    'zh-CN': { $description: '坐标点击优先走后台 UIA 语义触发（命中原生按钮/复选框/标签页时不移动真实鼠标、不抢焦点）' },
-    'en-US': { $description: 'Try background UIA semantic click at coordinate before moving the physical pointer' },
+  uiaPointClick: z.boolean().default(false).volatile().i18n({
+    'zh-CN': { $description: '坐标点击先尝试后台 UIA 语义触发（默认关闭：按截图坐标真实点击更可靠，部分 Electron/Qt 应用里 UIA 触发会变慢或无效）' },
+    'en-US': { $description: 'Try a background UIA semantic click at the coordinate before the physical click (off by default: physical clicks at screenshot coordinates are more reliable; UIA is slow or a no-op in some Electron/Qt apps)' },
   }),
   restorePointer: z.boolean().default(false).volatile().i18n({
     'zh-CN': { $description: '物理点击完成后立即将真实鼠标还原到原来的位置' },

@@ -116,7 +116,7 @@ interface Draft {
   maxMegapixels: string
   jpegQuality: string
   keepScreenshots: string
-  elementFirstClick: boolean
+  uiaPointClick: boolean
   restorePointer: boolean
   protectPasswords: boolean
   windowChangeGuard: boolean
@@ -153,7 +153,7 @@ function draftFrom(value: unknown): Draft {
     maxMegapixels: String(Math.round(s.maxPixels / 10_000) / 100),
     jpegQuality: String(s.jpegQuality),
     keepScreenshots: String(s.keepScreenshots),
-    elementFirstClick: s.elementFirstClick,
+    uiaPointClick: s.uiaPointClick,
     restorePointer: s.restorePointer,
     protectPasswords: s.protectPasswords,
     windowChangeGuard: s.windowChangeGuard,
@@ -206,7 +206,7 @@ function valuesFrom(d: Draft): Record<string, unknown> {
     maxPixels: Math.round(Number(d.maxMegapixels) * 1_000_000),
     jpegQuality: Math.round(Number(d.jpegQuality)),
     keepScreenshots: Math.round(Number(d.keepScreenshots)),
-    elementFirstClick: d.elementFirstClick,
+    uiaPointClick: d.uiaPointClick,
     restorePointer: d.restorePointer,
     protectPasswords: d.protectPasswords,
     windowChangeGuard: d.windowChangeGuard,
@@ -827,7 +827,7 @@ function ComputerUseSection({ ctx }: { ctx: ClientContext }) {
       h('div', { style: S.cardHeader }, h('h3', { style: S.cardTitle }, '交互接管与操控体验')),
       h(ToggleRow, { title: '检测到你在操作时暂停', hint: '你打字、点击鼠标或滚动滚轮时 AI 等你停手；你切换了窗口时 AI 先重新看屏幕。纯鼠标移动不会误触。', checked: draft.pauseOnUserInput, disabled, onChange: value => edit('pauseOnUserInput', value) }),
       h(ToggleRow, { title: '向 AI 反馈我的接管操作', hint: '将你接管时点击的控件名称、坐标与窗口（脱敏，绝不记录输入明文与密码）告诉 AI，让它理解你的意图而不是覆盖你的操作。', checked: draft.reportUserActions, disabled: disabled || !draft.pauseOnUserInput, onChange: value => edit('reportUserActions', value) }),
-      h(ToggleRow, { title: '坐标点击优先后台控件触发', hint: '坐标左键点击命中原生按钮、复选框或标签页时，优先走后台 UIA 语义触发，不移动真实鼠标也不抢焦点。', checked: draft.elementFirstClick, disabled, onChange: value => edit('elementFirstClick', value) }),
+      h(ToggleRow, { title: '坐标点击优先后台控件触发', hint: '默认关闭：坐标点击按截图位置真实点击，最可靠。打开后，坐标左键点击命中原生按钮、复选框或标签页时先尝试后台 UIA 触发（不移动鼠标），但部分应用（如 QQ、微信等 Electron/Qt 界面）里会变慢或点了没反应。', checked: draft.uiaPointClick, disabled, onChange: value => edit('uiaPointClick', value) }),
       h(ToggleRow, { title: '物理点击后还原鼠标位置', hint: '需要真实物理点击时，点击完成后立即把你的鼠标指针还原到原来的位置。', checked: draft.restorePointer, disabled, onChange: value => edit('restorePointer', value) }),
       h(ToggleRow, {
         title: '操作时不深度思考（Beta）',

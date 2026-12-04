@@ -168,21 +168,19 @@ namespace DshComputerUse
             if (showTarget)
             {
                 string preVerb = count >= 3 ? "三击" : count == 2 ? "双击" : button == "right" ? "右键" : button == "middle" ? "中键" : "点击";
+                Commands.Phase = "glide";
                 Overlay.GlideMark(x, y, preVerb + " " + coordLabel, Color.FromArgb(217, 119, 87), 2000, false, false);
             }
             if (moved)
             {
+                Commands.Phase = "dodge";
                 Overlay.Dodge(x, y);
+                Commands.Phase = "move";
                 Move(x, y);
             }
-            if (showTarget)
-            {
-                Thread.Sleep(70);
-            }
-            else if (moved)
-            {
-                Thread.Sleep(30);
-            }
+            // Let the target see the hover before the press (menus and links react to it).
+            if (showTarget || moved) Thread.Sleep(40);
+            Commands.Phase = "input";
             Modifiers(mods, false);
             try
             {
@@ -204,8 +202,10 @@ namespace DshComputerUse
             }
             if (showTarget)
             {
+                Commands.Phase = "mark";
                 Overlay.MarkResult(x, y, button, count, coordLabel);
             }
+            Commands.Phase = "done";
             int repeat = NoteClick(x, y);
             var result = new Dictionary<string, object>();
             result["x"] = x;
@@ -481,18 +481,42 @@ namespace DshComputerUse
         readonly int[] oldEx;
         bool active;
 
-        /** The DSH card and our progress card let injected pointer input through. */
-        public PassThrough()
+        /**
+         * The DSH card and our progress card let injected pointer input through,
+         * but only the ones that lie under one of `points`: changing a window's
+         * style waits for the thread that owns it (the overlay UI thread), so a
+         * click elsewhere must not depend on that thread being free.
+         */
+        public PassThrough(params Native.POINT[] points)
         {
             hwnds = new[] { CardLayer.Hwnd, Overlay.PetHwnd };
             oldEx = new int[hwnds.Length];
             for (int i = 0; i < hwnds.Length; i++)
             {
-                if (hwnds[i] == IntPtr.Zero || !Native.IsWindow(hwnds[i])) { hwnds[i] = IntPtr.Zero; continue; }
+                if (hwnds[i] == IntPtr.Zero || !Native.IsWindow(hwnds[i]) || !Under(hwnds[i], points)) { hwnds[i] = IntPtr.Zero; continue; }
                 oldEx[i] = Native.GetWindowLong(hwnds[i], -20);
-                Native.SetWindowLong(hwnds[i], -20, oldEx[i] | 0x20 | 0x80000); // WS_EX_TRANSPARENT (layered already)
+                SetExStyle(hwnds[i], oldEx[i] | 0x20 | 0x80000); // WS_EX_TRANSPARENT (layered already)
                 active = true;
             }
+        }
+
+        static bool Under(IntPtr hwnd, Native.POINT[] points)
+        {
+            if (points == null || points.Length == 0) return true;
+            Native.RECT r;
+            if (!Native.GetWindowRect(hwnd, out r)) return false;
+            foreach (var p in points)
+                if (p.X >= r.Left - 8 && p.X < r.Right + 8 && p.Y >= r.Top - 8 && p.Y < r.Bottom + 8) return true;
+            return false;
+        }
+
+        /** SetWindowLong on another thread's window, without waiting more than 200 ms for that thread. */
+        static void SetExStyle(IntPtr hwnd, int ex)
+        {
+            var t = new Thread(delegate () { try { Native.SetWindowLong(hwnd, -20, ex); } catch (Exception) { } });
+            t.IsBackground = true;
+            t.Start();
+            t.Join(200);
         }
 
         public void Dispose()
@@ -500,7 +524,7 @@ namespace DshComputerUse
             if (!active) return;
             Thread.Sleep(60); // let the injected input reach its target first
             for (int i = 0; i < hwnds.Length; i++)
-                if (hwnds[i] != IntPtr.Zero && Native.IsWindow(hwnds[i])) Native.SetWindowLong(hwnds[i], -20, oldEx[i]);
+                if (hwnds[i] != IntPtr.Zero && Native.IsWindow(hwnds[i])) SetExStyle(hwnds[i], oldEx[i]);
         }
     }
 

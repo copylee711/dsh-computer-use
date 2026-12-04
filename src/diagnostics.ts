@@ -55,7 +55,7 @@ export interface DiagnosticSnapshot {
     reportUserActions: boolean
     userIdleMs: number
     nativeHelper: boolean
-    elementFirstClick: boolean
+    uiaPointClick: boolean
     restorePointer: boolean
     protectPasswords: boolean
     windowChangeGuard: boolean
@@ -175,7 +175,7 @@ export function buildDiagnosticSnapshot(options: {
       reportUserActions: s.reportUserActions,
       userIdleMs: s.userIdleMs,
       nativeHelper: s.nativeHelper,
-      elementFirstClick: s.elementFirstClick,
+      uiaPointClick: s.uiaPointClick,
       restorePointer: s.restorePointer,
       protectPasswords: s.protectPasswords,
       windowChangeGuard: s.windowChangeGuard,

@@ -124,7 +124,7 @@ describe('0.15.0: Tiered UIA lookup, verified control patterns, adaptive feedbac
   it('scopes repeat UIA click physical fallback by hwnd/session and protects non-idempotent buttons like 提交/删除', async () => {
     let activeWin = WIN
     let buttonName = '提交订单'
-    const { computer, calls, makeCall } = makeHarness({ autoScreenshot: false, elementFirstClick: true }, cmd => {
+    const { computer, calls, makeCall } = makeHarness({ autoScreenshot: false, uiaPointClick: true }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return activeWin
       if (cmd === 'windows') return [activeWin]

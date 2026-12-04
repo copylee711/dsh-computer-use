@@ -30,7 +30,7 @@ function makeHarness(overrides: Partial<Settings> = {}) {
     dispose() {},
   }
   const emit = (event: HelperEvent) => { for (const fn of listeners) fn(event) }
-  const settings = resolveConfig({ ...DEFAULTS, accessMode: 'allow-all', autoScreenshot: false, userIdleMs: 300, windowChangeGuard: false, elementFirstClick: false, ...overrides })
+  const settings = resolveConfig({ ...DEFAULTS, accessMode: 'allow-all', autoScreenshot: false, userIdleMs: 300, windowChangeGuard: false, uiaPointClick: false, ...overrides })
   const overlay = new OverlayController(helper, () => settings, () => {})
   const computer = new Computer(helper, new AccessControl(), overlay, () => settings)
   const call: CallContext = { session: 'takeover-test', agent: undefined, signal: new AbortController().signal, vision: true, autoApprove: true }

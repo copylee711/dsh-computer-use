@@ -143,7 +143,9 @@ async function windowText(computer: Computer, call: CallContext, hwnd: number | 
   }, 20_000)
   if (result.exe) computer.assertReadable(call, result, 'read text from')
   const head = `${result.exe} — "${String(result.title ?? '').slice(0, 80)}"`
-  if (!result.text || result.source === 'none') {
+  // Only the window's own title (an Electron/Chromium page whose tree is not exposed) is no text either.
+  const onlyTitle = (result.text ?? '').trim() === String(result.title ?? '').trim()
+  if (!result.text || result.source === 'none' || onlyTitle) {
     const s = computer.settings()
     if (isBrowser(result) && (s.cdpEnabled || s.cdpPort > 0)) {
       const cdp = await readCdpText({

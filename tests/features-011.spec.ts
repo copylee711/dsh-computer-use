@@ -176,7 +176,7 @@ describe('0.11.0 Computer engine guards, Set-of-Marks, replace typing, and eleme
   })
 
   it('uses element-first background UIA click before physical click, and passes restorePointer when falling back', async () => {
-    const bg = makeHarness({ elementFirstClick: true, windowChangeGuard: false }, cmd => {
+    const bg = makeHarness({ uiaPointClick: true, windowChangeGuard: false }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return WIN
       if (cmd === 'ui_point_click') return { ok: true, mechanism: 'invoke', role: 'Button', name: '确定' }
@@ -186,7 +186,7 @@ describe('0.11.0 Computer engine guards, Set-of-Marks, replace typing, and eleme
     expect(res1.text).toContain('Invoked Button "确定"')
     expect(bg.calls.some(c => c.cmd === 'click')).toBe(false)
 
-    const phys = makeHarness({ elementFirstClick: true, restorePointer: true, windowChangeGuard: false }, cmd => {
+    const phys = makeHarness({ uiaPointClick: true, restorePointer: true, windowChangeGuard: false }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return WIN
       if (cmd === 'ui_point_click') return { ok: false, role: 'Text', name: '发表时间' }
@@ -202,7 +202,7 @@ describe('0.11.0 Computer engine guards, Set-of-Marks, replace typing, and eleme
   it('guards coordinate clicks with WINDOW_CHANGED when foreground window moves or is occluded', async () => {
     let curWin = { ...WIN }
     let pointWin = { ...WIN }
-    const { computer } = makeHarness({ windowChangeGuard: true, elementFirstClick: false }, cmd => {
+    const { computer } = makeHarness({ windowChangeGuard: true, uiaPointClick: false }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground') return curWin
       if (cmd === 'window_at') return pointWin
@@ -225,7 +225,7 @@ describe('0.11.0 Computer engine guards, Set-of-Marks, replace typing, and eleme
     const dir = mkdtempSync(join(tmpdir(), 'cu-tools-011-'))
     const macros = new MacroStore(join(dir, 'macros'))
     const skills = new SkillStore(join(dir, 'builtin'), join(dir, 'user'))
-    const { calls, computer } = makeHarness({ elementFirstClick: false, windowChangeGuard: false }, cmd => {
+    const { calls, computer } = makeHarness({ uiaPointClick: false, windowChangeGuard: false }, cmd => {
       if (cmd === 'displays') return [DISPLAY]
       if (cmd === 'foreground' || cmd === 'window_at') return WIN
       if (cmd === 'marks') {

@@ -138,6 +138,8 @@ export class HelperClient implements HelperLike {
   private readonly overlayChildren = new WeakSet<ChildProcessWithoutNullStreams>()
   private nextId = 0
   private disposed = false
+  /** The helper's last "still running" report: which command, and where it was. */
+  private slow: { cmd: string; phase: string } | undefined
 
   constructor(private readonly log: (message: string) => void = () => {}) {}
 
@@ -171,7 +173,8 @@ export class HelperClient implements HelperLike {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`computer-use helper timed out on "${cmd}"`))
+        const stuck = this.slow?.cmd === cmd && this.slow.phase ? ` (stuck at ${this.slow.phase})` : ''
+        reject(new Error(`computer-use helper timed out on "${cmd}"${stuck}`))
         // The helper handles one command at a time; a stuck one blocks the rest.
         this.kill()
       }, timeoutMs)
@@ -301,6 +304,13 @@ export class HelperClient implements HelperLike {
     }
     if (typeof message.event === 'string') {
       if (message.event === 'ready') { onReady(); return }
+      if (message.event === 'slow_command' && message.data) {
+        const phase = typeof message.data.phase === 'string' ? message.data.phase : ''
+        this.slow = { cmd: String(message.data.cmd ?? ''), phase }
+        this.log(`helper command "${this.slow.cmd}" still running after ${String(message.data.ms)} ms${phase ? ` (at ${phase})` : ''}`)
+        const trace = process.env.DSH_CU_TRACE
+        if (trace) try { appendFileSync(trace, `${Date.now()} SLOW ${this.slow.cmd} ${phase || '-'}\n`) } catch {}
+      }
       for (const listener of this.listeners) {
         try {
           listener({
@@ -313,6 +323,7 @@ export class HelperClient implements HelperLike {
       return
     }
     if (typeof message.id !== 'number') return
+    this.slow = undefined // whatever was slow has finished
     const entry = this.pending.get(message.id)
     if (!entry) return
     this.pending.delete(message.id)

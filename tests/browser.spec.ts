@@ -12,6 +12,11 @@ import { DesktopRouter } from '../src/hidden-desktop.js'
 import type { HelperEvent, HelperLike } from '../src/helper-client.js'
 import { promptText } from '../src/prompt.js'
 import { extensionInstallPrompt } from '../src/client/index.js'
+import { AccessControl } from '../src/access.js'
+import { Computer } from '../src/computer.js'
+import { OverlayController } from '../src/overlay.js'
+import { DEFAULTS } from '../src/settings.js'
+import { createTools } from '../src/tools.js'
 
 describe('page keys', () => {
   it('parses named keys, characters and modifiers', () => {
@@ -235,6 +240,7 @@ describe('prompt', () => {
   it('points web work at the browser tool and explains the background desktop', () => {
     expect(promptText('allow-all', { browser: true })).toContain('select lane "user"')
     expect(promptText('allow-all', { browser: true })).toContain('visible: true')
+    expect(promptText('allow-all', { browser: true })).toContain('browser wait (never shell sleep)')
     expect(promptText('allow-all', { workMode: 'efficient', browser: true })).toContain('Efficient mode:')
     expect(promptText('allow-all')).not.toContain('select lane "user"')
     expect(promptText('allow-all', { workMode: 'background' })).toContain('hidden background desktop')
@@ -309,5 +315,64 @@ describe('jpegSize', () => {
     ])
     expect(jpegSize(buf)).toEqual({ width: 1265, height: 631 })
     expect(jpegSize(Uint8Array.from([0, 1, 2]))).toBeUndefined()
+  })
+})
+
+describe('browser wait action', () => {
+  function setupWaitTool(readPage: () => { title: string; url: string; text: string }) {
+    const calls: Array<{ cmd: string; args: Record<string, unknown> }> = []
+    const listeners = new Set<(event: HelperEvent) => void>()
+    const helper: HelperLike = {
+      async call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+        calls.push({ cmd, args })
+        if (cmd === 'displays') return [{ x: 0, y: 0, width: 1920, height: 1080, primary: true, dpi: 96, name: 'D1' }] as T
+        if (cmd === 'windows') return [] as T
+        return null as T
+      },
+      onEvent: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+      dispose: () => {},
+    }
+    const emit = (ev: HelperEvent) => { for (const l of listeners) l(ev) }
+    const settings = { ...DEFAULTS, accessMode: 'allow-all' as const, autoScreenshot: false }
+    const access = new AccessControl()
+    const overlay = new OverlayController(helper, () => settings, () => {})
+    const computer = new Computer(helper, access, overlay, () => settings)
+    const tab = { key: 't1', lane: 'extension' as const, targetId: 'tab-1', session: 's1', url: 'https://chat.example/', title: 'Chat', loading: false, opened: [], shotScale: 1, navigations: 0 }
+    const fakeLanes = {
+      get: () => tab,
+      read: async () => readPage(),
+    } as unknown as BrowserLanes
+    const call = { session: 's1', agent: undefined, signal: new AbortController().signal, vision: true, autoApprove: true }
+    const tools = createTools({
+      computer,
+      browser: fakeLanes,
+      async saveImage(shot, name) { return { attachmentId: 'a', mediaType: 'image/jpeg', bytes: shot.data.length, width: shot.width, height: shot.height, name } },
+      async context() { return call },
+    })
+    const browser = tools.find(t => t.name === 'browser')!
+    return { browser, calls, emit }
+  }
+
+  it('registers overlay_waiting and ends early when the user clicks skip_wait', async () => {
+    const { browser, calls, emit } = setupWaitTool(() => ({ title: 'Chat', url: 'https://chat.example/', text: '思考中…' }))
+    const pending = browser.execute({ action: 'wait', tab: 't1', duration: 20 }, {} as never) as Promise<{ text: string }>
+    await new Promise(r => setTimeout(r, 80))
+    expect(calls.some(c => c.cmd === 'overlay_waiting' && c.args.waiting === true)).toBe(true)
+    emit({ event: 'skip_wait', reason: 'button' })
+    const res = await pending
+    expect(res.text).toContain('skipped early at user request')
+    expect(calls.some(c => c.cmd === 'overlay_waiting' && c.args.waiting === false)).toBe(true)
+  })
+
+  it('exits early once `until` text appears on the page', async () => {
+    let reads = 0
+    const { browser } = setupWaitTool(() => ({
+      title: 'Chat',
+      url: 'https://chat.example/',
+      text: ++reads >= 2 ? '思考完成：最终回答是 42' : '正在思考…',
+    }))
+    const res = await browser.execute({ action: 'wait', tab: 't1', duration: 15, until: '最终回答' }, {} as never) as { text: string }
+    expect(res.text).toContain('found "最终回答"')
+    expect(res.text).toContain('最终回答是 42')
   })
 })

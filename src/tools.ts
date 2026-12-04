@@ -1026,7 +1026,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
   return tools
 }
 
-const BROWSER_ACTIONS = ['open', 'snapshot', 'click', 'type', 'key', 'scroll', 'select', 'navigate', 'read', 'screenshot', 'dialog', 'show', 'tabs', 'close'] as const
+const BROWSER_ACTIONS = ['open', 'snapshot', 'click', 'type', 'key', 'scroll', 'select', 'navigate', 'read', 'screenshot', 'wait', 'dialog', 'show', 'tabs', 'close'] as const
 type BrowserAction = typeof BROWSER_ACTIONS[number]
 
 interface BrowserArgs {
@@ -1045,11 +1045,14 @@ interface BrowserArgs {
   visible?: boolean
   lane?: 'agent' | 'user'
   screenshot?: boolean
+  duration?: number
+  until?: string
+  gone?: boolean
 }
 
 const BROWSER_LABEL: Record<BrowserAction, string> = {
   open: '打开网页', snapshot: '读取网页控件', click: '点击网页', type: '网页输入', key: '网页按键', scroll: '滚动网页', select: '网页选择',
-  navigate: '网页跳转', read: '读取网页文字', screenshot: '网页截图', dialog: '处理网页对话框', show: '展示网页', tabs: '网页标签', close: '关闭网页',
+  navigate: '网页跳转', read: '读取网页文字', screenshot: '网页截图', wait: '等待网页', dialog: '处理网页对话框', show: '展示网页', tabs: '网页标签', close: '关闭网页',
 }
 
 /** Web pages in background tabs, without the user's screen, pointer or keyboard. */
@@ -1065,23 +1068,26 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
   }
   return defineTool({
     name: 'browser',
-    description: 'Web pages in background tabs, without the user\'s screen, mouse or keyboard: your own agent browser, or (extension connected) background tabs of the user\'s browser with their logins. open a URL; results number the controls [n]: click / type / select by element. Prefer this to operating a browser on screen.',
+    description: 'Drive web pages in background or visible tabs (agent browser, or user browser via extension). Controls are numbered [n]. Use action "wait" (never shell sleep) for loading/streaming so the user can skip.',
     parameters: {
       action: { type: 'string', enum: [...BROWSER_ACTIONS], required: true },
-      tab: { type: 'string', description: 'Tab id (t1...); optional with one tab.' },
-      url: { type: 'string', description: 'open / navigate: address; navigate also back | forward | reload.' },
-      element: { type: 'integer', description: 'Control number [n].' },
+      tab: { type: 'string', description: 'Tab id (t1...).' },
+      url: { type: 'string', description: 'open/navigate URL (or back|forward|reload).' },
+      element: { type: 'integer', description: 'Control [n].' },
       coordinate,
-      text: { type: 'string', description: 'type: text; key: e.g. "Enter", "ctrl+a"; select: option.' },
+      text: { type: 'string', description: 'type text, key combo, or select option.' },
       replace: { type: 'boolean' },
-      submit: { type: 'boolean', description: 'type: press Enter after.' },
+      submit: { type: 'boolean', description: 'Press Enter after type.' },
       direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
       amount: { type: 'integer' },
-      all: { type: 'boolean', description: 'snapshot: whole page.' },
+      all: { type: 'boolean', description: 'Whole page snapshot.' },
       accept: { type: 'boolean' },
-      visible: { type: 'boolean', description: 'open: true brings the new tab to the front so the user can watch; show: false hides again.' },
+      visible: { type: 'boolean', description: 'open: true shows tab; show: false hides.' },
       lane: { type: 'string', enum: ['agent', 'user'] },
       screenshot: { type: 'boolean' },
+      duration: { type: 'number', description: 'wait seconds (0.5–60, default 5).' },
+      until: { type: 'string', description: 'wait text.' },
+      gone: { type: 'boolean', description: 'wait until text disappears.' },
     },
     output,
     timeoutMs: 120_000,
@@ -1153,6 +1159,66 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
         }
         case 'screenshot':
           return withShotOf(tab, `Tab ${tab.key}: "${tab.title.slice(0, 80)}" — ${tab.url.slice(0, 200)}`)
+        case 'wait': {
+          const seconds = Math.min(60, Math.max(0.5, typeof args.duration === 'number' && Number.isFinite(args.duration) ? args.duration : 5))
+          const deadline = Date.now() + seconds * 1000
+          const needle = typeof args.until === 'string' && args.until.trim() !== '' ? args.until.trim().toLowerCase() : undefined
+          const gone = args.gone === true
+          const wait = computer.overlay.beginWait(call.signal)
+          const sleepAbortable = (ms: number): Promise<void> => new Promise(resolve => {
+            if (ms <= 0 || wait.signal.aborted) { resolve(); return }
+            const timer = setTimeout(() => { wait.signal.removeEventListener('abort', onAbort); resolve() }, ms)
+            const onAbort = () => { clearTimeout(timer); resolve() }
+            wait.signal.addEventListener('abort', onAbort, { once: true })
+          })
+          const started = Date.now()
+          let lastPage = await lanes.read(tab).catch(() => ({ title: tab.title, url: tab.url, text: '' }))
+          let lastText = lastPage.text
+          let changed = false
+          let stableSince = started
+          let reason = ''
+          try {
+            await wait.ready
+            while (Date.now() < deadline && !wait.signal.aborted) {
+              if (needle) {
+                const found = lastPage.text.toLowerCase().includes(needle)
+                if (gone ? !found : found) {
+                  reason = gone ? `"${args.until}" disappeared` : `found "${args.until}"`
+                  break
+                }
+              }
+              await sleepAbortable(Math.min(400, Math.max(0, deadline - Date.now())))
+              if (wait.signal.aborted) break
+              lastPage = await lanes.read(tab).catch(() => lastPage)
+              const now = Date.now()
+              if (needle) {
+                const found = lastPage.text.toLowerCase().includes(needle)
+                if (gone ? !found : found) {
+                  reason = gone ? `"${args.until}" disappeared` : `found "${args.until}"`
+                  break
+                }
+              } else if (lastPage.text !== lastText) {
+                changed = true
+                lastText = lastPage.text
+                stableSince = now
+              } else if (changed && now - stableSince >= 1500 && now - started >= 1200) {
+                reason = 'page updated and settled'
+                break
+              }
+            }
+            if (wait.controlStopped()) throw new Error(CONTROL_STOPPED_MESSAGE)
+            if (call.signal.aborted) throw new Error('Cancelled.')
+            if (wait.skipped()) {
+              lastPage = await lanes.read(tab).catch(() => lastPage)
+              reason = 'skipped early at user request'
+            }
+          } finally {
+            wait.done()
+          }
+          const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+          const note = reason ? `Waited ${elapsed}s (${reason}).` : `Waited ${elapsed}s.`
+          return withShotOf(tab, capObservation(`${note}\nTab ${tab.key}: "${lastPage.title.slice(0, 80)}" — ${lastPage.url.slice(0, 200)}\n${lastPage.text}`, OBSERVATION_MAX_CHARS, 400))
+        }
         case 'show': {
           const display = await computer.display()
           done = await lanes.show(tab, args.visible !== false, display)

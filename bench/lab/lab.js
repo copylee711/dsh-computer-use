@@ -10,10 +10,13 @@
   }
   addEventListener('keydown', e => post('/ev', { kind: 'key', key: e.key, t: idOf(document.activeElement), trusted: e.isTrusted }), true)
   addEventListener('wheel', e => post('/ev', { kind: 'wheel', t: idOf(e.target), x: e.clientX, y: e.clientY, dy: e.deltaY }), { capture: true, passive: true })
-  let lastOrigin = ''
+  // On change, and again now and then, so a bench calibrating later still gets a fresh report.
+  let lastOrigin = '', lastOriginAt = 0
   addEventListener('mousemove', e => {
     const o = `${e.screenX - e.clientX},${e.screenY - e.clientY}`
-    if (o !== lastOrigin) { lastOrigin = o; post('/origin', { ox: e.screenX - e.clientX, oy: e.screenY - e.clientY, dpr: devicePixelRatio }) }
+    if (o === lastOrigin && Date.now() - lastOriginAt < 300) return
+    lastOrigin = o; lastOriginAt = Date.now()
+    post('/origin', { ox: e.screenX - e.clientX, oy: e.screenY - e.clientY, dpr: devicePixelRatio })
   }, true)
   let lastRects = ''
   const rects = () => {

@@ -44,10 +44,11 @@ export async function makeHarness(overrides = {}, { verbose = false } = {}) {
   async function calibrate(lab, win, title) {
     const row = (await computer.windows()).find(w => w.title === title)
     if (!row) throw new Error(`window "${title}" not found`)
-    delete lab.windows[win].origin
+    const since = Date.now()
     await helper.call('move', { x: row.x + Math.round(row.width / 2), y: row.y + Math.round(row.height / 2) })
+    await new Promise(r => setTimeout(r, 350))
     await helper.call('move', { x: row.x + Math.round(row.width / 2) + 7, y: row.y + Math.round(row.height / 2) + 5 })
-    if (!await lab.waitFor(() => lab.windows[win].origin, 3000)) throw new Error(`no origin from ${win}`)
+    if (!await lab.waitFor(() => lab.windows[win].origin?.at >= since && lab.windows[win].origin, 3000)) throw new Error(`no origin from ${win}`)
     return row
   }
 

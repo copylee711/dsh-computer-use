@@ -22,6 +22,7 @@ namespace DshComputerUse
         static extern bool ScreenToClient(IntPtr hwnd, ref Native.POINT p);
 
         const uint EM_SETSEL = 0x00B1, EM_REPLACESEL = 0x00C2, WM_SETTEXT = 0x000C, WM_MOUSEWHEEL = 0x020A, WM_MOUSEHWHEEL = 0x020E;
+        const uint WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
 
         static readonly ControlType[] Pressable = {
             ControlType.Button, ControlType.CheckBox, ControlType.RadioButton, ControlType.MenuItem, ControlType.TabItem,
@@ -54,6 +55,7 @@ namespace DshComputerUse
             var result = new Dictionary<string, object>();
             result["performed"] = false;
             Exception error = null;
+            IntPtr before = Native.GetForegroundWindow();
             var worker = new Thread(delegate ()
             {
                 try { Run(hwnd, action, runtimeId, x, y, r, result); }
@@ -64,11 +66,13 @@ namespace DshComputerUse
             worker.Start();
             if (!worker.Join(Args.Int(r, "timeoutMs", 6000))) throw new Exception("UI Automation timed out on this window");
             if (error != null) throw error;
+            if (action != "scroll") GiveBackForeground(before, hwnd, result);
             return result;
         }
 
         static void Run(IntPtr hwnd, string action, string runtimeId, int x, int y, Dictionary<string, object> r, Dictionary<string, object> result)
         {
+            Uia.EnsureAwake(hwnd);
             var root = AutomationElement.FromHandle(hwnd);
             if (root == null) return;
             AutomationElement target = null;
@@ -82,20 +86,130 @@ namespace DshComputerUse
                 Scroll(hwnd, target, x, y, Args.Int(r, "dx", 0), Args.Int(r, "dy", 0), result);
                 return;
             }
+            bool atPoint = runtimeId.Length == 0 && x != int.MinValue && y != int.MinValue;
+            // Nothing pressable there, or only the page itself (a web page's clickable divs are not controls).
+            if (action == "click" && atPoint && (target == null || (target.Current.ControlType == ControlType.Document && !Editable(target))))
+            {
+                if (PostClick(hwnd, x, y, result))
+                {
+                    // The click may have put the caret in a field (an input UI Automation did not report at first).
+                    Thread.Sleep(80);
+                    var field = AtPoint(root, x, y, Typable, null);
+                    if (field != null && Editable(field))
+                    {
+                        result["editable"] = true;
+                        result["role"] = field.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+                        result["name"] = Trim(field.Current.Name);
+                    }
+                    return;
+                }
+                if (target != null && target.Current.ControlType == ControlType.Document) return;
+            }
             if (target == null) return;
             if (!target.Current.IsEnabled) throw new Exception("The control is disabled");
             result["role"] = target.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
             result["name"] = Trim(target.Current.Name);
             var ct = target.Current.ControlType;
-            if (action == "click" && (ct == ControlType.Edit || ct == ControlType.Document))
+            if (action == "click" && Editable(target))
             {
                 // A text field: clicking it only picks where the next text goes (typed in the background).
                 result["editable"] = true;
                 Done(result, "field");
                 return;
             }
-            if (action == "click") Press(target, result);
+            if (action == "click")
+            {
+                Press(target, result);
+                // No pattern to press (a web page's text or div found by name): click its middle instead.
+                if (!(bool)result["performed"])
+                {
+                    System.Windows.Rect b = System.Windows.Rect.Empty;
+                    try { b = target.Current.BoundingRectangle; } catch (Exception) { }
+                    if (!b.IsEmpty) PostClick(hwnd, (int)(b.Left + b.Width / 2), (int)(b.Top + b.Height / 2), result);
+                }
+            }
             else if (action == "type") Type(target, Args.Str(r, "text", ""), Args.Bool(r, "replace", false), result);
+        }
+
+        /**
+         * Pressing a control through UI Automation, or a posted click, can make the
+         * window bring itself forward (Chromium does once the user's foreground lock
+         * has lapsed). Put the user's window back at once, before they notice.
+         */
+        static void GiveBackForeground(IntPtr before, IntPtr hwnd, Dictionary<string, object> result)
+        {
+            if (before == IntPtr.Zero || before == hwnd || Native.GetAncestor(before, 2) == hwnd) return;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < 300)
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                if (fg != before && fg != IntPtr.Zero && Native.GetAncestor(fg, 2) == hwnd) // GA_ROOT: the work window itself, not a dialog it opened
+                {
+                    try { Windows.Focus(before); } catch (Exception) { }
+                    result["foregroundTakenMs"] = (int)watch.ElapsedMilliseconds;
+                    return;
+                }
+                Thread.Sleep(10);
+            }
+        }
+
+        /**
+         * Chromium and Electron windows: a click posted to the render widget under
+         * the point reaches the page as a real click (on elements that expose no
+         * control to UI Automation, like most clickable divs), without the pointer.
+         */
+        static bool PostClick(IntPtr hwnd, int x, int y, Dictionary<string, object> result)
+        {
+            var cls = new StringBuilder(64);
+            Native.GetClassName(hwnd, cls, 64);
+            if (!cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.Ordinal)) return false;
+            IntPtr child = ChildAt(hwnd, x, y);
+            var ccls = new StringBuilder(64);
+            Native.GetClassName(child, ccls, 64);
+            if (ccls.ToString() != "Chrome_RenderWidgetHostHWND")
+            {
+                // The render widget is often left out of hit-testing: look it up by class.
+                child = IntPtr.Zero;
+                for (IntPtr c = Native.FindWindowEx(hwnd, IntPtr.Zero, "Chrome_RenderWidgetHostHWND", null); c != IntPtr.Zero; c = Native.FindWindowEx(hwnd, c, "Chrome_RenderWidgetHostHWND", null))
+                {
+                    Native.RECT rc;
+                    if (Native.GetWindowRect(c, out rc) && x >= rc.Left && x < rc.Right && y >= rc.Top && y < rc.Bottom) { child = c; break; }
+                }
+                if (child == IntPtr.Zero) return false;
+            }
+            var cp = new Native.POINT(x, y);
+            ScreenToClient(child, ref cp);
+            IntPtr l = new IntPtr(((cp.Y & 0xFFFF) << 16) | (cp.X & 0xFFFF));
+            Native.PostMessage(child, WM_MOUSEMOVE, IntPtr.Zero, l);
+            Native.PostMessage(child, WM_LBUTTONDOWN, new IntPtr(1), l); // MK_LBUTTON
+            Native.PostMessage(child, WM_LBUTTONUP, IntPtr.Zero, l);
+            Done(result, "post_click");
+            return true;
+        }
+
+        /** The deepest visible child window of `hwnd` under the screen point. */
+        static IntPtr ChildAt(IntPtr hwnd, int x, int y)
+        {
+            IntPtr child = hwnd;
+            for (int depth = 0; depth < 8; depth++)
+            {
+                var cp = new Native.POINT(x, y);
+                ScreenToClient(child, ref cp);
+                IntPtr next = ChildWindowFromPointEx(child, cp, 0x0001 | 0x0002 | 0x0004); // skip invisible, disabled, transparent
+                if (next == IntPtr.Zero || next == child) break;
+                child = next;
+            }
+            return child;
+        }
+
+        /** A text field that takes typing: an edit box, or a document or combo box with a writable value. */
+        static bool Editable(AutomationElement el)
+        {
+            var ct = el.Current.ControlType;
+            if (ct == ControlType.Edit) return true;
+            if (ct != ControlType.Document) return false;
+            object p;
+            return el.TryGetCurrentPattern(ValuePattern.Pattern, out p) && !((ValuePattern)p).Current.IsReadOnly;
         }
 
         static string Trim(string s) { s = s ?? ""; return s.Length > 60 ? s.Substring(0, 60) : s; }
@@ -161,9 +275,16 @@ namespace DshComputerUse
                 var vp = (ValuePattern)p;
                 string before = vp.Current.Value ?? "";
                 vp.SetValue(replace ? text : before + text);
-                string after = "";
-                try { after = vp.Current.Value ?? ""; } catch (Exception) { }
-                result["verified"] = after.EndsWith(text, StringComparison.Ordinal) || after.Replace("\r\n", "\n").EndsWith(text.Replace("\r\n", "\n"), StringComparison.Ordinal);
+                // Chromium reports the new value a moment later.
+                bool landed = false;
+                for (int i = 0; i < 6 && !landed; i++)
+                {
+                    if (i > 0) Thread.Sleep(50);
+                    string after = "";
+                    try { after = vp.Current.Value ?? ""; } catch (Exception) { }
+                    landed = after.EndsWith(text, StringComparison.Ordinal) || after.Replace("\r\n", "\n").EndsWith(text.Replace("\r\n", "\n"), StringComparison.Ordinal);
+                }
+                result["verified"] = landed;
                 Done(result, "value");
                 return;
             }
@@ -191,14 +312,20 @@ namespace DshComputerUse
         static void Scroll(IntPtr hwnd, AutomationElement el, int x, int y, int dx, int dy, Dictionary<string, object> result)
         {
             object p;
-            if (el != null && el.TryGetCurrentPattern(ScrollPattern.Pattern, out p))
+            // Chromium takes posted wheel messages at full speed (about 100 px a notch),
+            // while its ScrollPattern steps are a few pixels: use the wheel there.
+            var wcls = new StringBuilder(64);
+            Native.GetClassName(hwnd, wcls, 64);
+            bool chromium = wcls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.Ordinal);
+            if (!chromium && el != null && el.TryGetCurrentPattern(ScrollPattern.Pattern, out p))
             {
                 var sp = (ScrollPattern)p;
                 bool can = (dy != 0 && sp.Current.VerticallyScrollable) || (dx != 0 && sp.Current.HorizontallyScrollable);
                 if (can)
                 {
-                    for (int i = 0; i < Math.Abs(dy); i++) sp.ScrollVertical(dy > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement);
-                    for (int i = 0; i < Math.Abs(dx); i++) sp.ScrollHorizontal(dx > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement);
+                    // A wheel notch scrolls three lines; a small increment is one.
+                    for (int i = 0; i < Math.Abs(dy) * 3; i++) sp.ScrollVertical(dy > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement);
+                    for (int i = 0; i < Math.Abs(dx) * 3; i++) sp.ScrollHorizontal(dx > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement);
                     result["role"] = el.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
                     result["name"] = Trim(el.Current.Name);
                     Done(result, "scroll_pattern");
@@ -207,19 +334,25 @@ namespace DshComputerUse
             }
             if (x == int.MinValue || y == int.MinValue) return;
             // Otherwise post wheel messages to the child window under the point (the window itself may be covered).
-            IntPtr child = hwnd;
-            for (int depth = 0; depth < 8; depth++)
-            {
-                var cp = new Native.POINT(x, y);
-                ScreenToClient(child, ref cp);
-                IntPtr next = ChildWindowFromPointEx(child, cp, 0x0001 | 0x0002 | 0x0004); // skip invisible, disabled, transparent
-                if (next == IntPtr.Zero || next == child) break;
-                child = next;
-            }
+            IntPtr child = ChildAt(hwnd, x, y);
             IntPtr l = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
-            for (int i = 0; i < Math.Abs(dy); i++) Native.PostMessage(child, WM_MOUSEWHEEL, new IntPtr((dy > 0 ? -120 : 120) << 16), l);
-            for (int i = 0; i < Math.Abs(dx); i++) Native.PostMessage(child, WM_MOUSEHWHEEL, new IntPtr((dx > 0 ? 120 : -120) << 16), l);
+            // Chromium handles a posted wheel message as one gesture and caps how far it goes (about 6 notches),
+            // and drops messages posted back to back. Send at most 3 notches per message, a frame apart.
+            WheelSteps(child, WM_MOUSEWHEEL, -dy, l);
+            WheelSteps(child, WM_MOUSEHWHEEL, dx, l);
             Done(result, "wheel_message");
+        }
+
+        static void WheelSteps(IntPtr child, uint msg, int notches, IntPtr l)
+        {
+            int left = Math.Max(-90, Math.Min(90, notches));
+            while (left != 0)
+            {
+                int step = Math.Max(-3, Math.Min(3, left));
+                Native.PostMessage(child, msg, new IntPtr((step * 120) << 16), l);
+                left -= step;
+                if (left != 0) System.Threading.Thread.Sleep(40);
+            }
         }
 
         static void Done(Dictionary<string, object> result, string how) { result["performed"] = true; result["mechanism"] = how; }

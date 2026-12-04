@@ -494,6 +494,23 @@ function changed(a: Uint8Array, b: Uint8Array): number {
   return a.length === 0 ? 0 : diff / (a.length / 3)
 }
 
+/**
+ * A small but real change: at least 3 changed sample cells over at least 2
+ * columns (a checkbox ticked, a short "saved" note), not a caret blinking in
+ * one column. Matches Busy() on the C# side.
+ */
+function localChange(a: Uint8Array, b: Uint8Array, cols: number): boolean {
+  let count = 0, minX = Infinity, maxX = -1
+  for (let i = 0, k = 0; i < a.length; i += 3, k++) {
+    if (Math.abs(a[i]! - b[i]!) + Math.abs(a[i + 1]! - b[i + 1]!) + Math.abs(a[i + 2]! - b[i + 2]!) <= 12) continue
+    count++
+    const x = k % cols
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+  }
+  return count >= 3 && maxX - minX + 1 >= 2
+}
+
 interface MarkedFrame {
   rect: string
   sample: Uint8Array
@@ -548,7 +565,7 @@ function screenshot(args: Args): Record<string, unknown> {
       const threshold = typeof args.threshold === 'number' ? args.threshold : 0.0005
       const outPixels = ow * oh
       const prev = markedBySlot.get(slot)
-      if (compare && prev && prev.rect === key && outPixels <= prev.outPixels && quality <= prev.quality && changed(prev.sample, now) < threshold) {
+      if (compare && prev && prev.rect === key && outPixels <= prev.outPixels && quality <= prev.quality && changed(prev.sample, now) < threshold && !localChange(prev.sample, now, Math.ceil(w / 8))) {
         return { unchanged: true }
       }
       markedBySlot.set(slot, { rect: key, sample: now, outPixels, quality })

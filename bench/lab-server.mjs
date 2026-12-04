@@ -4,12 +4,38 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('./lab/', import.meta.url))
+
+// The plugin's in-process fast path loads the koffi.node that DSH ships. A bench
+// runs from this repo, outside DSH, so point it at the DSH CLI's copy (as the
+// headless bench profile would find it) instead of silently measuring the
+// slower C#-only path.
+if (!process.env.DSH_KOFFI_PATH) {
+  const cli = join(homedir(), 'node_modules', '@koromix', 'koffi-win32-x64', 'win32_x64', 'koffi.node')
+  if (existsSync(cli)) process.env.DSH_KOFFI_PATH = cli
+  else console.warn('bench: DSH koffi.node not found; the native fast path is off for this run')
+}
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8' }
+
+/** Move a top-level window by title (in DIPs; this process is not DPI aware) without activating it. */
+async function placeWindow(title, { x, y, width, height }) {
+  const { createRequire } = await import('node:module')
+  const { findKoffi } = await import('../lib/types/native/koffi-path.js')
+  const koffi = createRequire(import.meta.url)(findKoffi())
+  const user32 = koffi.load('user32.dll')
+  const FindWindowW = user32.func('void* __stdcall FindWindowW(str16 cls, str16 title)')
+  const SetWindowPos = user32.func('int __stdcall SetWindowPos(void* hwnd, void* after, int x, int y, int w, int h, uint32_t flags)')
+  for (let i = 0; i < 20; i++) {
+    const hwnd = FindWindowW(null, title)
+    if (hwnd) { SetWindowPos(hwnd, null, x, y, width, height, 0x0004 | 0x0010); return } // NOZORDER | NOACTIVATE
+    await new Promise(r => setTimeout(r, 150))
+  }
+  throw new Error(`window "${title}" not found`)
+}
 
 export async function startLab() {
   const lab = {
@@ -35,7 +61,7 @@ export async function startLab() {
         if (req.url === '/ev') lab.events.push(msg)
         else if (req.url === '/state') lab.state[msg.key] = msg.value
         else if (req.url === '/rects') Object.assign(w, { rects: msg.rects, dpr: msg.dpr, inner: msg.inner, screen: msg.screen, at: msg.ts })
-        else if (req.url === '/origin') w.origin = { x: msg.ox, y: msg.oy }
+        else if (req.url === '/origin') w.origin = { x: msg.ox, y: msg.oy, at: Date.now() }
         else if (req.url === '/hello') w.hello = msg.ts
         notify()
       })
@@ -81,6 +107,19 @@ export async function startLab() {
     const ok = await lab.waitFor(() => lab.windows.main?.rects, 20000)
     if (!ok) throw new Error('lab window did not report in')
     return lab.browser.pid
+  }
+
+  /** Another app window of the same throwaway browser (its page reports under its own window name). */
+  lab.openWindow = async ({ x, y, width, height, page, win, title }) => {
+    if (!lab.browser) throw new Error('open the main window first')
+    const exe = lab.browser.spawnfile
+    spawn(exe, [
+      `--user-data-dir=${lab.profile}`, '--no-first-run', '--no-default-browser-check',
+      `--window-position=${x},${y}`, `--window-size=${width},${height}`, `--app=${lab.url}${page}`,
+    ], { stdio: 'ignore', windowsHide: false })
+    if (!await lab.waitFor(() => lab.windows[win]?.rects, 15000)) throw new Error(`${win} window did not report in`)
+    // A second window of a running browser opens where the first one is, whatever --window-position says: move it.
+    await placeWindow(title, { x, y, width, height })
   }
 
   lab.close = async () => {

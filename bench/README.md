@@ -1,6 +1,6 @@
 # CU Lab bench
 
-A test app plus four benches, so a change to the plugin can be measured before anyone tries it on a real app.
+A test app plus five benches, so a change to the plugin can be measured before anyone tries it on a real app.
 
 **CU Lab** (`lab/`) is a local web page opened in its own Chromium `--app` window, with a throwaway profile. Like QQ NT, WeChat and other Electron apps, it is a Chromium window. It has:
 
@@ -13,6 +13,8 @@ A test app plus four benches, so a change to the plugin can be measured before a
 A second page, `lab/chat.html` ("CU Lab 助手"), is for waiting: an AI-chat style answer that thinks, then streams (optionally with a pause mid-answer), and an order button that covers the page with a loading spinner. It also has a dashboard whose cards fill in one by one behind skeleton placeholders, shimmering or static. The bench sets the timings through `/cfg`, so one page covers answers that finish in 1 s or in 7 s.
 
 A third page, `lab/work.html` ("CU Lab 工作台"), has everyday chores: a shipping form with multi-line fields, a list of 60 notices to scroll through, and a "已复制 · 撤销" toast that hides itself after a few seconds.
+
+A fourth page, `lab/user.html` ("CU Lab 用户窗口"), stands in for the app the user is working in while the plugin works in the background.
 
 Every event the page sees is reported to the bench: where the pointer landed, which target it hit, whether the input was trusted, and page state such as "expanded" or "selected". Results are graded from that record, not from what the tool says it did.
 
@@ -61,16 +63,35 @@ node bench/work.mjs --only type
 - `scroll`: finds "第 48 条通知" by scrolling 5 or 10 at a time, the way a model would. It counts the scroll calls, each of which is also a model round trip.
 - `toast`: clicks "复制链接" and reports how much of the toast's 2 or 3 s life is left when the click returns, then whether "撤销" can still be clicked.
 
+## Background bench: work mode "background"
+
+```powershell
+node bench/bg.mjs                      # background mode
+node bench/bg.mjs --mode quiet         # the same cases in quiet mode
+```
+
+It opens the lab, then the user window in front of it, covering its lower right. With the work mode set to background, it clicks tabs, small links, a checkbox, radio buttons, buttons, a modal, list items and a covered button, types into a field, scrolls the list and waits. Double and right clicks have no background route, so they must refuse with `NEEDS_FOREGROUND`. For each case it reports:
+
+- whether the page saw the action
+- `fg`: the foreground left the user window
+- `real`: the plugin sent real pointer, keyboard or focus input. The bench records the helper commands the plugin sends, so the user's own mouse doesn't count.
+- `flash`: Chromium brought its window forward on a background click and the helper gave the foreground straight back after this many ms. The user may see a brief flicker.
+
+It takes about 30 seconds.
+
 ## Agent bench: a real model doing tasks
 
 ```powershell
 node bench/agent.mjs                   # 15 tasks
 node bench/agent.mjs --only popup,list
 node bench/agent.mjs --only order,chat,chat-short   # the waiting tasks
+node bench/agent.mjs --mode background              # 11 tasks in background mode
 ```
 
-Each task runs through headless DSH with the `bench` profile (see AGENTS.md), on official DeepSeek Flash. The bench checks the outcome against the page's own record. For each task it reports success, wall time, model steps, tool calls, tool time, errors and tokens. The waiting tasks (`order`, `chat`, `chat-short`, `skeleton`) also report `react`: the time from the page finishing to the model's next action. `form-long`, `scroll-find` and `toast` run on the work page. Each row in the results file keeps the page state and `exitAfterFinal`, the time DSH took to exit after its final answer.
+Each task runs through headless DSH with the `bench` profile (see AGENTS.md), on official DeepSeek Flash. The bench checks the outcome against the page's own record. For each task it reports success, wall time, model steps, tool calls, tool time, errors and tokens. The waiting tasks (`order`, `chat`, `chat-short`, `skeleton`) also report `react`: the time from the page finishing to the model's next action. `form-long`, `scroll-find` and `toast` run on the work page. With `--mode background` the bench switches the `bench` profile's work mode for the run (and puts it back after), opens the user window in front of the lab, and runs the 11 tasks that have a background route. Each row also reports `fg-away`: how often and how long the foreground left the user window. Each row in the results file keeps the page state and `exitAfterFinal`, the time DSH took to exit after its final answer.
+
+The benches use the koffi fast path from the installed DSH CLI (`DSH_KOFFI_PATH`), like a real DSH does.
 
 Results of all benches are saved to `bench/results/` (gitignored).
 
-All benches take over the real mouse and keyboard, but only inside the lab window. Keep your hands off the mouse while they run.
+All benches take over the real mouse and keyboard, but only inside the lab windows (the background bench sends no real input, but calibrates once with the pointer). Keep your hands off the mouse while they run.

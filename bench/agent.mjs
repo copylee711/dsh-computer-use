@@ -2,12 +2,16 @@
 // CU Lab app and checks the outcome against what the page itself recorded.
 // Measures success, wall time, model steps, tool calls, tool time and tokens.
 //
-//   pnpm run build && node bench/agent.mjs [--only id,id] [--rounds N]
+//   pnpm run build && node bench/agent.mjs [--only id,id] [--rounds N] [--mode background|quiet]
+//
+// --mode runs the profile in that work mode for this run (restored afterwards),
+// with a stand-in "user window" kept in front of the lab, and counts how often
+// and for how long the foreground left it while the model worked.
 //
 // Needs the `bench` DSH profile (headless + this plugin, see AGENTS.md).
 // Takes over the real mouse inside the lab window while the model works.
 import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -19,6 +23,9 @@ const opt = (name, fallback) => { const i = argv.indexOf(name); return i >= 0 &&
 const DSH = join(homedir(), 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
 const WORKSPACE = opt('--cwd', 'D:\\AI\\Workspace\\bench')
 const PROFILE = opt('--profile', 'bench')
+const MODE = opt('--mode')
+// Tasks a background run can do without the foreground (no right / double click, no drag).
+const BACKGROUND_TASKS = ['expand', 'form', 'list', 'modal', 'tiny', 'popup', 'order', 'chat', 'form-long', 'scroll-find', 'toast']
 
 const hits = (lab, id) => lab.events.some(e => e.kind === 'mousedown' && e.t === id || e.kind === 'click' && e.t === id)
 const TASKS = [
@@ -96,7 +103,40 @@ function analyse(run) {
   return { steps: steps.length, tools: calls.length, toolNames: names, toolMs, errors, tokens, answer: final?.text ?? '', reason: final?.reason?.kind ?? `exit ${run.code}` }
 }
 
-const only = opt('--only')?.split(',')
+const only = opt('--only')?.split(',') ?? (MODE === 'background' ? BACKGROUND_TASKS : undefined)
+
+// Switch the profile's work mode for this run.
+const PATCH = join(homedir(), '.dsh', 'profiles', PROFILE, 'cordis.patch.yml')
+let restorePatch
+if (MODE) {
+  const before = readFileSync(PATCH, 'utf8')
+  if (!/^ {4}workMode: \w+$/m.test(before)) throw new Error(`no workMode line in ${PATCH}`)
+  writeFileSync(PATCH, before.replace(/^ {4}workMode: \w+$/m, `    workMode: ${MODE}`))
+  restorePatch = () => writeFileSync(PATCH, before)
+  process.on('exit', restorePatch)
+}
+
+/** Sample the foreground window while a task runs (koffi from the DSH CLI, as the bench lab sets up). */
+async function foregroundWatch(userTitle) {
+  const { createRequire } = await import('node:module')
+  const { findKoffi } = await import('../lib/types/native/koffi-path.js')
+  const koffi = createRequire(import.meta.url)(findKoffi())
+  const user32 = koffi.load('user32.dll')
+  const GetForegroundWindow = user32.func('void* __stdcall GetForegroundWindow()')
+  const FindWindowW = user32.func('void* __stdcall FindWindowW(str16 cls, str16 title)')
+  const user = koffi.address(FindWindowW(null, userTitle))
+  const away = [] // [start, end] spans with the foreground elsewhere
+  let since
+  const timer = setInterval(() => {
+    const fg = koffi.address(GetForegroundWindow())
+    if (fg !== user && since === undefined) since = Date.now()
+    else if (fg === user && since !== undefined) { away.push(Date.now() - since); since = undefined }
+  }, 50)
+  return {
+    inFront: () => koffi.address(GetForegroundWindow()) === user,
+    stop() { clearInterval(timer); if (since !== undefined) away.push(Date.now() - since); return away },
+  }
+}
 const rounds = Number(opt('--rounds', '1'))
 const rows = []
 console.log(`CU Lab agent bench — profile ${PROFILE}, ${rounds} round(s). Taking over the mouse inside the lab window; keep your hands off it.`)
@@ -108,7 +148,15 @@ for (let r = 0; r < rounds; r++) {
       lab.cfg = task.cfg ?? {}
       await lab.open({ page: task.page ?? '' })
       await sleep(600)
+      let watch
+      if (MODE) {
+        await lab.openWindow({ x: 860, y: 330, width: 520, height: 440, page: 'user.html', win: 'user', title: 'CU Lab 用户窗口' })
+        await sleep(800)
+        watch = await foregroundWatch('CU Lab 用户窗口')
+        if (!watch.inFront()) { watch.stop(); throw new Error('the user window is not in front; not starting') }
+      }
       const run = await runDsh(task.text)
+      const away = watch?.stop()
       await sleep(500)
       const a = analyse(run)
       const ok = Boolean(task.check(lab, a.answer))
@@ -117,8 +165,8 @@ for (let r = 0; r < rounds; r++) {
       const done = task.done && lab.state[task.done]
       const next = done ? run.events.find(e => (e.type === 'tool_call' || e.type === 'final') && run.t0 + e.at > done) : undefined
       const react = next ? run.t0 + next.at - done : undefined
-      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, react, state: lab.state, exitAfterFinal: run.events.find(e => e.type === 'final') ? run.ms - run.events.find(e => e.type === 'final').at : undefined, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
-      console.log(`${task.id.padEnd(10)} ${ok ? 'ok  ' : 'FAIL'} ${String(Math.round(run.ms / 100) / 10).padStart(5)}s steps ${String(a.steps).padStart(2)} tools ${String(a.tools).padStart(2)} (${(a.toolMs / 1000).toFixed(1)}s) clicks ${clicks} err ${a.errors} tok ${a.tokens.input}/${a.tokens.output}${react !== undefined ? ` react ${(react / 1000).toFixed(1)}s` : ''}  ${a.reason}  ${a.answer.replace(/\s+/g, ' ').slice(0, 60)}`)
+      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, react, state: lab.state, ...(away ? { away } : {}), exitAfterFinal: run.events.find(e => e.type === 'final') ? run.ms - run.events.find(e => e.type === 'final').at : undefined, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
+      console.log(`${task.id.padEnd(10)} ${ok ? 'ok  ' : 'FAIL'} ${String(Math.round(run.ms / 100) / 10).padStart(5)}s steps ${String(a.steps).padStart(2)} tools ${String(a.tools).padStart(2)} (${(a.toolMs / 1000).toFixed(1)}s) clicks ${clicks} err ${a.errors} tok ${a.tokens.input}/${a.tokens.output}${react !== undefined ? ` react ${(react / 1000).toFixed(1)}s` : ''}${away ? ` fg-away ${away.length}× (max ${Math.max(0, ...away)}ms)` : ''}  ${a.reason}  ${a.answer.replace(/\s+/g, ' ').slice(0, 60)}`)
     } finally {
       await lab.close()
     }

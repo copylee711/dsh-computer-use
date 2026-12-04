@@ -112,10 +112,21 @@ export function capObservation(text: string, maxChars = OBSERVATION_MAX_CHARS, m
   return out.join('\n')
 }
 
+const SAME_SCREEN_TEXT = 'The screen looks the same as in your previous screenshot.'
+
+/**
+ * Whether the step should have changed the screen, so an unchanged one means it
+ * likely missed. Picking a field in the background (a window that is not active
+ * draws no caret or focus ring) and a wait that found its condition change nothing.
+ */
+function changeExpected(text: string): boolean {
+  return !/type now goes into it|^Text ".*" is (there|gone)|^Waited|^Window ".*" (is there|appeared|is gone)/m.test(text)
+}
+
 async function withShot(host: ToolHost, text: string, shot: Shot | 'unchanged' | undefined, call: CallContext, view: 'full' | 'zoom' = 'full'): Promise<Value> {
   if (shot === undefined) return { text }
   if (shot === 'unchanged') return { text: `${text}
-${UNCHANGED_TEXT}` }
+${changeExpected(text) ? UNCHANGED_TEXT : SAME_SCREEN_TEXT}` }
   if (!call.vision) return { text: `${text}\n(The current model cannot view images; use ui_elements to read the screen.)` }
   const ref = await host.saveImage(shot, 'screenshot.jpg')
   if (view === 'zoom') return { text, image: toJson(ref) }

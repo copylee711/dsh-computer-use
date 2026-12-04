@@ -1295,7 +1295,8 @@ export class Computer {
     let firstSeen: number | undefined
     const started = Date.now()
     const skipMsg = (): string => `Wait for "${subject}" skipped early by the user after ${((Date.now() - started) / 1000).toFixed(1)}s — inspect the new screenshot and continue now.`
-    const textWindow = kind === 'text' ? await this.foreground() : undefined
+    // Quiet / background modes work in a window behind the user's: read that one, not theirs.
+    const textWindow = kind === 'text' ? (this.isQuiet() ? await this.workWindow() : undefined) ?? await this.foreground() : undefined
     if (kind === 'text' && !textWindow) throw new Error('No foreground window to observe for text.')
     const textTab = textWindow && isBrowser(textWindow) ? (await readBrowserTab(this.helper, textWindow))?.tab : undefined
     // Fallback for a condition that will never come true (a label that is always on the page,
@@ -1340,7 +1341,7 @@ export class Computer {
         firstSeen ??= Date.now()
         return Date.now() - firstSeen > 1500
       }
-      const match = await this.find(subject)
+      const match = await this.find(subject, this.isQuiet() ? (await this.workWindow())?.hwnd : undefined)
       if (match.kind === 'missing') suggestions = match.suggestions
       return match.kind !== 'missing'
     }
@@ -1621,7 +1622,9 @@ export class Computer {
         this.noteClick(at.point, undefined, 'uia', { session: call.session, hwnd: at.win.hwnd, ...(r.name ? { name: r.name } : {}) })
         if (r.editable) {
           this.field = { hwnd: Number(at.args.hwnd), x: at.point.x, y: at.point.y, ...(typeof at.args.runtimeId === 'string' ? { runtimeId: at.args.runtimeId } : {}) }
-          return { text: `Picked ${desc(r, 'text field')}${at.label} for typing, in the background (nothing was clicked; type now goes into it).` }
+          return { text: r.mechanism === 'post_click'
+            ? `Clicked into ${desc(r, 'text field')}${at.label} in the background; type now goes into it.`
+            : `Picked ${desc(r, 'text field')}${at.label} for typing, in the background (nothing was clicked; type now goes into it).` }
         }
         return { text: `Clicked ${desc(r, 'control')}${at.label} in the background (${r.mechanism}); the user's foreground and pointer were not touched.` }
       }

@@ -452,7 +452,10 @@ namespace DshComputerUse
                     MarkedFrame prev;
                     if (compare && markedBySlot.TryGetValue(slot, out prev) && prev.Rect == key
                         && outPixels <= prev.OutPixels && quality <= prev.Quality
-                        && Changed(prev.Sample, sample) < Args.Double(r, "threshold", 0.0005))
+                        && Changed(prev.Sample, sample) < Args.Double(r, "threshold", 0.0005)
+                        // A small but real change (a checkbox ticked, a short "saved" note) still counts;
+                        // a text caret blinking in one column does not.
+                        && !Busy(Diff(prev.Sample, sample, (w + 7) / 8)))
                     {
                         var same = new Dictionary<string, object>();
                         same["unchanged"] = true;

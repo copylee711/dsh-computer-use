@@ -68,6 +68,24 @@ namespace DshComputerUse
             catch { }
         }
 
+        static readonly HashSet<long> Awake = new HashSet<long>();
+
+        /**
+         * Wake a Chromium / Electron window's accessibility tree and, the first time,
+         * give it a moment to build: the first query otherwise sees only the frame,
+         * so a click finds no control and a search finds nothing.
+         */
+        internal static void EnsureAwake(IntPtr hwnd)
+        {
+            IntPtr render = ChromiumRoot(hwnd);
+            if (render == hwnd) return;
+            WakeAccessibility(render);
+            WakeAccessibility(hwnd);
+            bool first;
+            lock (Awake) first = Awake.Add(hwnd.ToInt64());
+            if (first) Thread.Sleep(400);
+        }
+
         // A broken provider may never return. Bound background queries rather
         // than creating an unbounded number of stuck threads on repeated reads.
         static readonly SemaphoreSlim WindowCollectors = new SemaphoreSlim(4, 4);
@@ -292,6 +310,7 @@ namespace DshComputerUse
             {
                 try
                 {
+                    EnsureAwake(hwnd);
                     WakeAccessibility(hwnd);
                     var conds = new List<Condition>();
                     conds.Add(new PropertyCondition(AutomationElement.IsOffscreenProperty, false));

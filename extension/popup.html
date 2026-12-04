@@ -3,24 +3,50 @@
 <head>
 <meta charset="utf-8">
 <style>
-  body { width: 280px; margin: 0; padding: 14px 16px 16px; font: 13px/1.55 "Segoe UI", "Microsoft YaHei", sans-serif; color: #1f1e1d; }
+  body { width: 296px; margin: 0; padding: 14px 16px 16px; font: 13px/1.55 "Segoe UI", "Microsoft YaHei", sans-serif; color: #1f1e1d; }
   h1 { margin: 0 0 8px; font-size: 14px; font-weight: 650; display: flex; gap: 8px; align-items: center; }
   h1 img { width: 20px; height: 20px; }
-  .state { display: flex; gap: 8px; align-items: center; margin: 6px 0 12px; }
+  .state { display: flex; gap: 8px; align-items: center; margin: 6px 0 10px; }
   .dot { width: 8px; height: 8px; border-radius: 4px; background: #9aa0a6; flex: none; }
   .connected .dot { background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, .2); }
   p { margin: 0 0 10px; color: #666; font-size: 12px; }
+  .actions { display: flex; flex-direction: column; gap: 8px; }
   button { width: 100%; padding: 8px 12px; border-radius: 9px; border: 1px solid #D97757; background: #D97757; color: #fff; font: inherit; font-weight: 550; cursor: pointer; }
   button.secondary { background: transparent; color: inherit; border-color: rgba(127, 127, 127, .35); }
   button:disabled { opacity: .5; cursor: default; }
-  .err { color: #d33; font-size: 12px; margin-top: 8px; }
+  .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(127, 127, 127, .18); }
+  .toggle-text { flex: 1; min-width: 0; }
+  .toggle-title { font-size: 12.5px; font-weight: 600; color: #1f1e1d; }
+  .toggle-desc { font-size: 11.5px; color: #777; margin-top: 2px; line-height: 1.4; }
+  .switch { position: relative; display: inline-block; width: 38px; height: 22px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; inset: 0; cursor: pointer; background: #ccc; border-radius: 22px; transition: background .18s; }
+  .slider::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: transform .18s; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+  .switch input:checked + .slider { background: #D97757; }
+  .switch input:checked + .slider::before { transform: translateX(16px); }
+  .hint { color: #2f7d4a; font-size: 12px; margin-top: 8px; min-height: 16px; }
+  .err { color: #d33; font-size: 12px; margin-top: 4px; }
 </style>
 </head>
 <body>
   <h1><img src="icons/icon-32.png" alt="">DeepSeek Harness 电脑控制</h1>
   <div class="state" id="state"><span class="dot"></span><span id="label">检查中…</span></div>
-  <p>AI 只能用它自己打开的标签页（在「DeepSeek」标签组里），以及你在这里共享的标签页。</p>
-  <button id="share" disabled>让 AI 使用当前标签页</button>
+  <p id="desc">AI 只能用它自己打开的标签页（在「DSH」标签组里），以及你在这里共享的标签页。</p>
+  <div class="actions">
+    <button id="share" disabled>让 AI 使用当前标签页</button>
+    <button id="share-all" class="secondary" disabled>允许 AI 访问所有已打开标签页</button>
+  </div>
+  <label class="toggle-row">
+    <div class="toggle-text">
+      <div class="toggle-title">默认允许访问所有网页</div>
+      <div class="toggle-desc">开启后自动授权所有已打开及新开的普通网页，无需逐个点击</div>
+    </div>
+    <span class="switch">
+      <input type="checkbox" id="allow-all">
+      <span class="slider"></span>
+    </span>
+  </label>
+  <div class="hint" id="hint"></div>
   <div class="err" id="err"></div>
   <script src="popup.js"></script>
 </body>

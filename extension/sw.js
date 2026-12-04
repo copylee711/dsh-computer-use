@@ -10,7 +10,7 @@
 // quiet minute, so the browser's "debugging" bar shows only while DSH works.
 const HOST = 'com.copylee.dsh_computer_use'
 const IDLE_DETACH_MS = 60_000
-const GROUP_TITLE = 'DeepSeek'
+const GROUP_TITLE = 'DSH'
 
 /** Tab-level methods the plugin may send: page reading and synthetic input, nothing about cookies, storage or the network. */
 const ALLOWED = [
@@ -23,6 +23,7 @@ const ALLOWED = [
 let port = null
 let state = 'off'
 let retry = null
+let allowAllTabs = false
 const attached = new Map() // tabId -> last use (ms)
 const owned = new Set()    // tabs the agent may use
 
@@ -36,14 +37,61 @@ const tabOf = id => {
   if (!m) throw new Error('Unknown target')
   return Number(m[1])
 }
+const isShareable = tab => Boolean(tab && typeof tab.id === 'number' && !tab.incognito && /^(https?|file):/.test(tab.url || tab.pendingUrl || ''))
 
-async function loadOwned() {
-  const { owned: list = [] } = await chrome.storage.session.get('owned').catch(() => ({}))
-  const open = new Set((await chrome.tabs.query({})).map(tab => tab.id))
+function emitTabShared(tab) {
+  post({ method: 'DSH.tabShared', params: { targetInfo: { targetId: targetId(tab.id), type: 'page', url: tab.url || tab.pendingUrl || '', title: tab.title || '' } } })
+}
+
+async function loadState() {
+  const [{ owned: list = [] }, { allowAllTabs: savedAllow = false }] = await Promise.all([
+    chrome.storage.session.get('owned').catch(() => ({})),
+    chrome.storage.local.get('allowAllTabs').catch(() => ({})),
+  ])
+  allowAllTabs = savedAllow === true
+  const tabs = await chrome.tabs.query({}).catch(() => [])
+  const open = new Set(tabs.map(tab => tab.id))
   for (const id of list) if (open.has(id)) owned.add(id)
+  if (allowAllTabs) {
+    for (const tab of tabs) if (isShareable(tab)) owned.add(tab.id)
+    saveOwned()
+  }
 }
 const saveOwned = () => chrome.storage.session.set({ owned: [...owned] }).catch(() => {})
-const ready = loadOwned().catch(() => {})
+const ready = loadState().catch(() => {})
+
+async function shareAllOpenTabs() {
+  await ready
+  const tabs = await chrome.tabs.query({})
+  let added = 0
+  let total = 0
+  for (const tab of tabs) {
+    if (!isShareable(tab)) continue
+    total++
+    if (!owned.has(tab.id)) {
+      owned.add(tab.id)
+      added++
+    }
+    emitTabShared(tab)
+  }
+  saveOwned()
+  return { added, total }
+}
+
+async function syncOwnedToHost() {
+  await ready
+  const tabs = await chrome.tabs.query({}).catch(() => [])
+  let changed = false
+  for (const tab of tabs) {
+    if (!isShareable(tab)) continue
+    if (allowAllTabs && !owned.has(tab.id)) {
+      owned.add(tab.id)
+      changed = true
+    }
+    if (owned.has(tab.id)) emitTabShared(tab)
+  }
+  if (changed) saveOwned()
+}
 
 function setState(next) {
   state = next
@@ -82,7 +130,7 @@ async function group(tabId) {
     const tab = await chrome.tabs.get(tabId)
     const groups = await chrome.tabGroups.query({ windowId: tab.windowId, title: GROUP_TITLE })
     const groupId = await chrome.tabs.group({ tabIds: [tabId], ...(groups[0] ? { groupId: groups[0].id } : { createProperties: { windowId: tab.windowId } }) })
-    if (!groups[0]) await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: 'orange', collapsed: true })
+    await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: 'orange', collapsed: false })
   } catch { /* tab groups are a nicety */ }
 }
 
@@ -104,6 +152,7 @@ async function command(method, params, sessionId) {
     case 'Browser.getVersion':
       return { product: product() }
     case 'Target.setDiscoverTargets':
+      void syncOwnedToHost()
       return {}
     case 'Target.createTarget': {
       const tab = await chrome.tabs.create({ url: params.url || 'about:blank', active: false })
@@ -128,6 +177,9 @@ async function command(method, params, sessionId) {
       if (!owned.has(tabId)) throw new Error('Not a DeepSeek Harness tab.')
       if (params.visible !== false) {
         const tab = await chrome.tabs.update(tabId, { active: true })
+        if (typeof tab.groupId === 'number' && tab.groupId >= 0) {
+          await chrome.tabGroups.update(tab.groupId, { collapsed: false }).catch(() => {})
+        }
         await chrome.windows.update(tab.windowId, { focused: true })
       }
       return {}
@@ -141,7 +193,11 @@ async function command(method, params, sessionId) {
 }
 
 async function handle(message) {
-  if (message?.type === 'state') { setState(message.state); return }
+  if (message?.type === 'state') {
+    setState(message.state)
+    if (message.state === 'connected') void syncOwnedToHost()
+    return
+  }
   if (typeof message?.id !== 'number') return
   try {
     const result = await command(message.method, message.params ?? {}, message.sessionId)
@@ -166,13 +222,26 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 })
 
 chrome.tabs.onCreated.addListener(tab => {
-  if (tab.openerTabId === undefined || !owned.has(tab.openerTabId)) return
-  owned.add(tab.id)
-  saveOwned()
-  post({ method: 'Target.targetCreated', params: { targetInfo: { targetId: targetId(tab.id), type: 'page', openerId: targetId(tab.openerTabId), url: tab.pendingUrl || tab.url || '', title: tab.title || '' } } })
+  if (tab.openerTabId !== undefined && owned.has(tab.openerTabId)) {
+    owned.add(tab.id)
+    saveOwned()
+    post({ method: 'Target.targetCreated', params: { targetInfo: { targetId: targetId(tab.id), type: 'page', openerId: targetId(tab.openerTabId), url: tab.pendingUrl || tab.url || '', title: tab.title || '' } } })
+    return
+  }
+  if (allowAllTabs && isShareable(tab) && !owned.has(tab.id)) {
+    owned.add(tab.id)
+    saveOwned()
+    emitTabShared(tab)
+  }
 })
 
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (allowAllTabs && !owned.has(tabId) && isShareable(tab)) {
+    owned.add(tabId)
+    saveOwned()
+    emitTabShared(tab)
+    return
+  }
   if (!owned.has(tabId) || (change.url === undefined && change.title === undefined)) return
   post({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: targetId(tabId), type: 'page', url: tab.url || '', title: tab.title || '' } } })
 })
@@ -195,26 +264,61 @@ setInterval(() => {
   }
 }, 15_000)
 
-// The popup: connection state, and sharing the current tab with DSH.
+// The popup: connection state, sharing tabs with DSH, and the default allow-all toggle.
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   if (message?.type === 'status') {
-    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => reply({ state, shared: tab ? owned.has(tab.id) : false, url: tab?.url ?? '' }))
+    ready.then(async () => {
+      const [[active], allTabs] = await Promise.all([
+        chrome.tabs.query({ active: true, currentWindow: true }),
+        chrome.tabs.query({}),
+      ])
+      const shareable = allTabs.filter(isShareable)
+      const sharedCount = shareable.filter(tab => owned.has(tab.id)).length
+      reply({
+        state,
+        shared: active ? owned.has(active.id) : false,
+        url: active?.url ?? '',
+        allowAllTabs,
+        totalShareable: shareable.length,
+        sharedCount,
+      })
+    })
     return true
   }
   if (message?.type === 'share') {
-    chrome.tabs.query({ active: true, currentWindow: true }).then(async ([tab]) => {
-      if (!tab || !/^(https?|file):/.test(tab.url || '')) { reply({ ok: false, error: '只能共享网页标签页' }); return }
+    ready.then(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+      if (!tab || !isShareable(tab)) { reply({ ok: false, error: '只能共享网页标签页' }); return }
       if (message.share === false) {
         owned.delete(tab.id)
         if (attached.delete(tab.id)) await chrome.debugger.detach({ tabId: tab.id }).catch(() => {})
         post({ method: 'Target.targetDestroyed', params: { targetId: targetId(tab.id) } })
       } else {
         owned.add(tab.id)
-        post({ method: 'DSH.tabShared', params: { targetInfo: { targetId: targetId(tab.id), type: 'page', url: tab.url || '', title: tab.title || '' } } })
+        emitTabShared(tab)
       }
       saveOwned()
       reply({ ok: true })
     })
+    return true
+  }
+  if (message?.type === 'share_all') {
+    shareAllOpenTabs()
+      .then(res => reply({ ok: true, ...res }))
+      .catch(error => reply({ ok: false, error: String(error?.message ?? error) }))
+    return true
+  }
+  if (message?.type === 'set_allow_all') {
+    ready.then(async () => {
+      allowAllTabs = message.allow === true
+      await chrome.storage.local.set({ allowAllTabs }).catch(() => {})
+      if (allowAllTabs) {
+        const res = await shareAllOpenTabs()
+        reply({ ok: true, allowAllTabs, ...res })
+      } else {
+        reply({ ok: true, allowAllTabs })
+      }
+    }).catch(error => reply({ ok: false, error: String(error?.message ?? error) }))
     return true
   }
   if (message?.type === 'reconnect') { if (!port) connect(); reply({ ok: true }); return false }

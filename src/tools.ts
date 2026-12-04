@@ -137,7 +137,8 @@ async function windowText(computer: Computer, call: CallContext, hwnd: number | 
     ? await computer.foreground().catch(() => undefined)
     : (await computer.windows().catch(() => [])).find(w => w.hwnd === hwnd)
   if (targetWin) computer.assertReadable(call, targetWin, 'read text from')
-  const result = await computer.helper.call<WindowInfo & { text: string; length: number; truncated: boolean; source: string }>('text', {
+  const h = await computer.helperFor(call, targetWin, 'read text from', false)
+  const result = await h.call<WindowInfo & { text: string; length: number; truncated: boolean; source: string }>('text', {
     ...(hwnd === undefined ? {} : { hwnd }), tail: maxTail,
   }, 20_000)
   if (result.exe) computer.assertReadable(call, result, 'read text from')
@@ -604,13 +605,11 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           computer.setWork(target)
           text = `${target.exe} ("${target.title.slice(0, 60)}") is the work window now; it stays behind the user's windows and your screenshots draw it in.`
         } else if (action === 'focus') {
-          const result = await computer.focus(target)
+          const result = await computer.focus(target, call)
           text = result.focused ? `Focused ${target.exe} ("${target.title.slice(0, 60)}").` : `Windows refused to focus ${target.exe}; try clicking it.`
         } else {
-          if (target.elevated) {
-            throw new Error(`Cannot ${action} ${target.exe} ("${target.title.slice(0, 60)}"): it is running as administrator (elevated), so Windows UIPI blocks window commands from this non-elevated plugin.`)
-          }
-          await computer.helper.call('window_cmd', { hwnd: target.hwnd, op: action })
+          const h = await computer.helperFor(call, target, action)
+          await h.call('window_cmd', { hwnd: target.hwnd, op: action })
           text = `${action} ${target.exe} ("${target.title.slice(0, 60)}") done.`
         }
         const shot = await computer.after([{ action: 'key' }], call)
@@ -651,7 +650,8 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         if (targetWin) computer.assertReadable(call, targetWin, 'read UI elements of')
 
         if (marks === true) {
-          const { window: win, elements, shot } = await computer.marks(hwnd, max ?? 120)
+          const h = await computer.helperFor(call, targetWin, 'read UI elements of', false)
+          const { window: win, elements, shot } = await computer.marks(hwnd, max ?? 120, h)
           if (win.exe) computer.assertReadable(call, win as WindowInfo, 'read UI elements of')
           const lines: string[] = []
           for (const [index, el] of elements.entries()) {
@@ -706,20 +706,21 @@ export function createTools(host: ToolHost): ToolDefinition[] {
         if (text === true) return { text: await windowText(computer, call, hwnd, tail) }
         const trimmedQuery = typeof query === 'string' ? query.trim() : ''
         const trimmedRole = typeof role === 'string' ? role.trim() : ''
+        const uiaHelper = await computer.helperFor(call, targetWin, 'read UI elements of', false)
         if (trimmedQuery || trimmedRole) {
           const fast = await computer.findElements({
             ...(hwnd === undefined ? {} : { hwnd }),
             ...(trimmedQuery ? { query: trimmedQuery } : {}),
             ...(trimmedRole ? { role: trimmedRole } : {}),
             maxMatches: Math.min(120, Math.max(5, max ?? 24)),
-          })
+          }, uiaHelper)
           let elements: UiElement[]
           let winInfo: Partial<WindowInfo>
           if (fast) {
             winInfo = fast
             elements = fast.elements
           } else {
-            const fallback = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', {
+            const fallback = await uiaHelper.call<WindowInfo & { elements: UiElement[] }>('ui', {
               ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes: Math.min(400, Math.max(10, max ?? 120)),
             }, 20_000)
             winInfo = fallback
@@ -742,7 +743,7 @@ export function createTools(host: ToolHost): ToolDefinition[] {
           return { text: lines.length ? `${head}\n${lines.join('\n')}` : `${head} No matching controls found.` }
         }
         const maxNodes = Math.min(400, Math.max(10, max ?? 120))
-        const result = await computer.helper.call<WindowInfo & { elements: UiElement[] }>('ui', {
+        const result = await uiaHelper.call<WindowInfo & { elements: UiElement[] }>('ui', {
           ...(hwnd === undefined ? {} : { hwnd }), includeText: includeText === true, popups: true, maxNodes,
         }, 20_000)
         if (result.exe) computer.assertReadable(call, result, 'read UI elements of')
@@ -1078,7 +1079,7 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
       amount: { type: 'integer' },
       all: { type: 'boolean', description: 'snapshot: whole page.' },
       accept: { type: 'boolean' },
-      visible: { type: 'boolean', description: 'show: false hides again.' },
+      visible: { type: 'boolean', description: 'open: true brings the new tab to the front so the user can watch; show: false hides again.' },
       lane: { type: 'string', enum: ['agent', 'user'] },
       screenshot: { type: 'boolean' },
     },
@@ -1107,7 +1108,12 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
         const lane = lanes.pick(args.lane === 'user' ? 'extension' : args.lane === 'agent' ? 'agent' : undefined)
         checkGrant(call, lane)
         const tab = await lanes.open(call.session, args.url, lane, call.signal)
-        return withShotOf(tab, `Opened in background tab ${tab.key}.\n${capObservation(await lanes.report(tab, true))}`)
+        let shown = ''
+        if (args.visible === true) {
+          const display = await computer.display()
+          shown = `\n${await lanes.show(tab, true, display)}`
+        }
+        return withShotOf(tab, `Opened in ${args.visible === true ? 'visible' : 'background'} tab ${tab.key}.${shown}\n${capObservation(await lanes.report(tab, true))}`)
       }
       const tab = lanes.get(call.session, args.tab)
       checkGrant(call, tab.lane)

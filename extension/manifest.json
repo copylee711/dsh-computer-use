@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "DeepSeek Harness 电脑控制",
   "description": "让 DeepSeek Harness 的 AI 在你浏览器的后台标签页里工作：不占用你的屏幕、鼠标和键盘，带着你的登录状态。",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minimum_chrome_version": "116",
   "incognito": "not_allowed",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA760doR+lUw3PqzQVk0OTtxbTTZcGVX65eJ/txLZlN8L6sdLKIO9IsRNr5hfFEmFqdxJX7TYaxeX/b1d6bga9apzi6XLLjDQfg+NMoF3m4AJAqrjOUnsUnUBAaQtiR5a+0NlCDKkj7NLQ7F/FUrdZg49JXw7eqommPUyTDhFILcjX3TqwwKzCFsb5pLTFVboOlXz226Z+qxXX5b5C6RbROEhDASrGRHS6IhdQPTZXCEDVkD2d3AMo19nEfyI5FxeSpg7AYAjirx7mCTtrKYFiuHMu5d3mSSgWpmYQuhNztu45cHVSu9lpXFaK03RgC9NxBjpY3o/xx6Q+GinB6IXYOwIDAQAB",

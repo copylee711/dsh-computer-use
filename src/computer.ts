@@ -8,6 +8,7 @@ import { appMatches, isHostWindow, isTransientShell, type AccessControl, type Ac
 import { isBrowser, isHarnessAddress, readBrowserTab, safeSharedBrowserKeys, type BrowserTab } from './browser-host.js'
 import { compactLimits, contains, regionToPhysical, screenshotSize, toPhysical, toScreenshot, type Display, type Point, type ScreenshotBudget, type ScreenshotDetail, type Size } from './coords.js'
 import type { HelperLike } from './helper-client.js'
+import type { ElevatedHelperLike } from './elevated-helper.js'
 import { parseKeys, parseModifiers } from './keys.js'
 import { DesktopLease } from './lease.js'
 import { matchTarget, parseTarget, type UiElement } from './target.js'
@@ -321,9 +322,21 @@ export class Computer {
     readonly overlay: OverlayController,
     readonly settings: () => Settings,
     lease: DesktopLease = new DesktopLease(),
+    readonly elevated?: ElevatedHelperLike,
   ) {
     this.lease = lease
     overlay.onStart = () => this.noteStart()
+  }
+
+  /** Helper to use for a window: automatically elevates via UAC on demand when the target is an admin (UIPI) window. */
+  async helperFor(call: CallContext, win: WindowInfo | undefined, verb: string, requireForElevated = true): Promise<HelperLike> {
+    if (!win?.elevated) return this.helper
+    if (!this.elevated) {
+      if (requireForElevated) this.assertNotElevated(win, verb)
+      return this.helper
+    }
+    await this.overlay.status(`请求管理员权限以操控 ${win.exe || '窗口'}…`).catch(() => {})
+    return this.elevated.ensure(call.session, `${win.exe || 'this window'} ("${win.title.slice(0, 60)}")`, verb)
   }
 
   // ------------------------------------------------------------ displays
@@ -923,7 +936,7 @@ export class Computer {
     await this.guardNoGo(target)
     const hit = await this.windowAt(target)
     this.checkWebContent(await this.assertAllowed(call, hit, verb), target)
-    this.assertNotElevated(hit, verb)
+    if (!this.elevated) this.assertNotElevated(hit, verb)
     if (point && this.settings().windowChangeGuard && this.lastShotWindow) {
       const snap = this.lastShotWindow
       const cur = await this.foreground().catch(() => undefined)
@@ -946,18 +959,19 @@ export class Computer {
     await this.guardNoGoFocus()
     const window = await this.foreground()
     const tab = await this.assertAllowed(call, window, verb)
-    this.assertNotElevated(window, verb)
+    if (!this.elevated) this.assertNotElevated(window, verb)
     if (tab && !tab.contentFocused) throw new Error('Focus a control in the work tab’s page before sending keyboard input.')
     return window
   }
 
   private async sendKeys(call: CallContext, combos: number[][], holdMs?: number): Promise<void> {
     const window = await this.checkKeyboard(call, 'send keys to')
+    const h = await this.helperFor(call, window, 'send keys to')
     if (window && this.overlay.isRememberedWebWindow(window) && (holdMs !== undefined || !safeSharedBrowserKeys(combos)))
       throw new Error('Browser and window shortcuts are protected in the window containing DeepSeek Harness.')
     const args = holdMs === undefined ? {} : { holdMs }
     if (!this.settings().harnessUrl || !window || !isBrowser(window) || combos.length < 2) {
-      await this.helper.call('keys', { combos, ...args }, holdMs === undefined ? undefined : 20_000)
+      await h.call('keys', { combos, ...args }, holdMs === undefined ? undefined : 20_000)
       return
     }
     // A chord can change the active browser tab without changing the HWND.
@@ -967,7 +981,7 @@ export class Computer {
         await this.checkNamed(call, window)
         if (this.overlay.isRememberedWebWindow(window)) await this.checkKeyboard(call, 'send keys to')
       }
-      await this.helper.call('keys', { combos: [combo], ...args }, holdMs === undefined ? undefined : 20_000)
+      await h.call('keys', { combos: [combo], ...args }, holdMs === undefined ? undefined : 20_000)
     }
   }
 
@@ -1020,12 +1034,12 @@ export class Computer {
   }
 
   /** Capture a Set-of-Marks annotated screenshot and cache indexed elements so `target: "#N"` works directly. */
-  async marks(hwnd?: number, max = 120): Promise<{ window: Partial<WindowInfo>; elements: UiElement[]; shot: Shot }> {
+  async marks(hwnd?: number, max = 120, helper: HelperLike = this.helper): Promise<{ window: Partial<WindowInfo>; elements: UiElement[]; shot: Shot }> {
     await this.refreshDisplays()
     const display = await this.display()
     const budget = this.shotBudget('high')
     const out = screenshotSize(display, budget)
-    const raw = await this.helper.call<Partial<WindowInfo> & { data: string; width: number; height: number; elements?: UiElement[] }>('marks', {
+    const raw = await helper.call<Partial<WindowInfo> & { data: string; width: number; height: number; elements?: UiElement[] }>('marks', {
       ...(hwnd === undefined ? {} : { hwnd }),
       x: display.x, y: display.y, width: display.width, height: display.height,
       outWidth: out.width, outHeight: out.height, quality: budget.jpegQuality,
@@ -1054,8 +1068,8 @@ export class Computer {
   }
 
   /** Targeted C#-side UIA lookup; returns undefined if helper does not support `ui_find`. */
-  async findElements(options: { hwnd?: number; automationId?: string; role?: string; name?: string; query?: string; maxMatches?: number }): Promise<(Partial<WindowInfo> & { elements: UiElement[]; truncated?: boolean }) | undefined> {
-    const res = await this.helper.call<(Partial<WindowInfo> & { elements?: UiElement[]; truncated?: boolean }) | null>('ui_find', {
+  async findElements(options: { hwnd?: number; automationId?: string; role?: string; name?: string; query?: string; maxMatches?: number }, helper: HelperLike = this.helper): Promise<(Partial<WindowInfo> & { elements: UiElement[]; truncated?: boolean }) | undefined> {
+    const res = await helper.call<(Partial<WindowInfo> & { elements?: UiElement[]; truncated?: boolean }) | null>('ui_find', {
       ...(options.hwnd === undefined ? {} : { hwnd: options.hwnd }),
       ...(options.automationId ? { automationId: options.automationId } : {}),
       ...(options.role ? { role: options.role } : {}),
@@ -1238,7 +1252,8 @@ export class Computer {
     const hit = await this.checkNamedPoint(call, point, window, element)
     if (!element.runtimeId || hit.hwnd !== window.hwnd) return false
     if (call.signal.aborted) throw new Error('Cancelled.')
-    const result = await this.helper.call<{ performed: boolean }>('act', {
+    const h = await this.helperFor(call, window, action)
+    const result = await h.call<{ performed: boolean }>('act', {
       hwnd: window.hwnd, pid: window.pid, ...point, runtimeId: element.runtimeId, action,
     }, 4000)
     if (result?.performed === true) return true
@@ -1404,8 +1419,8 @@ export class Computer {
   }
 
   /** Compare the focused field with what was just typed (ValuePattern only; rich editors report 'sent'). */
-  private async readBackTyped(text: string): Promise<{ verification: Verification; note: string }> {
-    const field = await this.helper.call<{ readable?: boolean; value?: string; role?: string; name?: string } | null>('focused_value', { maxChars: Math.min(20000, text.length + 4000) }, 1500).catch(() => null)
+  private async readBackTyped(text: string, helper: HelperLike = this.helper): Promise<{ verification: Verification; note: string }> {
+    const field = await helper.call<{ readable?: boolean; value?: string; role?: string; name?: string } | null>('focused_value', { maxChars: Math.min(20000, text.length + 4000) }, 1500).catch(() => null)
     if (!field?.readable) return { verification: 'sent', note: '' }
     if (typedTextLanded(text, field.value ?? '')) return { verification: 'observed', note: ' Verified: the focused field contains it.' }
     const what = `${field.role || 'field'}${field.name ? ` "${field.name.slice(0, 40)}"` : ''}`
@@ -1736,13 +1751,17 @@ export class Computer {
       case 'mouse_move': {
         const { point: p, label } = await this.aim(input, call)
         if (!p) throw new Error('mouse_move needs coordinate or target.')
-        await this.helper.call('move', { ...p })
+        const hitWin = await this.windowAt(p).catch(() => undefined)
+        const h = await this.helperFor(call, hitWin, 'move mouse over', false)
+        await h.call('move', { ...p })
         return { text: `Moved the mouse${label.replace(/^ (at|on)/, ' to')}.` }
       }
       case 'left_click': case 'right_click': case 'middle_click': case 'double_click': case 'triple_click': {
         const { point, label, named } = await this.aim(input, call)
         let p = point
         const hitWin = !named ? await this.checkPointer(call, p, 'click') : undefined
+        const targetWin = named?.window ?? hitWin
+        const h = await this.helperFor(call, targetWin, 'click')
         const button = action === 'right_click' ? 'right' : action === 'middle_click' ? 'middle' : 'left'
         const count = action === 'double_click' ? 2 : action === 'triple_click' ? 3 : 1
         // Anthropic's schema passes click modifiers in `text`.
@@ -1769,7 +1788,7 @@ export class Computer {
           let hit: { ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null = null
           let uncertainReason: string | undefined
           try {
-            hit = await this.helper.call<{ ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null>('ui_point_click', {
+            hit = await h.call<{ ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null>('ui_point_click', {
               x: p.x, y: p.y, ...(hitWin ? { hwnd: hitWin.hwnd } : {}),
             }, 2000)
           } catch (error) {
@@ -1800,7 +1819,7 @@ export class Computer {
         const labelCoord = input.coordinate
           ? { labelX: Math.round(input.coordinate[0]!), labelY: Math.round(input.coordinate[1]!) }
           : p ? await this.toModel(p).then(m => ({ labelX: m.x, labelY: m.y })) : {}
-        const clickRes = await this.helper.call<ClickResult | null>('click', {
+        const clickRes = await h.call<ClickResult | null>('click', {
           ...(p ?? {}),
           ...labelCoord,
           button,
@@ -1817,33 +1836,38 @@ export class Computer {
       case 'left_click_drag': {
         const from = await this.point(input.start_coordinate, 'start_coordinate')
         const to = await this.point(input.coordinate)
-        await this.checkPointer(call, from, 'drag in')
-        if (this.settings().harnessUrl) await this.checkPointer(call, to, 'drag to')
-        else await this.guardNoGo(to)
-        await this.helper.call('drag', { x1: from.x, y1: from.y, x2: to.x, y2: to.y, button: 'left' })
+        const fromWin = await this.checkPointer(call, from, 'drag in')
+        const toWin = this.settings().harnessUrl ? await this.checkPointer(call, to, 'drag to') : (await this.guardNoGo(to), await this.windowAt(to).catch(() => undefined))
+        const h = await this.helperFor(call, fromWin?.elevated ? fromWin : toWin, 'drag in')
+        await h.call('drag', { x1: from.x, y1: from.y, x2: to.x, y2: to.y, button: 'left' })
         return { text: `Dragged from (${input.start_coordinate!.join(', ')}) to (${input.coordinate!.join(', ')}).` }
       }
       case 'left_mouse_down': case 'left_mouse_up': {
         const p = input.coordinate ? await this.point(input.coordinate) : undefined
+        let win: WindowInfo | undefined
         if (action === 'left_mouse_down') {
           await this.guardNoGo(p ?? await this.cursor())
-          const window = await this.windowAt(p ?? await this.cursor())
-          if (window && this.overlay.isRememberedWebWindow(window))
+          win = await this.windowAt(p ?? await this.cursor())
+          if (win && this.overlay.isRememberedWebWindow(win))
             throw new Error('Use a single drag action within the work page instead of holding the mouse button in this browser window.')
-          await this.assertAllowed(call, window, 'press the mouse in')
+          await this.assertAllowed(call, win, 'press the mouse in')
+        } else {
+          win = await this.windowAt(p ?? await this.cursor()).catch(() => undefined)
         }
-        await this.helper.call('button', { ...(p ?? {}), button: 'left', up: action === 'left_mouse_up' })
+        const h = await this.helperFor(call, win, action === 'left_mouse_down' ? 'press the mouse in' : 'release the mouse in')
+        await h.call('button', { ...(p ?? {}), button: 'left', up: action === 'left_mouse_up' })
         this.heldButton = action === 'left_mouse_down'
         return { text: `Left button ${action === 'left_mouse_down' ? 'down' : 'up'}.` }
       }
       case 'scroll': {
         const { point: p } = await this.aim(input, call)
-        await this.checkPointer(call, p, 'scroll')
+        const hitWin = await this.checkPointer(call, p, 'scroll')
+        const h = await this.helperFor(call, hitWin, 'scroll')
         const amount = Math.max(1, Math.min(30, Math.round(input.scroll_amount ?? 3)))
         const direction = input.scroll_direction ?? 'down'
         const dy = direction === 'down' ? amount : direction === 'up' ? -amount : 0
         const dx = direction === 'right' ? amount : direction === 'left' ? -amount : 0
-        await this.helper.call('scroll', { ...(p ?? {}), dx, dy, modifiers: parseModifiers(input.modifiers) })
+        await h.call('scroll', { ...(p ?? {}), dx, dy, modifiers: parseModifiers(input.modifiers) })
         return { text: `Scrolled ${direction} ${amount}.` }
       }
       case 'type': {
@@ -1859,17 +1883,20 @@ export class Computer {
           let p = point
           const focused = named && await this.semanticAction(call, named, 'focus')
           if (!focused) {
+            let clickWin: WindowInfo | undefined = named?.window
             if (named) p = await this.namedClickPoint(call, input.target!, named)
-            else await this.checkPointer(call, p, 'click')
-            await this.helper.call('click', { ...(p ?? {}), button: 'left', count: 1, modifiers: [] })
+            else clickWin = await this.checkPointer(call, p, 'click')
+            const ch = await this.helperFor(call, clickWin, 'click')
+            await ch.call('click', { ...(p ?? {}), button: 'left', count: 1, modifiers: [] })
           }
           await sleep(120, undefined, { signal: call.signal })
           if (named) await this.checkNamed(call, named.window)
           into = ` (${focused ? 'focused' : 'clicked'}${label} first)`
         }
-        await this.checkKeyboard(call, 'type into')
+        const kbWin = await this.checkKeyboard(call, 'type into')
+        const h = await this.helperFor(call, kbWin, 'type into')
         if (s.protectPasswords) {
-          const pwd = await this.helper.call<{ password?: boolean; name?: string } | null>('password_focus', {}, 1500).catch(() => null)
+          const pwd = await h.call<{ password?: boolean; name?: string } | null>('password_focus', {}, 1500).catch(() => null)
           if (pwd?.password) {
             throw new Error(`Refused to type into a password input${pwd.name ? ` ("${pwd.name.slice(0, 40)}")` : ''}. Circle the field for the user with show_user (wait: true) so they type it themselves, then continue.`)
           }
@@ -1878,8 +1905,8 @@ export class Computer {
           await this.sendKeys(call, parseKeys('ctrl+a'))
           await sleep(50, undefined, { signal: call.signal })
         }
-        const entered = `${await this.enterText(text, call)}${input.replace === true ? ' (replaced existing text)' : ''}${into}`
-        const check = await this.readBackTyped(text)
+        const entered = `${await this.enterText(text, call, h)}${input.replace === true ? ' (replaced existing text)' : ''}${into}`
+        const check = await this.readBackTyped(text, h)
         return { text: `${entered}${check.note}`, verification: check.verification }
       }
       case 'key': {
@@ -1907,9 +1934,10 @@ export class Computer {
         if (op === 'set_value' && this.settings().protectPasswords && element.password) {
           throw new Error(`Refused to set value on password field "${element.name.slice(0, 40)}". Circle the field for the user with show_user (wait: true) so they type it themselves, then continue.`)
         }
+        const h = await this.helperFor(call, window, op)
         const desiredChecked = input.checked !== false
         const desiredValue = input.value ?? input.text ?? ''
-        const res = await this.helper.call<{
+        const res = await h.call<{
           performed?: boolean
           changed?: boolean
           checked?: boolean
@@ -1965,27 +1993,27 @@ export class Computer {
    * by block so the user watches it appear. Between pieces the user can pause
    * (Esc / typing); if another window comes to the front meanwhile, stop.
    */
-  private async enterText(text: string, call: CallContext): Promise<string> {
+  private async enterText(text: string, call: CallContext, helper: HelperLike = this.helper): Promise<string> {
     const mode = this.settings().typingMode
     if (mode === 'paste' && text.length > PASTE_OVER) {
-      await this.helper.call('paste', { text, restore: true })
+      await helper.call('paste', { text, restore: true })
       return `Typed ${text.length} characters (pasted).`
     }
     if (mode === 'stream' && text.length > PASTE_OVER) {
       const blocks = splitBlocks(text)
-      await this.helper.call('clipboard_hold')
+      await helper.call('clipboard_hold')
       try {
         await this.pieces(blocks, call, async (block, i) => {
           await this.overlay.status(`输入中 ${i + 1}/${blocks.length}`)
-          await this.helper.call('paste', { text: block, restore: false, waitMs: 220 })
+          await helper.call('paste', { text: block, restore: false, waitMs: 220 })
         })
       } finally {
-        await this.helper.call('clipboard_release').catch(() => {})
+        await helper.call('clipboard_release').catch(() => {})
       }
       return `Typed ${text.length} characters (streamed in ${blocks.length} blocks).`
     }
     const delay = mode === 'paste' ? 0 : CHAR_DELAY_MS
-    await this.pieces(typingPieces(text), call, part => this.helper.call('type', { text: part, charDelay: delay }, 120_000).then(() => {}))
+    await this.pieces(typingPieces(text), call, part => helper.call('type', { text: part, charDelay: delay }, 120_000).then(() => {}))
     return `Typed ${text.length} characters.`
   }
 
@@ -2038,8 +2066,9 @@ export class Computer {
   // ------------------------------------------------------------- windows
 
   /** Bring a window forward and verify it is the foreground window. */
-  async focus(win: WindowInfo): Promise<WindowInfo & { focused: boolean }> {
-    return this.helper.call<WindowInfo & { focused: boolean }>('focus', { hwnd: win.hwnd })
+  async focus(win: WindowInfo, call?: CallContext): Promise<WindowInfo & { focused: boolean }> {
+    const h = call ? await this.helperFor(call, win, 'focus', false) : this.helper
+    return h.call<WindowInfo & { focused: boolean }>('focus', { hwnd: win.hwnd })
   }
 
   /** Window rectangle in screenshot coordinates, for listings. */

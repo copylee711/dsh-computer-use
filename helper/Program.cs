@@ -82,6 +82,8 @@ namespace DshComputerUse
         {
             // Started by Chrome / Edge as the extension's native-messaging host (browser-host.exe).
             if (BrowserHost.IsLaunch(argv)) return BrowserHost.Run();
+            // Started on demand via UAC ("runas") to operate elevated windows over an authenticated named pipe.
+            if (ElevatedHost.IsLaunch(argv)) return ElevatedHost.Run(argv);
 
             // Must precede every GDI / WinForms call, or the process is stuck in
             // DPI-virtualised coordinates.
@@ -91,19 +93,28 @@ namespace DshComputerUse
             var utf8 = new UTF8Encoding(false);
             var writer = new StreamWriter(Console.OpenStandardOutput(), utf8);
             writer.AutoFlush = true;
-            Out = writer;
             var input = new StreamReader(Console.OpenStandardInput(), utf8);
+            return RunLoop(input, writer, false);
+        }
+
+        public static int RunLoop(TextReader input, TextWriter writer, bool elevated)
+        {
+            Out = writer;
             var parser = new JavaScriptSerializer();
             parser.MaxJsonLength = int.MaxValue;
-            Apps.Warm();
-            Windows.RecoverCards(false);
-            AppDomain.CurrentDomain.ProcessExit += delegate { Overlay.RestoreSystemCursor(false); };
+            if (!elevated)
+            {
+                Apps.Warm();
+                Windows.RecoverCards(false);
+                AppDomain.CurrentDomain.ProcessExit += delegate { Overlay.RestoreSystemCursor(false); };
+            }
 
             var hello = new Dictionary<string, object>();
             hello["event"] = "ready"; hello["version"] = Version; hello["pid"] = Process.GetCurrentProcess().Id;
+            if (elevated) hello["elevated"] = true;
             Emit(hello);
 
-            string trace = Environment.GetEnvironmentVariable("DSH_CU_TRACE");
+            string trace = elevated ? null : Environment.GetEnvironmentVariable("DSH_CU_TRACE");
             if (string.IsNullOrEmpty(trace)) trace = null;
             else Overlay.WatchUi(trace);
             try {
@@ -136,7 +147,15 @@ namespace DshComputerUse
                 Emit(reply);
             }
             }
-            finally { Windows.RecoverCards(true); Overlay.Shutdown(); Overlay.RestoreSystemCursor(false); }
+            finally
+            {
+                if (!elevated)
+                {
+                    Windows.RecoverCards(true);
+                    Overlay.Shutdown();
+                    Overlay.RestoreSystemCursor(false);
+                }
+            }
             return 0;
         }
 
@@ -269,6 +288,7 @@ namespace DshComputerUse
                 case "click_fx": Overlay.MarkResult(Args.Int(r, "x", 0), Args.Int(r, "y", 0), Args.Str(r, "button", "left"), Args.Int(r, "count", 1), Args.Str(r, "label", "")); return null;
                 case "pet_finish": Overlay.Finish(Args.Int(r, "holdMs", 4000)); return null;
                 case "overlay_hide": Overlay.Hide(); return null;
+                case "elevate_launch": return ElevatedHost.Launch(r);
                 default: throw new Exception("unknown command: " + cmd);
             }
         }

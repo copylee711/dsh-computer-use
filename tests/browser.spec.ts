@@ -234,9 +234,34 @@ describe('background desktop router', () => {
 describe('prompt', () => {
   it('points web work at the browser tool and explains the background desktop', () => {
     expect(promptText('allow-all', { browser: true })).toContain('select lane "user"')
+    expect(promptText('allow-all', { browser: true })).toContain('visible: true')
+    expect(promptText('allow-all', { workMode: 'efficient', browser: true })).toContain('Efficient mode:')
     expect(promptText('allow-all')).not.toContain('select lane "user"')
     expect(promptText('allow-all', { workMode: 'background' })).toContain('hidden background desktop')
     expect(promptText('allow-all', { workMode: 'quiet' })).not.toContain('hidden background desktop')
+  })
+})
+
+describe('extension defaults and shared-tab protection', () => {
+  it('uses an expanded DSH tab group and exposes share-all controls', () => {
+    const sw = readFileSync(join(process.cwd(), 'extension', 'sw.js'), 'utf8')
+    expect(sw).toContain("const GROUP_TITLE = 'DSH'")
+    expect(sw).toContain('collapsed: false')
+    expect(sw).toContain("message?.type === 'share_all'")
+    expect(sw).toContain("message?.type === 'set_allow_all'")
+  })
+
+  it('ignores shared tabs pointing at DeepSeek Harness itself', async () => {
+    const conn = new FakeConnection()
+    const l = new BrowserLanes({
+      settings: () => ({ browserLane: 'auto', maxLongEdge: 1280, jpegQuality: 75, protectPasswords: true, harnessUrl: 'http://127.0.0.1:8765' }),
+      agent: {} as never,
+      extension: { connection: conn, product: 'Chrome/140' },
+    })
+    await l.wire('extension')
+    conn.emit('DSH.tabShared', { targetInfo: { targetId: 'tab-dsh', url: 'http://127.0.0.1:8765/chat', title: 'DeepSeek Harness' } })
+    conn.emit('DSH.tabShared', { targetInfo: { targetId: 'tab-web', url: 'https://example.com/', title: 'Example' } })
+    expect(l.list('s1').map(t => t.url)).toEqual(['https://example.com/'])
   })
 })
 

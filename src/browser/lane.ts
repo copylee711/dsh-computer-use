@@ -184,6 +184,8 @@ export class BrowserLanes {
     if (e.method === 'DSH.tabShared') {
       // The user shared a tab of their browser from the extension's popup: any session may take it.
       const info = p.targetInfo as { targetId: string; url?: string; title?: string } | undefined
+      const harness = this.o.settings().harnessUrl
+      if (info?.url && harness && info.url.toLowerCase().startsWith(harness.toLowerCase())) return
       if (info && !this.byTarget(lane, info.targetId)) Object.assign(this.add(lane, info.targetId, SHARED, info.url ?? '', info.title ?? ''), { loading: false, shared: true })
       return
     }

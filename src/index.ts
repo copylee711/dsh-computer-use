@@ -17,6 +17,7 @@ import { AccessControl, normalizeApp, type AccessMode } from './access.js'
 import { Computer, type AutoScreenshotDetail, type CallContext, type SessionMode, type Settings, type TypingMode, type WorkMode } from './computer.js'
 import { DiagnosticsLog, summarizeToolAction } from './diagnostics.js'
 import { HelperClient, helperAssetPath } from './helper-client.js'
+import { ElevatedHelperClient } from './elevated-helper.js'
 import { MacroStore } from './macros.js'
 import { NativeHelper } from './native/native-helper.js'
 import { OverlayController, type CancellableAgent, type HostWindowMode, type PetCardSize, type StreamFrame } from './overlay.js'
@@ -344,9 +345,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   const overlay = new OverlayController(helper, settings, log, iconPath)
   // Windows of programs started on the background desktop are reached through it (background mode).
   const desktop = new DesktopRouter(helper)
-  const computer = new Computer(desktop, access, overlay, settings)
+  const elevated = new ElevatedHelperClient(helper, message => ctx.logger.warn(message))
+  const computer = new Computer(desktop, access, overlay, settings, undefined, elevated)
   overlay.onRelease = () => computer.releaseHeld()
   ctx.effect(() => () => {
+    elevated.dispose()
     void desktop.closeAll().finally(() => overlay.end()).finally(() => helper.dispose())
   }, 'computer-use: helper')
 

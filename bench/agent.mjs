@@ -49,6 +49,19 @@ const TASKS = [
   { id: 'chat-short', page: 'chat.html', cfg: { thinkMs: 400, streamMs: 1000 }, done: 'chatDone',
     text: '在“CU Lab 助手”窗口的输入框里问“你好”并发送，等回答完整显示后，告诉我回答的最后一句话。',
     check: (lab, answer) => Boolean(lab.state.chatDone) && /祝你今天顺利/.test(answer) },
+  { id: 'skeleton', page: 'chat.html', cfg: { skSteps: [800, 2000, 3200, 4200], skShimmer: false }, done: 'skDone',
+    text: '在“CU Lab 助手”窗口右侧的数据看板点“刷新数据”，等数据全部加载出来后，告诉我本月营收是多少。',
+    check: (lab, answer) => Boolean(lab.state.skDone) && /38,?520/.test(answer) },
+  // Work chores (work.html): long typing, finding a row far down a list, a toast that hides itself.
+  { id: 'form-long', page: 'work.html',
+    text: '在“CU Lab 工作台”窗口的收货信息里：收件人填“欧阳 Lab”，电话填“138-0013-8000”，地址填三行，第一行“北京市海淀区中关村大街 27 号”，第二行“创新大厦 B 座 1203 室”，第三行“（工作日 9:00-18:00 收货）”；然后点“保存”。',
+    check: lab => lab.state.form?.name === '欧阳 Lab' && lab.state.form?.phone === '138-0013-8000' && lab.state.form?.addr?.replace(/\r/g, '') === '北京市海淀区中关村大街 27 号\n创新大厦 B 座 1203 室\n（工作日 9:00-18:00 收货）' },
+  { id: 'scroll-find', page: 'work.html',
+    text: '在“CU Lab 工作台”窗口的通知列表里找到“第 48 条通知”，点它右边的“确认”。',
+    check: lab => lab.state.ack === 48 },
+  { id: 'toast', page: 'work.html', cfg: { toastMs: 4000 },
+    text: '在“CU Lab 工作台”窗口点“复制链接”，然后点底部弹出提示里的“撤销”。注意提示几秒后会自动消失。',
+    check: lab => Boolean(lab.state.undo) },
 ]
 
 /** Run one task through headless DSH, collecting its JSON events with arrival times. */
@@ -104,7 +117,7 @@ for (let r = 0; r < rounds; r++) {
       const done = task.done && lab.state[task.done]
       const next = done ? run.events.find(e => (e.type === 'tool_call' || e.type === 'final') && run.t0 + e.at > done) : undefined
       const react = next ? run.t0 + next.at - done : undefined
-      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, react, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
+      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, react, state: lab.state, exitAfterFinal: run.events.find(e => e.type === 'final') ? run.ms - run.events.find(e => e.type === 'final').at : undefined, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
       console.log(`${task.id.padEnd(10)} ${ok ? 'ok  ' : 'FAIL'} ${String(Math.round(run.ms / 100) / 10).padStart(5)}s steps ${String(a.steps).padStart(2)} tools ${String(a.tools).padStart(2)} (${(a.toolMs / 1000).toFixed(1)}s) clicks ${clicks} err ${a.errors} tok ${a.tokens.input}/${a.tokens.output}${react !== undefined ? ` react ${(react / 1000).toFixed(1)}s` : ''}  ${a.reason}  ${a.answer.replace(/\s+/g, ' ').slice(0, 60)}`)
     } finally {
       await lab.close()

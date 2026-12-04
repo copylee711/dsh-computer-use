@@ -20,6 +20,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MessageConnection, type CdpConnection } from './connection.js'
 import type { ExtensionLike } from './lane.js'
+import { pipeReady } from './pipe-probe.js'
 import { ensureHelperExe } from '../helper-client.js'
 
 export const HOST_NAME = 'com.copylee.dsh_computer_use'
@@ -105,11 +106,15 @@ class ExtensionConnection extends MessageConnection {
   }
 }
 
+const CONNECT_TIMEOUT_MS = 2000
+
 export class ExtensionBridge implements ExtensionLike {
   private started = false
   private connecting = false
   private readonly live: ExtensionConnection[] = []
   private retry: NodeJS.Timeout | undefined
+  /** The connect in flight: a busy pipe (another DSH holds the host) makes Windows retry it for 30 s. */
+  private attempt: Socket | undefined
   private disposed = false
   private readonly listeners = new Set<() => void>()
 
@@ -140,12 +145,27 @@ export class ExtensionBridge implements ExtensionLike {
   private poll(): void {
     if (this.disposed) return
     this.retry = setTimeout(() => this.poll(), this.pollMs)
+    this.retry.unref?.()
     if (this.connecting || this.live.some(conn => !conn.closed)) return
+    // No host, or another DSH window holds it: don't start a connect that Windows would hold for 30 s.
+    if (pipeReady(pipeName()) === false) return
     this.connecting = true
     // No host yet (ENOENT), or another DSH window holds it (busy): try again next round.
     const socket = connect(pipeName())
+    this.attempt = socket
+    // Give up on a busy pipe quickly; it must neither hold up polling nor keep the process alive.
+    const giveUp = setTimeout(() => socket.destroy(), CONNECT_TIMEOUT_MS)
+    giveUp.unref()
+    socket.unref()
+    socket.on('close', () => {
+      clearTimeout(giveUp)
+      if (this.attempt === socket) { this.attempt = undefined; this.connecting = false }
+    })
     socket.on('error', () => { this.connecting = false })
     socket.once('connect', () => {
+      clearTimeout(giveUp)
+      socket.ref()
+      if (this.attempt === socket) this.attempt = undefined
       this.accept(socket)
         .catch(() => socket.destroy())
         .finally(() => { this.connecting = false })
@@ -194,6 +214,8 @@ export class ExtensionBridge implements ExtensionLike {
   dispose(): void {
     this.disposed = true
     clearTimeout(this.retry)
+    this.attempt?.destroy()
+    this.attempt = undefined
     for (const conn of this.live.splice(0)) conn.close()
   }
 }

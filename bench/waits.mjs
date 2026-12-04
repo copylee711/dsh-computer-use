@@ -20,6 +20,8 @@ const argv = process.argv.slice(2)
 const opt = (name, fallback) => { const i = argv.indexOf(name); return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback }
 if (opt('--trace')) process.env.DSH_CU_TRACE = opt('--trace')
 const WAIT = Number(opt('--wait', '5'))
+// Pause between calls, like the model reading the screenshot before it acts (0 = back to back).
+const GAP = Number(opt('--gap', '0'))
 
 const CASES = [
   { id: 'load-1.5', kind: 'order', cfg: { loadMs: 1500 } },
@@ -30,6 +32,10 @@ const CASES = [
   { id: 'chat-6', kind: 'chat', cfg: { thinkMs: 1200, streamMs: 6000 } },
   { id: 'chat-pause', kind: 'chat', cfg: { thinkMs: 800, streamMs: 3000, pauseMs: 1500 } },
   { id: 'chat-sparse', kind: 'chat', cfg: { thinkMs: 600, streamMs: 4000, chunkMs: 250 } },
+  // Skeleton dashboards: cards fill in one by one, with shimmering placeholders or static grey ones.
+  { id: 'sk-shimmer', kind: 'sk', cfg: { skSteps: [700, 1500, 2300, 3000] } },
+  { id: 'sk-static', kind: 'sk', cfg: { skSteps: [500, 1000, 2400, 3000], skShimmer: false } },
+  { id: 'sk-slow', kind: 'sk', cfg: { skSteps: [800, 2600, 4400, 6000], skShimmer: false } },
   // A small animation keeps running somewhere in the window: a click that changes nothing must still return quickly.
   { id: 'click-ambient', kind: 'noop', cfg: { ambient: true } },
   { id: 'load-ambient', kind: 'order', cfg: { loadMs: 2000, ambient: true } },
@@ -40,7 +46,7 @@ const lab = await startLab()
 const rows = []
 const only = opt('--only')?.split(',')
 const rounds = Number(opt('--rounds', '1'))
-console.log(`CU Lab wait bench — wait duration ${WAIT}s. Taking over the mouse inside the lab window; keep your hands off it.`)
+console.log(`CU Lab wait bench — wait duration ${WAIT}s, gap ${GAP}ms. Taking over the mouse inside the lab window; keep your hands off it.`)
 try {
   await lab.open({ page: 'chat.html' })
   await sleep(800)
@@ -50,12 +56,12 @@ try {
   for (let r = 0; r < rounds; r++) for (const c of CASES) {
     if (only && !only.includes(c.id)) continue
     lab.cfg = c.cfg
-    const doneKey = c.kind === 'order' ? 'orderDone' : 'chatDone'
+    const doneKey = c.kind === 'order' ? 'orderDone' : c.kind === 'sk' ? 'skDone' : 'chatDone'
     delete lab.state[doneKey]
     if (c.kind === 'chat') {
       await h.act({ action: 'type', coordinate: await h.model(h.physical(lab, 'main', 'chat-input')), text: '怎样提高效率？' })
     }
-    const trigger = c.kind === 'order' ? 'order-submit' : c.kind === 'chat' ? 'chat-send' : 'noop'
+    const trigger = c.kind === 'order' ? 'order-submit' : c.kind === 'chat' ? 'chat-send' : c.kind === 'sk' ? 'sk-refresh' : 'noop'
     const calls = []
     if (c.cfg.ambient) await sleep(500) // let the page start its animation
     const click = await h.act({ action: 'left_click', coordinate: await h.model(h.physical(lab, 'main', trigger)) })
@@ -69,6 +75,7 @@ try {
       const done = lab.state[doneKey]
       // A call that ended well after "done" took its screenshot of the finished page.
       if (done && calls.at(-1).end > done + 150) break
+      if (GAP) await sleep(GAP)
       const w = await h.act({ action: 'wait', duration: WAIT })
       calls.push({ what: 'wait', ...w })
     }
@@ -104,5 +111,5 @@ const summary = {
 }
 console.log('\nsummary', summary)
 mkdirSync(new URL('./results/', import.meta.url), { recursive: true })
-writeFileSync(new URL(`./results/waits-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, import.meta.url), JSON.stringify({ wait: WAIT, summary, rows }, null, 2))
+writeFileSync(new URL(`./results/waits-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, import.meta.url), JSON.stringify({ wait: WAIT, gap: GAP, summary, rows }, null, 2))
 process.exit()

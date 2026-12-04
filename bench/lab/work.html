@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CU Lab 工作台</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.6 "Microsoft YaHei UI", system-ui, sans-serif; color: #1f2329; background: #f7f8fa; }
+  header { height: 44px; display: flex; align-items: center; padding: 0 16px; background: #fff; border-bottom: 1px solid #e5e6eb; font-weight: 600; }
+  main { display: grid; grid-template-columns: 360px 1fr 260px; gap: 12px; padding: 12px; height: calc(100vh - 44px); }
+  section { background: #fff; border-radius: 10px; padding: 14px; overflow: hidden; display: flex; flex-direction: column; }
+  h3 { margin: 0 0 8px; font-size: 15px; }
+  label { display: block; margin-top: 8px; font-size: 12px; color: #646a73; }
+  input, textarea { width: 100%; font: inherit; border: 1px solid #c9cdd4; border-radius: 6px; padding: 5px 8px; }
+  textarea { resize: none; height: 72px; }
+  button { font: inherit; padding: 4px 14px; border: 0; border-radius: 6px; background: #1d5bd8; color: #fff; cursor: pointer; }
+  #notices { flex: 1; overflow: auto; border-top: 1px solid #eef0f3; }
+  .row { display: flex; align-items: center; justify-content: space-between; padding: 9px 4px; border-bottom: 1px solid #f0f1f3; }
+  .row small { color: #8a9099; }
+  .row button { background: #eef3ff; color: #1d5bd8; padding: 2px 10px; }
+  .row.done button { background: #e8f5ee; color: #14804a; }
+  #toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: #1f2329; color: #fff; padding: 8px 14px; border-radius: 8px; display: none; gap: 14px; align-items: center; }
+  #toast a { color: #8fb4ff; cursor: pointer; }
+  #saved { margin-top: 8px; color: #14804a; min-height: 22px; }
+</style>
+</head>
+<body>
+<header>CU 工作台</header>
+<main>
+  <section>
+    <h3>收货信息</h3>
+    <label>收件人</label><input data-t="f-name" id="fName">
+    <label>电话</label><input data-t="f-phone" id="fPhone">
+    <label>地址</label><textarea data-t="f-addr" id="fAddr"></textarea>
+    <label>备注</label><textarea data-t="f-note" id="fNote"></textarea>
+    <div style="margin-top:10px"><button data-t="f-save" id="fSave">保存</button></div>
+    <div id="saved"></div>
+  </section>
+  <section>
+    <h3>通知（共 60 条）</h3>
+    <div id="notices" data-t="notices"></div>
+  </section>
+  <section>
+    <h3>分享</h3>
+    <div style="color:#646a73;font-size:12px">复制后底部会出现提示，几秒后自动消失。</div>
+    <div style="margin-top:10px"><button data-t="toast-copy" id="copy">复制链接</button></div>
+    <div id="undoState" style="margin-top:10px;color:#646a73"></div>
+  </section>
+</main>
+<div id="toast"><span>已复制链接</span><a data-t="toast-undo" id="undo">撤销</a></div>
+<script src="/lab.js"></script>
+<script>
+  const cfg = () => fetch('/cfg', { cache: 'no-store' }).then(r => r.json()).catch(() => ({}))
+  const DEPTS = ['行政部', '财务部', '技术部', '市场部', '人事部']
+  const list = document.getElementById('notices')
+  list.innerHTML = Array.from({ length: 60 }, (_, i) => `<div class="row" id="n-${i + 1}"><span>第 ${i + 1} 条通知 <small>${DEPTS[i % 5]} · ${String(8 + (i % 10)).padStart(2, '0')}:${String((i * 7) % 60).padStart(2, '0')}</small></span><button data-t="ack-${i + 1}">确认</button></div>`).join('')
+  list.addEventListener('click', e => {
+    const id = e.target.closest('[data-t]')?.dataset.t
+    if (!id || !id.startsWith('ack-')) return
+    e.target.closest('.row').classList.add('done')
+    e.target.textContent = '已确认'
+    LAB.state('ack', Number(id.slice(4)))
+  })
+  let lastTop = -1
+  list.addEventListener('scroll', () => { const t = Math.round(list.scrollTop); if (Math.abs(t - lastTop) > 4) { lastTop = t; LAB.state('noticeTop', t) } })
+
+  document.getElementById('fSave').addEventListener('click', () => {
+    const v = id => document.getElementById(id).value
+    LAB.state('form', { name: v('fName'), phone: v('fPhone'), addr: v('fAddr'), note: v('fNote') })
+    document.getElementById('saved').textContent = '✔ 已保存'
+  })
+
+  let toastTimer
+  document.getElementById('copy').addEventListener('click', async () => {
+    const c = await cfg()
+    const toast = document.getElementById('toast')
+    toast.style.display = 'flex'
+    LAB.state('toastShown', Date.now())
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => { toast.style.display = 'none'; LAB.state('toastHidden', Date.now()) }, c.toastMs ?? 3000)
+  })
+  document.getElementById('undo').addEventListener('click', () => {
+    document.getElementById('toast').style.display = 'none'
+    clearTimeout(toastTimer)
+    document.getElementById('undoState').textContent = '已撤销复制'
+    LAB.state('undo', Date.now())
+  })
+</script>
+</body>
+</html>

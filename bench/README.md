@@ -1,6 +1,6 @@
 # CU Lab bench
 
-A test app plus three benches, so a change to the plugin can be measured before anyone tries it on a real app.
+A test app plus four benches, so a change to the plugin can be measured before anyone tries it on a real app.
 
 **CU Lab** (`lab/`) is a local web page opened in its own Chromium `--app` window, with a throwaway profile. Like QQ NT, WeChat and other Electron apps, it is a Chromium window. It has:
 
@@ -10,7 +10,9 @@ A test app plus three benches, so a change to the plugin can be measured before 
 - a double-click target, a right-click menu, a modal dialog and a scrolling list
 - a slider, a delayed load, and a popup window of its own
 
-A second page, `lab/chat.html` ("CU Lab 助手"), is for waiting: an AI-chat style answer that thinks, then streams (optionally with a pause mid-answer), and an order button that covers the page with a loading spinner. The bench sets the timings through `/cfg`, so one page covers answers that finish in 1 s or in 7 s.
+A second page, `lab/chat.html` ("CU Lab 助手"), is for waiting: an AI-chat style answer that thinks, then streams (optionally with a pause mid-answer), and an order button that covers the page with a loading spinner. It also has a dashboard whose cards fill in one by one behind skeleton placeholders, shimmering or static. The bench sets the timings through `/cfg`, so one page covers answers that finish in 1 s or in 7 s.
+
+A third page, `lab/work.html` ("CU Lab 工作台"), has everyday chores: a shipping form with multi-line fields, a list of 60 notices to scroll through, and a "已复制 · 撤销" toast that hides itself after a few seconds.
 
 Every event the page sees is reported to the bench: where the pointer landed, which target it hit, whether the input was trusted, and page state such as "expanded" or "selected". Results are graded from that record, not from what the tool says it did.
 
@@ -46,17 +48,28 @@ Per case it clicks the trigger the way a model would, then keeps calling `wait` 
 - `calls`: tool calls used. Each extra one costs the model a round trip.
 - `early`: calls that said "settled" while the page was still changing
 
-The cases are loads of 1.5, 4 and 7 s, streamed answers of 1, 3 and 6 s, a sparse stream, and a stream with a 1.5 s pause. Two more check that a small looping animation elsewhere (like a GIF) neither holds a click up nor hides the end of a load. It takes about 2 minutes.
+The cases are loads of 1.5, 4 and 7 s, streamed answers of 1, 3 and 6 s, a sparse stream, a stream with a 1.5 s pause, and three skeleton dashboards. `--gap 1500` pauses between calls like a model reading the screenshot, so changes that land between two calls are covered too. Two more check that a small looping animation elsewhere (like a GIF) neither holds a click up nor hides the end of a load. It takes about 2 minutes.
+
+## Work bench: chores beyond a single click
+
+```powershell
+node bench/work.mjs                    # type, scroll, toast
+node bench/work.mjs --only type
+```
+
+- `type`: 148 characters of mixed Chinese and English, some multi-line, into four fields. It checks the saved values are exact and reports characters per second.
+- `scroll`: finds "第 48 条通知" by scrolling 5 or 10 at a time, the way a model would. It counts the scroll calls, each of which is also a model round trip.
+- `toast`: clicks "复制链接" and reports how much of the toast's 2 or 3 s life is left when the click returns, then whether "撤销" can still be clicked.
 
 ## Agent bench: a real model doing tasks
 
 ```powershell
-node bench/agent.mjs                   # 11 tasks
+node bench/agent.mjs                   # 15 tasks
 node bench/agent.mjs --only popup,list
 node bench/agent.mjs --only order,chat,chat-short   # the waiting tasks
 ```
 
-Each task runs through headless DSH with the `bench` profile (see AGENTS.md), on official DeepSeek Flash. The bench checks the outcome against the page's own record. For each task it reports success, wall time, model steps, tool calls, tool time, errors and tokens. The waiting tasks (`order`, `chat`, `chat-short`) also report `react`: the time from the page finishing to the model's next action.
+Each task runs through headless DSH with the `bench` profile (see AGENTS.md), on official DeepSeek Flash. The bench checks the outcome against the page's own record. For each task it reports success, wall time, model steps, tool calls, tool time, errors and tokens. The waiting tasks (`order`, `chat`, `chat-short`, `skeleton`) also report `react`: the time from the page finishing to the model's next action. `form-long`, `scroll-find` and `toast` run on the work page. Each row in the results file keeps the page state and `exitAfterFinal`, the time DSH took to exit after its final answer.
 
 Results of all benches are saved to `bench/results/` (gitignored).
 

@@ -28,6 +28,12 @@
   .spin { width: 44px; height: 44px; border: 4px solid #d7e2fb; border-top-color: #1d5bd8; border-radius: 50%; animation: spin .8s linear infinite; margin: 0 auto 10px; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .spin.mini { width: 18px; height: 18px; border-width: 3px; margin: 0; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .card { height: 64px; border-radius: 8px; background: #f2f3f5; padding: 8px; font-size: 12px; color: #8a9099; }
+  .card b { display: block; font-size: 16px; color: #1f2329; }
+  .sk { background: linear-gradient(90deg, #eceef1 25%, #f7f8fa 50%, #eceef1 75%); background-size: 200% 100%; }
+  .sk.shimmer { animation: shimmer 1.1s linear infinite; }
+  @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 </style>
 </head>
 <body>
@@ -42,6 +48,8 @@
     <div style="font-size:13px;color:#8a9099">商品：键盘 ×1　合计 ¥199</div>
     <div style="margin-top:12px"><button id="submit" data-t="order-submit" style="height:36px">提交订单</button> <button data-t="noop" style="height:36px;background:#eef0f3;color:#1f2329">收藏</button></div>
     <div id="result" data-t="order-result"></div>
+    <div style="margin-top:18px;display:flex;align-items:center;justify-content:space-between"><span style="font-weight:600">数据看板</span><button data-t="sk-refresh" id="skBtn" style="height:30px;padding:0 12px">刷新数据</button></div>
+    <div class="cards" id="cards"></div>
   </aside>
 </main>
 <div id="mask"><div style="text-align:center"><div class="spin"></div><div>正在提交订单，请稍候…</div></div></div>
@@ -87,6 +95,28 @@
     LAB.state('chatDone', Date.now())
   })
   ask.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send.click() } })
+  // Dashboard: skeleton placeholders, then the cards fill in one by one (like a
+  // page whose requests return at different times). cfg.skSteps: ms after the
+  // click for each card; cfg.skShimmer: animate the placeholders.
+  const CARDS = [['访问量', '12,480'], ['订单数', '316'], ['转化率', '2.5%'], ['本月营收', '¥38,520']]
+  const cardsEl = document.getElementById('cards')
+  const showCards = (filled, cards = CARDS) => { cardsEl.innerHTML = cards.map(([k, v], i) => i < filled ? `<div class="card">${k}<b>${v}</b></div>` : '<div class="card sk"></div>').join('') }
+  // Stale numbers until refreshed, so an answer read too early is wrong.
+  showCards(4, [['访问量', '11,902'], ['订单数', '298'], ['转化率', '2.4%'], ['本月营收', '¥31,206']])
+  document.getElementById('skBtn').addEventListener('click', async () => {
+    const c = await cfg()
+    const steps = c.skSteps ?? [700, 1500, 2300, 3000]
+    showCards(0)
+    if (c.skShimmer !== false) cardsEl.querySelectorAll('.sk').forEach(el => el.classList.add('shimmer'))
+    LAB.state('skStart', Date.now())
+    const t0 = Date.now()
+    for (let i = 0; i < CARDS.length; i++) {
+      await sleep(Math.max(0, (steps[i] ?? steps.at(-1)) - (Date.now() - t0)))
+      showCards(i + 1)
+      if (c.skShimmer !== false) cardsEl.querySelectorAll('.sk').forEach(el => el.classList.add('shimmer'))
+    }
+    LAB.state('skDone', Date.now())
+  })
   document.getElementById('submit').addEventListener('click', async () => {
     const c = await cfg()
     const result = document.getElementById('result')

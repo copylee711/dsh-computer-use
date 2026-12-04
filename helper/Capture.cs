@@ -148,7 +148,15 @@ namespace DshComputerUse
             public int Height { get { return Count == 0 ? 0 : MaxY - MinY + 1; } }
         }
 
+        // Sum of the B, G and R differences that counts as a change. Screen pixels
+        // carry no noise, and a skeleton placeholder's shimmer is only ~30.
+        const int DiffThreshold = 12;
+
         static Delta Diff(byte[] a, byte[] b, int cols) { return Diff(a, b, cols, null); }
+
+        // The last frame a settle ended on (about what the model was shown last).
+        static byte[] lastSettled;
+        static string lastSettledKey = "";
 
         /** Like Diff, skipping sample cells set in `mask` (our own click feedback). */
         static Delta Diff(byte[] a, byte[] b, int cols, bool[] mask)
@@ -162,7 +170,7 @@ namespace DshComputerUse
             }
             for (int i = 0, k = 0; i < a.Length; i += 3, k++)
             {
-                if (Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]) <= 30) continue;
+                if (Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]) <= DiffThreshold) continue;
                 if (mask != null && k < mask.Length && mask[k]) continue;
                 d.Count++;
                 int cx = k % cols, cy = k / cols;
@@ -236,6 +244,15 @@ namespace DshComputerUse
             byte[] prev = initial;
             long lastBusy = -1, burstStart = -1, firstChangeAt = -1;
             bool stable = false, skipped = false, sawChange = false, sawLarge = false, lastLarge = false, checkpoint = false;
+            // The screen already changed since the last settle (between two tool calls, while
+            // the model was thinking): nothing more to wait for but quiet.
+            string key = RectKey(x, y, w, h);
+            bool changedBefore = false;
+            if (waitForChange && lastSettled != null && lastSettledKey == key && lastSettled.Length == initial.Length)
+            {
+                var before = Diff(lastSettled, initial, cols, mask);
+                if (Busy(before)) { sawChange = true; firstChangeAt = 0; changedBefore = true; if (Large(before, cols, rows)) sawLarge = true; }
+            }
             while (true)
             {
                 if (Overlay.SkipWaitRequested) { skipped = true; break; }
@@ -281,12 +298,15 @@ namespace DshComputerUse
                 }
                 if (now >= maxMs) break;
             }
+            lastSettled = prev;
+            lastSettledKey = key;
             var d = new Dictionary<string, object>();
             d["ms"] = (int)watch.ElapsedMilliseconds;
             d["stable"] = stable;
             d["changed"] = sawChange;
             if (checkpoint) d["checkpoint"] = true;
             if (skipped) d["skipped"] = true;
+            if (changedBefore) d["changedBefore"] = true;
             return d;
         }
 

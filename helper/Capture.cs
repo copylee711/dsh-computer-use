@@ -486,6 +486,18 @@ namespace DshComputerUse
                         }
                         output = scaled;
                     }
+                    // Optional full-screenshot coordinate ruler on zoomed crops (drawn post-scale so labels stay crisp
+                    // and never affect SampleBitmap unchanged comparison).
+                    if (r.ContainsKey("ruler") && r["ruler"] is System.Collections.IEnumerable)
+                    {
+                        var rv = new List<double>();
+                        foreach (var v in (System.Collections.IEnumerable)r["ruler"]) rv.Add(Convert.ToDouble(v));
+                        if (rv.Count == 4 && rv[2] > rv[0] && rv[3] > rv[1])
+                        {
+                            // Avoid mutating the original bmp if ow==w && oh==h and someone later reads it (here bmp is local).
+                            DrawRuler(output, rv[0], rv[1], rv[2], rv[3]);
+                        }
+                    }
                     if (jpegCodec == null)
                         foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpegCodec = c;
                     using (var ms = new MemoryStream())
@@ -501,6 +513,58 @@ namespace DshComputerUse
                     }
                 }
                 finally { if (scaled != null) scaled.Dispose(); }
+            }
+        }
+
+        static double ChooseRulerStep(double span, int outPixels, int targetSpacingPx)
+        {
+            if (span <= 0 || outPixels <= 0) return 20;
+            double raw = span * targetSpacingPx / Math.Max(1, outPixels);
+            double[] steps = new double[] { 5, 10, 20, 25, 40, 50, 100, 200, 250, 500 };
+            for (int i = 0; i < steps.Length; i++)
+                if (steps[i] >= raw) return steps[i];
+            return 500;
+        }
+
+        /** Draw translucent full-screenshot coordinate ticks along top/left edges of a zoomed crop. */
+        static void DrawRuler(Bitmap bmp, double x1, double y1, double x2, double y2)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            if (w < 60 || h < 36) return;
+            double spanX = x2 - x1, spanY = y2 - y1;
+            double stepX = ChooseRulerStep(spanX, w, 52);
+            double stepY = ChooseRulerStep(spanY, h, 36);
+            using (var g = Graphics.FromImage(bmp))
+            using (var stripBrush = new SolidBrush(Color.FromArgb(150, 18, 24, 34)))
+            using (var textBrush = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
+            using (var tickPen = new Pen(Color.FromArgb(200, 255, 210, 80), 1f))
+            using (var gridPen = new Pen(Color.FromArgb(38, 255, 180, 0), 1f))
+            using (var font = new Font("Consolas", 7.5f, FontStyle.Bold, GraphicsUnit.Point))
+            {
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                gridPen.DashStyle = DashStyle.Dot;
+                int topH = 13, leftW = 28;
+                g.FillRectangle(stripBrush, 0, 0, w, topH);
+                g.FillRectangle(stripBrush, 0, topH, leftW, Math.Max(0, h - topH));
+
+                double firstX = Math.Ceiling(x1 / stepX) * stepX;
+                for (double vx = firstX; vx <= x2; vx += stepX)
+                {
+                    int px = (int)Math.Round((vx - x1) / spanX * w);
+                    if (px < leftW + 4 || px > w - 18) continue;
+                    g.DrawLine(gridPen, px, topH, px, h);
+                    g.DrawLine(tickPen, px, 0, px, topH);
+                    g.DrawString(((int)Math.Round(vx)).ToString(), font, textBrush, px + 1, 0);
+                }
+                double firstY = Math.Ceiling(y1 / stepY) * stepY;
+                for (double vy = firstY; vy <= y2; vy += stepY)
+                {
+                    int py = (int)Math.Round((vy - y1) / spanY * h);
+                    if (py < topH + 3 || py > h - 10) continue;
+                    g.DrawLine(gridPen, leftW, py, w, py);
+                    g.DrawLine(tickPen, 0, py, leftW, py);
+                    g.DrawString(((int)Math.Round(vy)).ToString(), font, textBrush, 1, py - 5);
+                }
             }
         }
     }

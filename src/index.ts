@@ -6,6 +6,8 @@
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import z from '@deepseek-ai/schemastery'
@@ -14,6 +16,7 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from './system-prompt-service.js'
 import { AccessControl, normalizeApp, type AccessMode } from './access.js'
+import { BackendStatsStore } from './backend-stats.js'
 import { Computer, type AutoScreenshotDetail, type CallContext, type SessionMode, type Settings, type TypingMode, type WorkMode } from './computer.js'
 import { DiagnosticsLog, summarizeToolAction } from './diagnostics.js'
 import { HelperClient, helperAssetPath } from './helper-client.js'
@@ -346,9 +349,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Windows of programs started on the background desktop are reached through it (background mode).
   const desktop = new DesktopRouter(helper)
   const elevated = new ElevatedHelperClient(helper, message => ctx.logger.warn(message))
-  const computer = new Computer(desktop, access, overlay, settings, undefined, elevated)
+  const backendStats = new BackendStatsStore(join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'computer-use-backend-stats.json'))
+  const computer = new Computer(desktop, access, overlay, settings, undefined, elevated, backendStats)
   overlay.onRelease = () => computer.releaseHeld()
   ctx.effect(() => () => {
+    backendStats.dispose()
     elevated.dispose()
     void desktop.closeAll().finally(() => overlay.end()).finally(() => helper.dispose())
   }, 'computer-use: helper')
@@ -753,7 +758,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     route(SCREENSHOTS_CLEAN_ROUTE, screenshotsCleanRoute(screenshots))
     route(SKILLS_ROUTE, skillsRoute(skills))
     route(SESSION_ROUTE, sessionRoute(sessionGate, settings, parentIdsFor, syncAllAgents))
-    route(DIAGNOSTICS_ROUTE, diagnosticsRoute(helper, settings, diagnostics, PLUGIN_VERSION, () => computer.timingSummary()))
+    route(DIAGNOSTICS_ROUTE, diagnosticsRoute(helper, settings, diagnostics, PLUGIN_VERSION, () => computer.timingSummary(), () => computer.backendStats.summary()))
     route(UPDATE_ROUTE, updateRoute(PLUGIN_VERSION))
     route(WINDOWS_ROUTE, windowsRoute(helper))
     route(EXTENSION_ROUTE, extensionRoute(extensionBridge, () => settings().agentBrowser))

@@ -4,7 +4,8 @@
  * will receive the input, overlay status, and post-action screenshots.
  */
 import { setTimeout as sleep } from 'node:timers/promises'
-import { appMatches, isHostWindow, isTransientShell, type AccessControl, type AccessMode, type WindowLike } from './access.js'
+import { AccessControl, appMatches, isHostWindow, isTransientShell, type AccessMode, type WindowLike } from './access.js'
+import { BackendStatsStore, mechanismToBackend } from './backend-stats.js'
 import { isBrowser, isHarnessAddress, readBrowserTab, safeSharedBrowserKeys, type BrowserTab } from './browser-host.js'
 import { compactLimits, contains, regionToPhysical, screenshotSize, toPhysical, toScreenshot, type Display, type Point, type ScreenshotBudget, type ScreenshotDetail, type Size } from './coords.js'
 import type { HelperLike } from './helper-client.js'
@@ -311,6 +312,8 @@ export class Computer {
   private lastShot: { displayKey: string; size: Size } | undefined
   /** Recent click locations (repeat counter + scoped auto physical-click fallback if a UIA invoke had no effect). */
   private readonly clickHistory: Array<{ x: number; y: number; at: number; via?: 'uia' | 'physical'; session?: string; hwnd?: number; name?: string }> = []
+  /** Per-session turn counter so helper-side click repeat history resets cleanly across sessions and turns. */
+  private readonly turnEpochs = new Map<string, number>()
   /** Rolling per-phase timing samples (settle + screenshot) for diagnostics & performance profiling. */
   private readonly phaseSamples: Array<{ settleMs: number; shotMs: number }> = []
   /** The agent that last wrote the clipboard; when it goes idle the user's clipboard comes back. */
@@ -327,6 +330,7 @@ export class Computer {
     readonly settings: () => Settings,
     lease: DesktopLease = new DesktopLease(),
     readonly elevated?: ElevatedHelperLike,
+    readonly backendStats: BackendStatsStore = new BackendStatsStore(),
   ) {
     this.lease = lease
     overlay.onStart = () => this.noteStart()
@@ -504,7 +508,7 @@ export class Computer {
   private async capture(
     rect: { x: number; y: number; width: number; height: number },
     out: Size,
-    options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number; ink?: readonly (readonly number[])[]; inkNoGo?: readonly number[] } = {},
+    options: { mark?: boolean; compare?: boolean; threshold?: number; slot?: 'full' | 'zoom'; quality?: number; ink?: readonly (readonly number[])[]; inkNoGo?: readonly number[]; ruler?: readonly [number, number, number, number] } = {},
   ): Promise<Shot | undefined> {
     const { quality, ...rest } = options
     const print = await this.coveredWork()
@@ -530,20 +534,27 @@ export class Computer {
   async zoom(region: number[] | undefined, options: { force?: boolean; detail?: ScreenshotDetail } = {}): Promise<Shot | 'unchanged'> {
     if (!Array.isArray(region)) throw new Error('zoom needs region: [x1, y1, x2, y2] in screenshot pixels.')
     const display = await this.display()
-    const rect = regionToPhysical(region, display, this.coordSize(display))
+    const space = this.coordSize(display)
+    const rect = regionToPhysical(region, display, space)
     const budget = this.shotBudget(options.detail ?? 'high')
     // Show the region at native resolution, shrunk only to the screenshot limits.
     const out = screenshotSize(rect, budget)
+    const tl = toScreenshot({ x: rect.x, y: rect.y }, display, space)
+    const br = toScreenshot({ x: rect.x + rect.width, y: rect.y + rect.height }, display, space)
+    const ruler: [number, number, number, number] | undefined = br.x > tl.x && br.y > tl.y ? [tl.x, tl.y, br.x, br.y] : undefined
     const shot = await this.capture(rect, out, {
       mark: true,
       ...(options.force ? {} : { compare: true, threshold: UNCHANGED_DIFF }),
       slot: 'zoom',
       quality: budget.jpegQuality,
+      ...(ruler ? { ruler } : {}),
     })
+    // Refresh foreground window geometry snapshot after zoom so a popup dismissed right before zoom never triggers a false WINDOW_CHANGED on the next click.
+    await this.remember()
     return shot ?? 'unchanged'
   }
 
-  /** Record a click position and return how many times this spot (±24 px) was clicked in the last 2 minutes. */
+  /** Record a click position and return how many times this spot (±24 px) was clicked in the same session & window in the last 2 minutes. */
   private noteClick(
     point: Point | undefined,
     helperRepeat?: number,
@@ -566,6 +577,8 @@ export class Computer {
         ...(meta?.name ? { name: meta.name } : {}),
       })
       for (const entry of this.clickHistory) {
+        if (meta?.session && entry.session && entry.session !== meta.session) continue
+        if (meta?.hwnd !== undefined && entry.hwnd !== undefined && entry.hwnd !== meta.hwnd) continue
         if (Math.abs(entry.x - point.x) <= REPEAT_RADIUS_PX && Math.abs(entry.y - point.y) <= REPEAT_RADIUS_PX) local++
       }
     }
@@ -629,9 +642,13 @@ export class Computer {
     this.foregroundGrants.add(session)
   }
 
-  /** The session's turn ended: a foreground grant lasts one turn. */
+  /** The session's turn ended: a foreground grant and per-turn click repeat history last one turn. */
   endTurn(session: string): void {
     this.foregroundGrants.delete(session)
+    this.turnEpochs.set(session, (this.turnEpochs.get(session) ?? 0) + 1)
+    for (let i = this.clickHistory.length - 1; i >= 0; i--) {
+      if (this.clickHistory[i]!.session === session) this.clickHistory.splice(i, 1)
+    }
   }
 
   /** Make `win` the window the agent works in without bringing it forward. */
@@ -1093,7 +1110,7 @@ export class Computer {
    * 3. Role + fuzzy query (accepting unique results only when not truncated)
    * 4. Full window UIA -> popup UIA -> Windows OCR fallback.
    */
-  private async find(target: string, hwnd?: number): Promise<ReturnType<typeof matchTarget>> {
+  private async find(target: string, hwnd?: number, allowOcr = true): Promise<ReturnType<typeof matchTarget>> {
     const parsed = parseTarget(target)
     // Tier 1: Exact AutomationId
     if (parsed.automationId) {
@@ -1146,7 +1163,8 @@ export class Computer {
     }
     const trimmed = target.trim()
     const isIdQuery = /^(id[:：]|#)/i.test(trimmed)
-    if (!isIdQuery && inWindow.length + inPopups.length <= 20) {
+    // Fall back to Windows OCR whenever UIA did not match a visible text target, even on Electron/Qt/Canvas windows whose chrome exposes >20 UIA nodes.
+    if (!isIdQuery && allowOcr) {
       const ocr = await this.ocr(hwnd).catch(() => undefined)
       if (ocr && Array.isArray(ocr.lines) && ocr.lines.length > 0) {
         const labels = ocrLabelBoxes(ocr.lines, parsed.name).map(box => ({ ...box, role: 'Text', name: box.text }))
@@ -1176,6 +1194,7 @@ export class Computer {
   async locate(target: string, signal: AbortSignal, waitMs = TARGET_WAIT_MS, session?: string): Promise<{ point: Point; element: UiElement; window: WindowInfo }> {
     const started = Date.now()
     const markMatch = /^#(\d+)$/.exec(target.trim())
+    let lastOcrAt = 0
     for (;;) {
       if (signal.aborted) throw new Error('Cancelled.')
       const window = await this.targetWindow(session)
@@ -1204,7 +1223,10 @@ export class Computer {
         // Only fall through to automationId lookup when no numeric Set-of-Marks snapshot was requested/expected.
         throw new Error(`STALE_MARKS: No active Set-of-Marks snapshot for #${idx} (marks expire after any action or window change). Call ui_elements({ marks: true }) first.`)
       }
-      const match = await this.find(target, window.hwnd)
+      const now = Date.now()
+      const allowOcr = lastOcrAt === 0 || now - lastOcrAt >= 750
+      const match = await this.find(target, window.hwnd, allowOcr)
+      if (allowOcr) lastOcrAt = Date.now()
       if (match.kind === 'found') {
         const el = match.element
         return { point: { x: Math.round(el.x + el.width / 2), y: Math.round(el.y + el.height / 2) }, element: el, window }
@@ -1246,8 +1268,14 @@ export class Computer {
   private async checkNamedPoint(call: CallContext, point: Point, window: WindowInfo, element: UiElement): Promise<WindowInfo> {
     await this.guardNoGo(point)
     this.checkWebContent(await this.checkNamed(call, window), point)
-    const hit = await this.windowAt(point)
-    if (!hit || hit.pid !== window.pid || hit.hwnd !== (element.windowHwnd ?? window.hwnd))
+    const expectedHwnd = element.windowHwnd ?? window.hwnd
+    let hit = await this.windowAt(point)
+    // A popup/chat window just closed in the previous batch step may still be finishing its close animation.
+    if (!hit || hit.pid !== window.pid || hit.hwnd !== expectedHwnd) {
+      await sleep(180, undefined, { signal: call.signal })
+      hit = await this.windowAt(point)
+    }
+    if (!hit || hit.pid !== window.pid || hit.hwnd !== expectedHwnd)
       throw new Error('Another window covers the named target. Look again before acting.')
     if (hit.hwnd !== window.hwnd && !isBrowser(window)) await this.assertAllowed(call, hit, 'click')
     return hit
@@ -1593,7 +1621,7 @@ export class Computer {
   private async quietRoute(input: ActionInput, call: CallContext): Promise<ActionOutcome | undefined> {
     const { action } = input
     const s = this.settings()
-    type BgResult = { performed?: boolean; mechanism?: string; role?: string; name?: string; verified?: boolean; editable?: boolean } | null
+    type BgResult = { performed?: boolean; mechanism?: string; role?: string; name?: string; verified?: boolean; editable?: boolean; foregroundAwayMs?: number; foregroundTakenMs?: number } | null
     const bg = (args: Record<string, unknown>): Promise<BgResult> => this.helper.call<BgResult>('act_bg', args, 8000)
     const desc = (r: BgResult, fallback: string): string => r?.name ? `${r.role || 'control'} "${r.name.slice(0, 50)}"` : (r?.role || fallback)
     const where = async (input: ActionInput): Promise<{ win: WindowInfo; args: Record<string, unknown>; point: Point; label: string; named: boolean; password: boolean } | undefined> => {
@@ -1617,7 +1645,20 @@ export class Computer {
         if (parseModifiers(input.modifiers ?? input.text).length > 0) return undefined
         const at = await where(input)
         if (!at) return undefined
-        const r = await bg({ ...at.args, action: 'click' })
+        const prefer = !at.named ? this.backendStats.preferredBgClick(at.win.exe) : undefined
+        const t0 = Date.now()
+        const r = await bg({ ...at.args, action: 'click', ...(prefer ? { prefer } : {}) })
+        const latencyMs = Date.now() - t0
+        const fgAwayMs = r?.foregroundAwayMs ?? r?.foregroundTakenMs
+        this.backendStats.record({
+          app: at.win.exe,
+          controlType: r?.role,
+          action: 'click',
+          backend: mechanismToBackend(r?.mechanism, prefer === 'post_click' ? 'post_click' : 'uia'),
+          ok: r?.performed === true,
+          latencyMs,
+          ...(fgAwayMs !== undefined ? { fgAwayMs } : {}),
+        })
         if (r?.performed !== true) return undefined
         this.setWork(at.win)
         this.noteClick(at.point, undefined, 'uia', { session: call.session, hwnd: at.win.hwnd, ...(r.name ? { name: r.name } : {}) })
@@ -1649,7 +1690,21 @@ export class Computer {
           win = work
         }
         if (!args) return undefined
+        const t0 = Date.now()
         const r = await bg({ ...args, action: 'type', text, replace: input.replace === true })
+        const latencyMs = Date.now() - t0
+        const fgAwayMs = r?.foregroundAwayMs ?? r?.foregroundTakenMs
+        if (win) {
+          this.backendStats.record({
+            app: win.exe,
+            controlType: r?.role,
+            action: 'type',
+            backend: mechanismToBackend(r?.mechanism, 'uia'),
+            ok: r?.performed === true && r?.verified !== false,
+            latencyMs,
+            ...(fgAwayMs !== undefined ? { fgAwayMs } : {}),
+          })
+        }
         if (r?.performed !== true) return undefined
         if (win) this.setWork(win)
         const check = r.verified === false ? ' (could not read the text back: check the screenshot)' : ''
@@ -1671,7 +1726,17 @@ export class Computer {
         const direction = input.scroll_direction ?? 'down'
         const dy = direction === 'down' ? amount : direction === 'up' ? -amount : 0
         const dx = direction === 'right' ? amount : direction === 'left' ? -amount : 0
+        const t0 = Date.now()
         const r = await bg({ hwnd: win.hwnd, x: p.x, y: p.y, action: 'scroll', dx, dy })
+        const latencyMs = Date.now() - t0
+        this.backendStats.record({
+          app: win.exe,
+          controlType: r?.role,
+          action: 'scroll',
+          backend: mechanismToBackend(r?.mechanism, 'wheel_message'),
+          ok: r?.performed === true,
+          latencyMs,
+        })
         if (r?.performed !== true) return undefined
         this.setWork(win)
         return { text: `Scrolled ${direction} ${amount} in the background (${r.mechanism}).` }
@@ -1716,14 +1781,15 @@ export class Computer {
         if (shot === 'unchanged') {
           return { text: `Screenshot unchanged for display ${this.currentIndex}: the screen looks identical to your previous screenshot (pass force: true to capture anyway).${userNotes}` }
         }
-        return { text: `Screenshot ${shot.width}x${shot.height} of display ${this.currentIndex}.${userNotes}`, image: shot }
+        const detailNote = input.detail === 'low' ? ` (low detail — coordinates are in ${shot.width}x${shot.height} space until the next standard screenshot)` : ''
+        return { text: `Screenshot ${shot.width}x${shot.height} of display ${this.currentIndex}.${detailNote}${userNotes}`, image: shot }
       }
       case 'zoom': {
         const shot = await this.zoom(input.region, { force: input.force === true, ...(input.detail ? { detail: input.detail } : {}) })
         if (shot === 'unchanged') {
           return { text: `Zoomed view of region [${(input.region ?? []).join(', ')}] is unchanged from your previous zoom of this region (pass force: true to capture anyway).` }
         }
-        return { text: `Zoomed view of region [${(input.region ?? []).join(', ')}] at ${shot.width}x${shot.height}. Pixel positions in this image are NOT screen coordinates; keep using full-screenshot coordinates for actions.`, image: shot }
+        return { text: `Zoomed view of region [${(input.region ?? []).join(', ')}] at ${shot.width}x${shot.height}. The top/left tick ruler shows exact full-screenshot coordinates you can pass directly to click (do NOT use zoomed image pixel offsets).`, image: shot }
       }
       case 'cursor_position': {
         const p = await this.toModel(await this.cursor())
@@ -1794,15 +1860,28 @@ export class Computer {
         // If the model explicitly retries the exact same spot in the same session/window
         // after a prior UIA invoke (e.g. Qt/WeChat/Electron controls whose InvokePattern is
         // a no-op — excluding destructive/submit buttons), upgrade to a real physical click.
-        if (action === 'left_click' && !named && p && modifiers.length === 0 && s.uiaPointClick && !retryAfterUia) {
+        const skipUiaAdaptive = this.backendStats.shouldSkipUiaPointClick(hitWin?.exe)
+        if (action === 'left_click' && !named && p && modifiers.length === 0 && s.uiaPointClick && !retryAfterUia && !skipUiaAdaptive) {
           let hit: { ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null = null
           let uncertainReason: string | undefined
+          const t0 = Date.now()
           try {
             hit = await h.call<{ ok?: boolean; uncertain?: boolean; reason?: string; mechanism?: string; role?: string; name?: string } | null>('ui_point_click', {
               x: p.x, y: p.y, ...(hitWin ? { hwnd: hitWin.hwnd } : {}),
             }, 2000)
           } catch (error) {
             uncertainReason = error instanceof Error ? error.message : String(error)
+          }
+          const latencyMs = Date.now() - t0
+          if (hitWin) {
+            this.backendStats.record({
+              app: hitWin.exe,
+              controlType: hit?.role,
+              action: 'click',
+              backend: 'uia',
+              ok: hit?.ok === true,
+              latencyMs,
+            })
           }
           if (hit?.ok === true) {
             this.invalidateMarks()
@@ -1829,14 +1908,27 @@ export class Computer {
         const labelCoord = input.coordinate
           ? { labelX: Math.round(input.coordinate[0]!), labelY: Math.round(input.coordinate[1]!) }
           : p ? await this.toModel(p).then(m => ({ labelX: m.x, labelY: m.y })) : {}
+        const tClick = Date.now()
+        const clickScope = `${call.session}#${this.turnEpochs.get(call.session) ?? 0}`
         const clickRes = await h.call<ClickResult | null>('click', {
           ...(p ?? {}),
           ...labelCoord,
           button,
           count,
           modifiers,
+          scope: clickScope,
           ...(s.restorePointer ? { restorePointer: true } : {}),
         }, CLICK_TIMEOUT_MS)
+        if (targetWin) {
+          this.backendStats.record({
+            app: targetWin.exe,
+            controlType: named?.element.role,
+            action: 'click',
+            backend: 'physical',
+            ok: true,
+            latencyMs: Date.now() - tClick,
+          })
+        }
         const clickedAt = p ?? (typeof clickRes?.x === 'number' && typeof clickRes?.y === 'number' ? { x: clickRes.x, y: clickRes.y } : undefined)
         const repeat = this.noteClick(clickedAt, clickRes?.repeat, 'physical', { session: call.session, ...(clickHwnd !== undefined ? { hwnd: clickHwnd } : {}) })
         const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
@@ -2085,6 +2177,9 @@ export class Computer {
     const t1 = Date.now()
     const shot = await this.freshShot(detail ?? inputs.at(-1)?.detail)
     const shotMs = Date.now() - t1
+    if (shot === 'unchanged' && inputs.length === 1 && inputs[0]!.action === 'left_click') {
+      this.backendStats.markLastNoEffect()
+    }
     this.phaseSamples.push({ settleMs, shotMs })
     if (this.phaseSamples.length > 40) this.phaseSamples.shift()
     return shot

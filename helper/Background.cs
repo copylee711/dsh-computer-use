@@ -141,6 +141,20 @@ namespace DshComputerUse
                 return;
             }
             bool atPoint = runtimeId.Length == 0 && x != int.MinValue && y != int.MinValue;
+            string prefer = Args.Str(r, "prefer", "");
+            // Adaptive hint: when prior telemetry shows UIA click fails on this Chromium/Electron app, try PostClick directly.
+            if (action == "click" && atPoint && prefer == "post_click" && PostClick(hwnd, x, y, result))
+            {
+                Thread.Sleep(80);
+                var field = AtPoint(root, x, y, Typable, null);
+                if (field != null && Editable(field))
+                {
+                    result["editable"] = true;
+                    result["role"] = field.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+                    result["name"] = Trim(field.Current.Name);
+                }
+                return;
+            }
             // Nothing pressable there, or only the page itself (a web page's clickable divs are not controls).
             if (action == "click" && atPoint && (target == null || (target.Current.ControlType == ControlType.Document && !Editable(target))))
             {

@@ -5,6 +5,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isHostWindow } from './access.js'
 import { compactLimits, describeScreenshotSize, type Display, type ScreenshotSizeInfo } from './coords.js'
+import type { AppBackendSummary } from './backend-stats.js'
 import type { Settings, WindowInfo } from './computer.js'
 import { buildDiagnosticSnapshot, formatDiagnosticText, type DiagnosticsLog } from './diagnostics.js'
 import type { HelperLike } from './helper-client.js'
@@ -199,6 +200,7 @@ export function diagnosticsRoute(
   diagnostics: DiagnosticsLog,
   pluginVersion: string,
   phaseTiming?: () => { samples: number; avgSettleMs: number; avgShotMs: number },
+  backendStats?: () => readonly AppBackendSummary[],
 ): Handler {
   return async (req, res) => {
     const s = settings()
@@ -220,6 +222,7 @@ export function diagnosticsRoute(
       nativeAvailable: helper.available === true,
       recentCalls: diagnostics.recent(),
       ...(phaseTiming ? { phaseTiming: phaseTiming() } : {}),
+      ...(backendStats ? { backendStats: backendStats() } : {}),
     })
     const url = new URL(req.url ?? DIAGNOSTICS_ROUTE, 'http://127.0.0.1')
     if (url.searchParams.get('format') === 'json') {

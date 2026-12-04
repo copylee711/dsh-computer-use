@@ -4,6 +4,7 @@
  * never typed text, clipboard contents, window text, or screenshot images.
  */
 import { arch, platform, release } from 'node:os'
+import type { AppBackendSummary } from './backend-stats.js'
 import { compactLimits, describeScreenshotSize, type Display } from './coords.js'
 import type { Settings } from './computer.js'
 
@@ -66,6 +67,7 @@ export interface DiagnosticSnapshot {
   }
   recentCalls: readonly DiagnosticCall[]
   phaseTiming?: { samples: number; avgSettleMs: number; avgShotMs: number }
+  backendStats?: readonly AppBackendSummary[]
 }
 
 const MAX_CALLS = 30
@@ -133,6 +135,7 @@ export function buildDiagnosticSnapshot(options: {
   nativeAvailable: boolean
   recentCalls: readonly DiagnosticCall[]
   phaseTiming?: { samples: number; avgSettleMs: number; avgShotMs: number }
+  backendStats?: readonly AppBackendSummary[]
 }): DiagnosticSnapshot {
   const s = options.settings
   const compact = compactLimits({ maxLongEdge: s.maxLongEdge, maxPixels: s.maxPixels, jpegQuality: s.jpegQuality })
@@ -186,6 +189,7 @@ export function buildDiagnosticSnapshot(options: {
     },
     recentCalls: options.recentCalls,
     ...(options.phaseTiming ? { phaseTiming: options.phaseTiming } : {}),
+    ...(options.backendStats && options.backendStats.length > 0 ? { backendStats: options.backendStats } : {}),
   }
 }
 
@@ -211,6 +215,16 @@ export function formatDiagnosticText(snap: DiagnosticSnapshot): string {
     ...(snap.recentCalls.length === 0
       ? ['(none)']
       : snap.recentCalls.map(c => `${c.at} | ${c.tool}${c.action ? `:${c.action}` : ''} | ${c.ok ? 'OK' : 'ERR'} | ${c.durationMs}ms${c.error ? ` | ${c.error}` : ''}`)),
+    ...(snap.backendStats && snap.backendStats.length > 0
+      ? [
+          '',
+          `--- Adaptive Backend Stats (${snap.backendStats.length} apps) ---`,
+          ...snap.backendStats.flatMap(a => [
+            `${a.app}: click=${a.recommendedClick} | bg=${a.recommendedBgClick}`,
+            ...a.buckets.slice(0, 6).map(b => `  ${b.action}/${b.backend} (${b.controlType}): n=${b.attempts} eff=${Math.round(b.effectiveRate * 100)}% avg=${b.avgLatencyMs}ms${b.fgFlashes > 0 ? ` flash=${b.fgFlashes} (${b.avgFgAwayMs}ms)` : ''}`),
+          ]),
+        ]
+      : []),
     '',
   ]
   return lines.join('\n')

@@ -82,6 +82,17 @@ It opens the lab, then the user window in front of it, covering its lower right.
 
 It takes about 30 seconds.
 
+## Multi-technology matrix bench: Win32 / WinForms / WPF / Canvas / Chromium / WinUI / Electron / Qt / Office
+
+```powershell
+node bench/matrix.mjs --compile-only                            # compile-check the 4 C# 5 native targets
+node bench/matrix.mjs                                           # run built-in Win32, WinForms, WPF, Canvas & Chromium
+node bench/matrix.mjs --mode background                         # compare background coverage & foreground flash across stacks
+node bench/matrix.mjs --include-external --qt-exe C:\path\qt.exe  # also probe installed WinUI / Electron / Qt / Office apps
+```
+
+This bench builds four self-contained C# 5 target apps under `bench/targets/` (pure Win32 `CreateWindowEx`, WinForms, WPF, and a zero-UIA GDI+ self-drawn Canvas) with the in-box `csc.exe`, combines them with Chromium CU Lab and optional external app probes, and outputs a technology × capability matrix (`bench/results/matrix-*.md` and `.json`) comparing UIA tree size, foreground click accuracy (median px error), OCR target lookup on self-drawn UIs, background pass rate, foreground steals (`fgStolen`), flash duration (`maxFlashMs`) and adaptive backend recommendations.
+
 ## Agent bench: a real model doing tasks
 
 ```powershell

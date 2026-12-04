@@ -110,12 +110,13 @@ namespace DshComputerUse
         {
             public int X;
             public int Y;
+            public string Scope;
             public DateTime At;
         }
         static readonly List<ClickRecord> ClickHistory = new List<ClickRecord>();
         static readonly object ClickLock = new object();
 
-        static int NoteClick(int x, int y)
+        static int NoteClick(int x, int y, string scope)
         {
             var now = DateTime.UtcNow;
             var cutoff = now.AddMinutes(-2);
@@ -127,12 +128,14 @@ namespace DshComputerUse
                 var rec = new ClickRecord();
                 rec.X = x;
                 rec.Y = y;
+                rec.Scope = scope ?? "";
                 rec.At = now;
                 ClickHistory.Add(rec);
                 int hits = 0;
                 for (int i = 0; i < ClickHistory.Count; i++)
                 {
                     var item = ClickHistory[i];
+                    if (rec.Scope.Length > 0 && item.Scope != rec.Scope) continue;
                     if (Math.Abs(item.X - x) <= 24 && Math.Abs(item.Y - y) <= 24) hits++;
                 }
                 return hits;
@@ -206,7 +209,7 @@ namespace DshComputerUse
                 Overlay.MarkResult(x, y, button, count, coordLabel);
             }
             Commands.Phase = "done";
-            int repeat = NoteClick(x, y);
+            int repeat = NoteClick(x, y, Args.Str(r, "scope", ""));
             var result = new Dictionary<string, object>();
             result["x"] = x;
             result["y"] = y;

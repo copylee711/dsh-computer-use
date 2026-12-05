@@ -267,7 +267,13 @@ export class BrowserLanes {
   private async attach(tab: Tab): Promise<{ conn: CdpConnection; sessionId: string }> {
     const conn = await this.connection(tab.lane)
     if (!tab.sessionId) {
-      const res = await conn.send<{ sessionId: string }>('Target.attachToTarget', { targetId: tab.targetId, flatten: true })
+      const res = await conn.send<{ sessionId: string }>('Target.attachToTarget', { targetId: tab.targetId, flatten: true }).catch((error: unknown) => {
+        // Extensions before 1.0.3 forget a tab when the user closes the browser's debugging bar.
+        if (/not opened by DeepSeek Harness or shared/i.test(String(error))) {
+          throw new Error(`Tab ${tab.key} is no longer shared with DeepSeek Harness: the user closed the browser's debugging bar or stopped sharing the tab. Do not retry it: open the page again with action "open" (lane "user"), or ask the user to share the tab from the extension's popup.`)
+        }
+        throw error
+      })
       tab.sessionId = res.sessionId
       await conn.send('Page.enable', {}, tab.sessionId)
       await conn.send('Emulation.setFocusEmulationEnabled', { enabled: true }, tab.sessionId).catch(() => undefined)

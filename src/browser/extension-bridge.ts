@@ -51,6 +51,15 @@ function packageDir(name: 'extension'): string {
   return candidates.find(path => existsSync(join(path, marker)) && existsSync(join(path, '..', 'package.json'))) ?? candidates[0]!
 }
 
+let packagedVersion: Promise<string | undefined> | undefined
+/** The extension version this plugin ships (and keeps in the folder the browser loads). */
+function packagedExtensionVersion(): Promise<string | undefined> {
+  packagedVersion ??= readFile(join(packageDir('extension'), 'manifest.json'), 'utf8')
+    .then(text => { const v = (JSON.parse(text) as { version?: unknown }).version; return typeof v === 'string' ? v : undefined })
+    .catch(() => undefined)
+  return packagedVersion
+}
+
 async function treeHash(dir: string): Promise<string> {
   const hash = createHash('sha256')
   const walk = async (at: string): Promise<void> => {
@@ -98,6 +107,11 @@ class ExtensionConnection extends MessageConnection {
 
   protected write(message: Record<string, unknown>): void {
     this.socket.write(`${JSON.stringify(message)}\n`)
+  }
+
+  /** A message for the extension itself rather than a protocol command. */
+  tell(message: Record<string, unknown>): void {
+    try { this.write(message) } catch { /* the pipe is going away */ }
   }
 
   close(): void {
@@ -200,6 +214,10 @@ export class ExtensionBridge implements ExtensionLike {
     socket.write(`${JSON.stringify({ type: 'welcome', mac: hmac(secret, hello.nonce) })}\n`)
     const conn = new ExtensionConnection(socket, () => {
       this.log(`browser extension connected: ${conn.product ?? '?'}`)
+      // An extension older than the files the plugin keeps in its folder reloads itself once.
+      void packagedExtensionVersion().then(version => {
+        if (version && conn.version && conn.version !== version && !conn.closed) conn.tell({ type: 'expected-version', version })
+      })
       if (this.connection === conn) for (const listener of this.listeners) listener()
     })
     this.live.push(conn)

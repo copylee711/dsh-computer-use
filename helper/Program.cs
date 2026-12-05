@@ -290,6 +290,7 @@ namespace DshComputerUse
                 case "card_opacity": CardLayer.SetOpacity(Args.Int(r, "opacity", 100)); return null;
                 case "foreground": return Windows.Describe(Native.GetForegroundWindow());
                 case "window_at": return Windows.At(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
+                case "popups": return Uia.PopupRects(r);
                 case "focus":
                     var focusHwnd = new IntPtr(Convert.ToInt64(r["hwnd"]));
                     uint focusPid;

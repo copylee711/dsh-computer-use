@@ -364,6 +364,25 @@ describe('browser wait action', () => {
     expect(calls.some(c => c.cmd === 'overlay_waiting' && c.args.waiting === false)).toBe(true)
   })
 
+  it('stops at once with the reason when the tab can no longer be read', async () => {
+    let reads = 0
+    const { browser, calls } = setupWaitTool(() => {
+      if (++reads >= 2) throw new Error('Tab t1 is no longer shared with DeepSeek Harness: the user closed the browser\'s debugging bar.')
+      return { title: 'Chat', url: 'https://chat.example/', text: '正在思考…' }
+    })
+    const started = Date.now()
+    await expect(browser.execute({ action: 'wait', tab: 't1', duration: 20, until: '鸡' }, {} as never)).rejects.toThrow(/no longer shared/)
+    expect(Date.now() - started).toBeLessThan(3000)
+    expect(calls.some(c => c.cmd === 'overlay_waiting' && c.args.waiting === false)).toBe(true)
+  })
+
+  it('gives up after repeated read failures instead of waiting out the duration', async () => {
+    const { browser } = setupWaitTool(() => { throw new Error('Target closed') })
+    const started = Date.now()
+    await expect(browser.execute({ action: 'wait', tab: 't1', duration: 20, until: 'x' }, {} as never)).rejects.toThrow(/Target closed/)
+    expect(Date.now() - started).toBeLessThan(3000)
+  })
+
   it('exits early once `until` text appears on the page', async () => {
     let reads = 0
     const { browser } = setupWaitTool(() => ({

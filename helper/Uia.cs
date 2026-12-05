@@ -671,8 +671,16 @@ namespace DshComputerUse
                         try
                         {
                             var popup = CollectWindow(extra, max - result.Count, all);
-                            foreach (Dictionary<string, object> item in popup) item["windowHwnd"] = extra.ToInt64();
-                            result.AddRange(popup);
+                            foreach (Dictionary<string, object> item in popup)
+                            {
+                                item["windowHwnd"] = extra.ToInt64();
+                                // WinUI 3 flyouts (Paint's shape gallery) also show up in the owner's
+                                // tree: the copy there names the owner, yet the pixels belong to the
+                                // popup window. Keep one entry, naming the window that draws it.
+                                var same = SameElement(result, item);
+                                if (same != null) same["windowHwnd"] = extra.ToInt64();
+                                else result.Add(item);
+                            }
                         }
                         catch (Exception) { }
                     }
@@ -687,6 +695,41 @@ namespace DshComputerUse
             var d = Windows.Describe(hwnd);
             d["elements"] = result;
             return d;
+        }
+
+        /// <summary>
+        /// Open menus and flyouts of the window's app: visible top-level windows of
+        /// its process without a caption (dialogs and the app's other main windows
+        /// have one). A press outside one only closes it (light dismiss).
+        /// </summary>
+        public static object PopupRects(Dictionary<string, object> r)
+        {
+            IntPtr hwnd = Args.Has(r, "hwnd") ? new IntPtr(Convert.ToInt64(r["hwnd"])) : Native.GetForegroundWindow();
+            var list = new List<object>();
+            foreach (var h in Popups(hwnd))
+            {
+                int style = Native.GetWindowLong(h, -16);
+                if ((style & 0x00C00000) == 0x00C00000 || (style & 0x40000000) != 0) continue; // WS_CAPTION, WS_CHILD
+                int cloaked;
+                if (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
+                Native.RECT rc;
+                if (!Native.GetWindowRect(h, out rc) || rc.Right - rc.Left < 8 || rc.Bottom - rc.Top < 8) continue;
+                list.Add(new Dictionary<string, object> {
+                    { "hwnd", h.ToInt64() }, { "x", rc.Left }, { "y", rc.Top }, { "width", rc.Right - rc.Left }, { "height", rc.Bottom - rc.Top },
+                });
+            }
+            return list;
+        }
+
+        static Dictionary<string, object> SameElement(List<object> list, Dictionary<string, object> item)
+        {
+            foreach (Dictionary<string, object> other in list)
+            {
+                if (Equals(other["role"], item["role"]) && Equals(other["name"], item["name"])
+                    && Equals(other["x"], item["x"]) && Equals(other["y"], item["y"])
+                    && Equals(other["width"], item["width"]) && Equals(other["height"], item["height"])) return other;
+            }
+            return null;
         }
 
         /// <summary>Other visible top-level windows of the same process: menus, flyouts, dropdown lists.</summary>

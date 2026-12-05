@@ -1308,6 +1308,32 @@ export class Computer {
     return live.point
   }
 
+  /**
+   * A press outside an open menu or flyout only closes it (light dismiss), so a
+   * drag that starts there draws nothing (Paint's shape gallery left open).
+   * Close such popups of the app under the start point with Esc first.
+   * Returns how many Esc presses it took.
+   */
+  private async closePopupsOutside(h: HelperLike, win: WindowInfo, start: Point, signal: AbortSignal): Promise<number> {
+    const inside = (r: { x: number; y: number; width: number; height: number }): boolean =>
+      start.x >= r.x && start.x < r.x + r.width && start.y >= r.y && start.y < r.y + r.height
+    let presses = 0
+    for (let i = 0; i < 3; i++) {
+      const found = await h.call<Array<{ hwnd: number; x: number; y: number; width: number; height: number }>>('popups', { hwnd: win.hwnd }, 2000).catch(() => [])
+      if (!Array.isArray(found) || found.length === 0) break
+      // The app's other main windows (a second browser window) are not popups.
+      const mains = await this.windows().catch(() => [])
+      const popups = found.filter(p => !(Array.isArray(mains) ? mains : []).some(m => m.hwnd === p.hwnd))
+      if (popups.length === 0 || popups.some(inside)) break
+      const fg = await this.foreground().catch(() => undefined)
+      if (!fg || fg.pid !== win.pid) break
+      await h.call('keys', { combos: [[0x1B]] })
+      presses++
+      await sleep(200, undefined, { signal })
+    }
+    return presses
+  }
+
   /** wait with `until`: done as soon as the window or control is there (or gone), or the user clicks "跳过等待". */
   private async waitUntil(input: ActionInput, signal: AbortSignal, wait?: WaitHandle): Promise<string> {
     const waitSignal = wait?.signal ?? signal
@@ -1941,8 +1967,10 @@ export class Computer {
         const fromWin = await this.checkPointer(call, from, 'drag in')
         const toWin = this.settings().harnessUrl ? await this.checkPointer(call, to, 'drag to') : (await this.guardNoGo(to), await this.windowAt(to).catch(() => undefined))
         const h = await this.helperFor(call, fromWin?.elevated ? fromWin : toWin, 'drag in')
+        const closed = fromWin ? await this.closePopupsOutside(h, fromWin, from, call.signal) : 0
         await h.call('drag', { x1: from.x, y1: from.y, x2: to.x, y2: to.y, button: 'left' })
-        return { text: `Dragged from (${input.start_coordinate!.join(', ')}) to (${input.coordinate!.join(', ')}).` }
+        const note = closed > 0 ? ' (an open menu or flyout was closed with Esc first, so the drag reached the page instead of only dismissing it)' : ''
+        return { text: `Dragged from (${input.start_coordinate!.join(', ')}) to (${input.coordinate!.join(', ')}).${note}` }
       }
       case 'left_mouse_down': case 'left_mouse_up': {
         const p = input.coordinate ? await this.point(input.coordinate) : undefined

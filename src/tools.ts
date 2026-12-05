@@ -1224,7 +1224,21 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
             wait.signal.addEventListener('abort', onAbort, { once: true })
           })
           const started = Date.now()
-          let lastPage = await lanes.read(tab).catch(() => ({ title: tab.title, url: tab.url, text: '' }))
+          // A tab that cannot be read (taken back by the user, closed, crashed) never
+          // meets the condition: say so at once instead of spending the whole wait.
+          let failures = 0
+          const readTab = async (fallback: { title: string; url: string; text: string }) => {
+            try {
+              const page = await lanes.read(tab)
+              failures = 0
+              return page
+            } catch (error) {
+              if (++failures >= 3 || /no longer shared|dialog is open/i.test(String(error))) throw error
+              return fallback
+            }
+          }
+          let lastPage: { title: string; url: string; text: string }
+          try { lastPage = await readTab({ title: tab.title, url: tab.url, text: '' }) } catch (error) { wait.done(); throw error }
           let lastText = lastPage.text
           let changed = false
           let stableSince = started
@@ -1241,7 +1255,7 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
               }
               await sleepAbortable(Math.min(400, Math.max(0, deadline - Date.now())))
               if (wait.signal.aborted) break
-              lastPage = await lanes.read(tab).catch(() => lastPage)
+              lastPage = await readTab(lastPage)
               const now = Date.now()
               if (needle) {
                 const found = lastPage.text.toLowerCase().includes(needle)

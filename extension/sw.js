@@ -192,7 +192,21 @@ async function command(method, params, sessionId) {
   return chrome.debugger.sendCommand({ tabId }, method, params ?? {})
 }
 
+/**
+ * The plugin keeps the unpacked files in step with its version; Chrome only
+ * reads them again on reload. Reload once per version the plugin asks for
+ * (remembered, so a folder that never changes cannot make it loop).
+ */
+async function reloadFor(version) {
+  if (typeof version !== 'string' || version === chrome.runtime.getManifest().version) return
+  const { reloadedFor } = await chrome.storage.local.get('reloadedFor').catch(() => ({}))
+  if (reloadedFor === version) return
+  await chrome.storage.local.set({ reloadedFor: version }).catch(() => {})
+  chrome.runtime.reload()
+}
+
 async function handle(message) {
+  if (message?.type === 'expected-version') { await reloadFor(message.version); return }
   if (message?.type === 'state') {
     setState(message.state)
     if (message.state === 'connected') void syncOwnedToHost()
@@ -213,11 +227,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   post({ method, params: params ?? {}, sessionId: targetId(source.tabId) })
 })
 
-chrome.debugger.onDetach.addListener((source, reason) => {
+chrome.debugger.onDetach.addListener((source, _reason) => {
   if (source.tabId === undefined) return
   attached.delete(source.tabId)
-  // Cancel on the browser's debugging bar: the user took the tab back.
-  if (reason === 'canceled_by_user') { owned.delete(source.tabId); saveOwned() }
+  // Closing the browser's "started debugging" bar (canceled_by_user) only dismisses
+  // the bar: the tab stays shared and is attached again on the next command.
+  // Taking a tab back is "stop sharing" in the popup, or closing the tab.
   post({ method: 'Target.detachedFromTarget', params: { sessionId: targetId(source.tabId) } })
 })
 

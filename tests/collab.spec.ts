@@ -419,3 +419,32 @@ describe('review fixes: the picked candidate is checked again', () => {
     expect((await pending).text).toContain('It has moved since it was circled')
   })
 })
+
+describe('drag with a menu or flyout open', () => {
+  it('closes a popup outside the start point with Esc before dragging', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.window_at = WIN
+    t.helper.extra.foreground = WIN
+    let open = true
+    t.helper.extra.popups = () => (open ? [{ hwnd: 5, x: 2000, y: 1400, width: 100, height: 100 }] : [])
+    t.helper.extra.keys = () => { open = false; return null }
+    const res = await t.run('computer', { action: 'left_click_drag', start_coordinate: [100, 100], coordinate: [300, 300] })
+    const cmds = t.helper.calls.map(c => c.cmd)
+    expect(cmds.indexOf('keys')).toBeGreaterThanOrEqual(0)
+    expect(cmds.indexOf('keys')).toBeLessThan(cmds.indexOf('drag'))
+    expect(res.text).toContain('closed with Esc')
+  })
+
+  it('leaves a popup alone when the drag starts inside it', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.window_at = WIN
+    t.helper.extra.foreground = WIN
+    t.helper.extra.popups = [{ hwnd: 5, x: 0, y: 0, width: 2560, height: 1600 }]
+    const res = await t.run('computer', { action: 'left_click_drag', start_coordinate: [100, 100], coordinate: [300, 300] })
+    expect(t.helper.calls.some(c => c.cmd === 'keys')).toBe(false)
+    expect(t.helper.calls.some(c => c.cmd === 'drag')).toBe(true)
+    expect(res.text).not.toContain('Esc')
+  })
+})

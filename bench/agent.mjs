@@ -165,7 +165,7 @@ for (let r = 0; r < rounds; r++) {
       const done = task.done && lab.state[task.done]
       const next = done ? run.events.find(e => (e.type === 'tool_call' || e.type === 'final') && run.t0 + e.at > done) : undefined
       const react = next ? run.t0 + next.at - done : undefined
-      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, react, state: lab.state, ...(away ? { away } : {}), exitAfterFinal: run.events.find(e => e.type === 'final') ? run.ms - run.events.find(e => e.type === 'final').at : undefined, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
+      rows.push({ task: task.id, ok, ms: run.ms, ...a, clicks, react, state: lab.state, ...(ok ? {} : { downs: lab.events.filter(e => e.kind === 'mousedown').map(e => ({ t: e.t, x: e.x, y: e.y })), rects: lab.windows?.main?.rects }), ...(away ? { away } : {}), exitAfterFinal: run.events.find(e => e.type === 'final') ? run.ms - run.events.find(e => e.type === 'final').at : undefined, stderr: run.code ? run.stderr.slice(-300) : undefined, events: run.events })
       console.log(`${task.id.padEnd(10)} ${ok ? 'ok  ' : 'FAIL'} ${String(Math.round(run.ms / 100) / 10).padStart(5)}s steps ${String(a.steps).padStart(2)} tools ${String(a.tools).padStart(2)} (${(a.toolMs / 1000).toFixed(1)}s) clicks ${clicks} err ${a.errors} tok ${a.tokens.input}/${a.tokens.output}${react !== undefined ? ` react ${(react / 1000).toFixed(1)}s` : ''}${away ? ` fg-away ${away.length}× (max ${Math.max(0, ...away)}ms)` : ''}  ${a.reason}  ${a.answer.replace(/\s+/g, ' ').slice(0, 60)}`)
     } finally {
       await lab.close()

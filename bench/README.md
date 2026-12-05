@@ -52,6 +52,24 @@ Per case it clicks the trigger the way a model would, then keeps calling `wait` 
 
 The cases are loads of 1.5, 4 and 7 s, streamed answers of 1, 3 and 6 s, a sparse stream, a stream with a 1.5 s pause, and three skeleton dashboards. `--gap 1500` pauses between calls like a model reading the screenshot, so changes that land between two calls are covered too. Two more check that a small looping animation elsewhere (like a GIF) neither holds a click up nor hides the end of a load. It takes about 2 minutes.
 
+## Interrupted-wait bench: the user steps in while the agent waits
+
+```powershell
+node bench/interrupt.mjs                       # both legs, all cases
+node bench/interrupt.mjs --leg browser --only type-late,reload
+node bench/interrupt.mjs --only focus,close    # only the unrecovered ones
+```
+
+A streamed answer (5 s) runs on `chat.html` while the agent waits, once through `computer wait` and once through `browser wait` on the off-screen agent browser. Meanwhile a "user" interferes: real input with no plugin marker on the computer leg, the same actions on the tab on the browser leg. The cases are none, a 1.5 s pause in the answer, clicks, typing, scrolling, a reload (the answer resumes), off to another window and back, and typing on past the end of the answer. Per case it reports `ready` (the later of answer done and user done), `lag` (from ready to the wait handing back), `calls` and `early`, as in the wait bench.
+
+Then the unrecovered ones, reported under `closed`:
+
+- `close-tab`: the user closes the tab. Does the wait say so at once (`react`, `told`), does the next read refuse, and can the agent reopen it?
+- `focus-steal`: the user switches to another window and stays there. Does the wait name it (`told`), and is the next blind click held (`clickedBlind: false`)?
+- `close-window`: the user closes the app (Alt+F4) mid-wait. Same checks. It runs last because it ends the lab window.
+
+It takes about 3 minutes and moves the real mouse, only inside the lab windows.
+
 ## Work bench: chores beyond a single click
 
 ```powershell

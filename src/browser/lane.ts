@@ -8,7 +8,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { AgentBrowser } from './agent-browser.js'
 import type { CdpConnection, CdpEvent } from './connection.js'
-import { activeIsPasswordScript, aimScript, focusScript, parsePageKeys, scrollScript, selectScript, snapshotScript, textScript, type PageSnapshot } from './page.js'
+import { activeIsPasswordScript, aimScript, focusScript, parsePageKeys, scrollScript, selectScript, snapshotScript, textScript, waitProbeScript, type PageSnapshot } from './page.js'
 import { streamChunks } from '../text.js'
 
 export type LaneKind = 'agent' | 'extension'
@@ -51,9 +51,15 @@ export interface Tab {
   shared?: true
   /** Whether this tab has been brought in front of the user (so visible actions like typing can stream smoothly). */
   visible?: boolean
+  /** Set once the tab is gone (closed, or its browser quit): why, for the next action's error. */
+  gone?: string
+  /** The agent itself is closing it (action "close"), so its end is not news. */
+  closing?: boolean
 }
 
 export interface PageShot { data: Uint8Array; width: number; height: number }
+
+export interface WaitProbe { title: string; url: string; text: string; muts?: number; input?: number; now?: number }
 
 /** Parse pixel dimensions from a JPEG SOF marker so reported size and click scale always match the actual image. */
 export function jpegSize(buf: Uint8Array): { width: number; height: number } | undefined {
@@ -120,6 +126,8 @@ export class BrowserLanes {
   private readonly tabs = new Map<string, Tab>()
   private count = 0
   private readonly wired = new WeakSet<CdpConnection>()
+  /** Tabs that went away under a session (key -> why), so its next call is told instead of "no tab t4". */
+  private readonly gone = new Map<string, { session: string; why: string }>()
 
   constructor(private readonly o: {
     settings(): BrowserSettings
@@ -160,7 +168,13 @@ export class BrowserLanes {
     if (!this.wired.has(conn)) {
       this.wired.add(conn)
       conn.on(event => this.event(lane, event))
-      conn.onClose(() => { for (const [key, tab] of this.tabs) if (tab.lane === lane) this.tabs.delete(key) })
+      conn.onClose(() => {
+        for (const [key, tab] of this.tabs) {
+          if (tab.lane !== lane) continue
+          this.markGone(tab, lane === 'agent' ? 'the agent browser was closed' : 'the browser (or its DeepSeek Harness extension) was closed')
+          this.tabs.delete(key)
+        }
+      })
       await conn.send('Target.setDiscoverTargets', { discover: true }).catch(() => undefined)
     }
     return conn
@@ -204,7 +218,7 @@ export class BrowserLanes {
     if (e.method === 'Target.targetDestroyed' || e.method === 'Target.detachedFromTarget') {
       const tab = e.method === 'Target.targetDestroyed' ? this.byTarget(lane, String(p.targetId)) : this.bySession(String(p.sessionId))
       if (!tab) return
-      if (e.method === 'Target.targetDestroyed') this.tabs.delete(tab.key)
+      if (e.method === 'Target.targetDestroyed') { this.markGone(tab, 'it was closed'); this.tabs.delete(tab.key) }
       else { delete tab.sessionId; delete tab.world }
       return
     }
@@ -241,6 +255,16 @@ export class BrowserLanes {
     }
   }
 
+  private markGone(tab: Tab, why: string): void {
+    tab.gone = why
+    if (!tab.closing) this.gone.set(tab.key, { session: tab.session, why })
+  }
+
+  /** Why a tab of this session is gone, as an error for the action that wanted it. */
+  private goneError(key: string, why: string): Error {
+    return new Error(`Tab ${key} is gone: ${why}, most likely by the user. Do not retry it. If the task still needs the page, open it again with action "open" (it starts fresh: re-check what was already done there), or ask the user whether to continue.`)
+  }
+
   private add(lane: LaneKind, targetId: string, session: string, url: string, title: string): Tab {
     const tab: Tab = { key: `t${++this.count}`, lane, targetId, session, url, title, loading: true, opened: [], shotScale: 1, navigations: 0 }
     this.tabs.set(tab.key, tab)
@@ -259,12 +283,15 @@ export class BrowserLanes {
       throw new Error(`Several tabs are open (${mine.map(tab => tab.key).join(', ')}): pass tab.`)
     }
     const tab = this.tabs.get(key)
+    const gone = tab ? undefined : this.gone.get(key)
+    if (gone?.session === session) throw this.goneError(key, gone.why)
     if (tab?.session === SHARED) tab.session = session
     if (!tab || tab.session !== session) throw new Error(`No tab ${key} in this session; open tabs: ${mine.map(t => t.key).join(', ') || 'none'}.`)
     return tab
   }
 
   private async attach(tab: Tab): Promise<{ conn: CdpConnection; sessionId: string }> {
+    if (tab.gone) throw this.goneError(tab.key, tab.gone)
     const conn = await this.connection(tab.lane)
     if (!tab.sessionId) {
       const res = await conn.send<{ sessionId: string }>('Target.attachToTarget', { targetId: tab.targetId, flatten: true }).catch((error: unknown) => {
@@ -550,6 +577,12 @@ export class BrowserLanes {
     return this.evaluate(tab, textScript())
   }
 
+  /** The page text with its DOM-change counter and the user's last input in it (for wait). */
+  async probe(tab: Tab): Promise<WaitProbe> {
+    this.blockedByDialog(tab)
+    return this.evaluate(tab, waitProbeScript())
+  }
+
   async screenshot(tab: Tab): Promise<PageShot> {
     this.blockedByDialog(tab)
     const { conn, sessionId } = await this.attach(tab)
@@ -573,6 +606,7 @@ export class BrowserLanes {
 
   async close(tab: Tab): Promise<string> {
     const conn = await this.connection(tab.lane)
+    tab.closing = true
     await conn.send('Target.closeTarget', { targetId: tab.targetId }).catch(() => undefined)
     this.tabs.delete(tab.key)
     return `Closed tab ${tab.key}.`
@@ -603,6 +637,7 @@ export class BrowserLanes {
 
   /** The session's turn ended or it was disposed: forget its tabs (they stay open in the browser). */
   forget(session: string): void {
+    for (const [key, gone] of this.gone) if (gone.session === session) this.gone.delete(key)
     for (const [key, tab] of this.tabs) {
       if (tab.session !== session) continue
       if (tab.shared) tab.session = SHARED

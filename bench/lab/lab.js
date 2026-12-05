@@ -2,7 +2,7 @@
 // the screen origin of the page and the rectangles of all [data-t] targets
 // to the bench server, so a run can check where each click really landed.
 (() => {
-  const win = window.name || 'main'
+  const win = window.name || new URLSearchParams(location.search).get('win') || 'main'
   const post = (path, body) => fetch(path, { method: 'POST', body: JSON.stringify({ win, ts: Date.now(), ...body }), keepalive: true }).catch(() => {})
   const idOf = el => el && el.closest ? el.closest('[data-t]')?.dataset.t ?? null : null
   for (const type of ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu']) {

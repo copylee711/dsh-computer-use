@@ -291,6 +291,16 @@ namespace DshComputerUse
                 case "foreground": return Windows.Describe(Native.GetForegroundWindow());
                 case "window_at": return Windows.At(Args.Int(r, "x", 0), Args.Int(r, "y", 0));
                 case "popups": return Uia.PopupRects(r);
+                case "window_alive":
+                    {
+                        // Still there, still the same process's, and on screen (a closed window may linger hidden for a moment).
+                        var aliveHwnd = new IntPtr(Convert.ToInt64(r["hwnd"]));
+                        uint alivePid;
+                        bool alive = Native.IsWindow(aliveHwnd) && Native.IsWindowVisible(aliveHwnd)
+                            && Native.GetWindowThreadProcessId(aliveHwnd, out alivePid) != 0
+                            && (!Args.Has(r, "pid") || alivePid == Convert.ToUInt32(r["pid"]));
+                        return new Dictionary<string, object> { { "alive", alive } };
+                    }
                 case "focus":
                     var focusHwnd = new IntPtr(Convert.ToInt64(r["hwnd"]));
                     uint focusPid;

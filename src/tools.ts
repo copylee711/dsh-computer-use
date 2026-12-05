@@ -17,7 +17,7 @@ import type { ScreenshotDetail } from './coords.js'
 import { ACTIONS, Computer, UNCHANGED_TEXT, ocrLabelBoxes, type ActionInput, type CallContext, type Shot, type WindowInfo } from './computer.js'
 import { CONTROL_STOPPED_MESSAGE } from './overlay.js'
 import { pickResult } from './collab.js'
-import { describeSnapshot, type BrowserLanes, type LaneKind, type Tab } from './browser/lane.js'
+import { describeSnapshot, type BrowserLanes, type LaneKind, type Tab, type WaitProbe } from './browser/lane.js'
 
 type ToolDefinition = ReturnType<typeof defineTool>
 
@@ -1212,6 +1212,7 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
         case 'screenshot':
           return withShotOf(tab, `Tab ${tab.key}: "${tab.title.slice(0, 80)}" — ${tab.url.slice(0, 200)}`)
         case 'wait': {
+          const WAIT_POLL_MS = 250, WAIT_SETTLE_MS = 1200, WAIT_UNCHANGED_MS = 2500, WAIT_USER_IDLE_MS = 1000, WAIT_READ_FAIL_MS = 5000
           const seconds = Math.min(60, Math.max(0.5, typeof args.duration === 'number' && Number.isFinite(args.duration) ? args.duration : 5))
           const deadline = Date.now() + seconds * 1000
           const needle = typeof args.until === 'string' && args.until.trim() !== '' ? args.until.trim().toLowerCase() : undefined
@@ -1225,24 +1226,29 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
           })
           const started = Date.now()
           // A tab that cannot be read (taken back by the user, closed, crashed) never
-          // meets the condition: say so at once instead of spending the whole wait.
-          let failures = 0
-          const readTab = async (fallback: { title: string; url: string; text: string }) => {
+          // meets the condition: say so soon instead of spending the whole wait. A
+          // reload (the user's F5) fails a few reads while the new page commits.
+          let failingSince: number | undefined
+          const readTab = async (fallback: WaitProbe): Promise<WaitProbe> => {
             try {
-              const page = await lanes.read(tab)
-              failures = 0
+              const page = typeof lanes.probe === 'function' ? await lanes.probe(tab) : await lanes.read(tab)
+              failingSince = undefined
               return page
             } catch (error) {
-              if (++failures >= 3 || /no longer shared|dialog is open/i.test(String(error))) throw error
+              failingSince ??= Date.now()
+              if (Date.now() - failingSince >= WAIT_READ_FAIL_MS || /no longer shared|dialog is open|is gone:/i.test(String(error))) throw error
               return fallback
             }
           }
-          let lastPage: { title: string; url: string; text: string }
+          let lastPage: WaitProbe
           try { lastPage = await readTab({ title: tab.title, url: tab.url, text: '' }) } catch (error) { wait.done(); throw error }
           let lastText = lastPage.text
+          let lastMuts = lastPage.muts
           let changed = false
-          let stableSince = started
+          let lastActivity = started
           let reason = ''
+          // When the user last typed, clicked or scrolled in the page (page clock, as an age).
+          const userIdle = (page: WaitProbe): boolean => !page.input || !page.now || page.now - page.input >= WAIT_USER_IDLE_MS
           try {
             await wait.ready
             while (Date.now() < deadline && !wait.signal.aborted) {
@@ -1253,7 +1259,7 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
                   break
                 }
               }
-              await sleepAbortable(Math.min(400, Math.max(0, deadline - Date.now())))
+              await sleepAbortable(Math.min(WAIT_POLL_MS, Math.max(0, deadline - Date.now())))
               if (wait.signal.aborted) break
               lastPage = await readTab(lastPage)
               const now = Date.now()
@@ -1263,12 +1269,26 @@ function browserTool(host: ToolHost, lanes: BrowserLanes): ToolDefinition {
                   reason = gone ? `"${args.until}" disappeared` : `found "${args.until}"`
                   break
                 }
-              } else if (lastPage.text !== lastText) {
-                changed = true
+                continue
+              }
+              // Text or DOM changes are the page working; the user's own input holds the
+              // wait too, so it hands back once they let go rather than mid-gesture.
+              if (lastPage.text !== lastText || (lastPage.muts !== undefined && lastPage.muts !== lastMuts)) {
+                if (lastPage.text !== lastText) changed = true
                 lastText = lastPage.text
-                stableSince = now
-              } else if (changed && now - stableSince >= 1500 && now - started >= 1200) {
+                lastMuts = lastPage.muts
+                lastActivity = now
+                continue
+              }
+              if (!userIdle(lastPage)) continue
+              if (changed && now - lastActivity >= WAIT_SETTLE_MS && now - started >= 1200) {
                 reason = 'page updated and settled'
+                break
+              }
+              // Nothing moved since the wait began: the page was most likely done already
+              // (a reply that finished before this call), so do not sit out the duration.
+              if (!changed && now - lastActivity >= WAIT_UNCHANGED_MS) {
+                reason = `the page has not changed for ${(WAIT_UNCHANGED_MS / 1000).toFixed(1)}s, so it is probably already done; check the text below, and wait again only if a reply has not started yet`
                 break
               }
             }

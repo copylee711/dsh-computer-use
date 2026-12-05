@@ -61,39 +61,64 @@
   // An always-running animation (like a GIF sticker in a chat), switched on by the bench.
   setInterval(async () => { const c = await cfg(); document.getElementById('ambient').style.display = c.ambient ? 'inline-block' : 'none' }, 300)
   const msgs = document.getElementById('msgs'), send = document.getElementById('send'), ask = document.getElementById('ask')
-  send.addEventListener('click', async () => {
-    const q = ask.value.trim() || '你好'
-    ask.value = ''
-    send.disabled = true
-    const c = await cfg()
-    LAB.state('chatStart', Date.now())
+  // The answer runs on the clock from its start (kept in localStorage), so a
+  // reload mid-answer comes back where it was, like a chat whose server keeps
+  // generating: the bench can refresh the page while it waits.
+  const JOB = 'labChatJob'
+  async function answer(job, live) {
     msgs.insertAdjacentHTML('beforeend', `<div class="me"></div>`)
-    msgs.lastElementChild.textContent = q
+    msgs.lastElementChild.textContent = job.q
     msgs.insertAdjacentHTML('beforeend', `<div class="bot"><span class="dots">正在思考</span></div>`)
     const bot = msgs.lastElementChild
     msgs.scrollTop = msgs.scrollHeight
-    await sleep(c.thinkMs ?? 800)
+    const c = job.c
+    send.disabled = true
     // The answer: as many sentences as fit the configured stream time, then a fixed last sentence.
-    const streamMs = c.streamMs ?? 3000, chunkMs = c.chunkMs ?? 60
+    const streamMs = c.streamMs ?? 3000, chunkMs = c.chunkMs ?? 60, thinkMs = c.thinkMs ?? 800
     const chunks = Math.max(1, Math.round(streamMs / chunkMs))
     let text = ''
     for (const s of SENTENCES) { if (text.length >= chunks * 3) break; text += s }
     text += '最后一句：祝你今天顺利。'
     const per = Math.max(1, Math.ceil(text.length / chunks))
+    const half = Math.floor(text.length / 2 / per) + 1 // chunks before the optional pause
+    const shown = () => {
+      const t = Date.now() - job.start - thinkMs
+      if (t < 0) return -1
+      let k = Math.floor(t / chunkMs) + 1
+      if (c.pauseMs && k > half) k = Math.max(half, Math.floor((t - c.pauseMs) / chunkMs) + 1)
+      return Math.min(text.length, k * per)
+    }
+    if (!job.done) while (shown() < 0) await sleep(Math.min(50, -(Date.now() - job.start - thinkMs)))
     bot.innerHTML = '<span class="t"></span><span class="caret"></span>'
     const t = bot.querySelector('.t')
-    let i = 0, paused = false
-    while (i < text.length) {
-      t.textContent = text.slice(0, i += per)
+    for (let i = job.done ? text.length : shown(); ; i = shown()) {
+      t.textContent = text.slice(0, i)
       msgs.scrollTop = msgs.scrollHeight
-      if (!paused && c.pauseMs && i > text.length / 2) { paused = true; await sleep(c.pauseMs) }
+      if (i >= text.length) break
       await sleep(chunkMs)
     }
     bot.querySelector('.caret').remove()
     bot.insertAdjacentHTML('beforeend', '<div class="tools"><span data-t="chat-copy">复制</span><span data-t="chat-retry">重新生成</span></div>')
     send.disabled = false
-    LAB.state('chatDone', Date.now())
+    if (!job.done) {
+      localStorage.setItem(JOB, JSON.stringify({ ...job, done: true }))
+      LAB.state('chatDone', Date.now())
+    }
+  }
+  send.addEventListener('click', async () => {
+    const q = ask.value.trim() || '你好'
+    ask.value = ''
+    send.disabled = true
+    const c = await cfg()
+    const job = { q, c, start: Date.now() }
+    localStorage.setItem(JOB, JSON.stringify(job))
+    LAB.state('chatStart', job.start)
+    await answer(job, true)
   })
+  try {
+    const job = JSON.parse(localStorage.getItem(JOB) ?? 'null')
+    if (job) { LAB.state('chatReloaded', Date.now()); void answer(job, false) }
+  } catch { /* a fresh page */ }
   ask.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send.click() } })
   // Dashboard: skeleton placeholders, then the cards fill in one by one (like a
   // page whose requests return at different times). cfg.skSteps: ms after the

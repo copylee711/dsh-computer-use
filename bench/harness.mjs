@@ -16,8 +16,17 @@ export async function makeHarness(overrides = {}, { verbose = false } = {}) {
   const overlay = new OverlayController(helper, () => settings, log)
   const computer = new Computer(new DesktopRouter(helper), new AccessControl(), overlay, () => settings)
   const call = () => ({ session: 'bench-live', agent: undefined, signal: new AbortController().signal, vision: true, autoApprove: true })
+  // { browser: true }: the browser tool too, on the plugin's own off-screen agent browser.
+  let lanes, agentBrowser
+  if (overrides.browser) {
+    const { AgentBrowser } = await import('../lib/types/browser/agent-browser.js')
+    const { BrowserLanes } = await import('../lib/types/browser/lane.js')
+    agentBrowser = new AgentBrowser(() => settings.agentBrowser, log)
+    lanes = new BrowserLanes({ settings: () => ({ ...settings, browserLane: 'agent' }), agent: agentBrowser, log })
+  }
   const tools = createTools({
     computer,
+    ...(lanes ? { browser: lanes } : {}),
     async saveImage(shot, name) { return { attachmentId: `bench-${name}`, mediaType: 'image/jpeg', bytes: shot.data.length, width: shot.width, height: shot.height, name } },
     async context() { return call() },
   })
@@ -52,9 +61,18 @@ export async function makeHarness(overrides = {}, { verbose = false } = {}) {
     return row
   }
 
+  /** Run a `browser` action the way the model would; never throws. */
+  async function browse(input) {
+    const t0 = Date.now()
+    let text = '', error
+    try { text = (await tool('browser').execute(input, {})).text ?? '' } catch (e) { error = e instanceof Error ? e.message : String(e) }
+    return { t0, end: Date.now(), ms: Date.now() - t0, text, error }
+  }
+
   async function close() {
+    await agentBrowser?.stop().catch(() => {})
     await overlay.end().catch(() => {})
     helper.dispose?.()
   }
-  return { settings, helper, overlay, computer, tools, tool, act, physical, model, calibrate, close }
+  return { settings, helper, overlay, computer, tools, tool, act, browse, lanes, physical, model, calibrate, close }
 }

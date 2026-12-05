@@ -448,3 +448,72 @@ describe('drag with a menu or flyout open', () => {
     expect(res.text).not.toContain('Esc')
   })
 })
+
+describe('the window being worked in closes during a wait', () => {
+  it('says so instead of handing back a plain "waited"', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.foreground = { ...WIN, exe: 'notepad.exe', title: '笔记' }
+    t.helper.extra.window_alive = { alive: false }
+    const res = await t.run('computer', { action: 'wait', duration: 1 })
+    expect(res.text).toMatch(/notepad\.exe "笔记"\) was closed while you waited/)
+  })
+
+  it('stays quiet while the window is still open', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.foreground = { ...WIN, exe: 'notepad.exe', title: '笔记' }
+    t.helper.extra.window_alive = { alive: true }
+    const res = await t.run('computer', { action: 'wait', duration: 1 })
+    expect(res.text).not.toMatch(/was closed/)
+  })
+})
+
+describe('the user brings another window to the front during a wait', () => {
+  it('names the window the user switched to and warns against acting on it', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    const work = { ...WIN, exe: 'notepad.exe', title: '笔记' }
+    const theirs = { ...WIN, hwnd: 777, pid: 4242, exe: 'weixin.exe', title: '微信' }
+    t.helper.extra.foreground = () => (t.helper.calls.some(c => c.cmd === 'settle') ? theirs : work)
+    t.helper.extra.window_alive = { alive: true }
+    const res = await t.run('computer', { action: 'wait', duration: 1 })
+    expect(res.text).toMatch(/switched to another window \(weixin\.exe "微信"\)/)
+    expect(res.text).toMatch(/notepad\.exe "笔记"\) is still open behind it/)
+  })
+
+  it('holds the next click once while the user window is still in front', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    const work = { ...WIN, exe: 'notepad.exe', title: '笔记' }
+    const theirs = { ...WIN, hwnd: 777, pid: 4242, exe: 'weixin.exe', title: '微信' }
+    t.helper.extra.foreground = () => (t.helper.calls.some(c => c.cmd === 'settle') ? theirs : work)
+    t.helper.extra.window_at = theirs
+    t.helper.extra.window_alive = { alive: true }
+    await t.run('computer', { action: 'wait', duration: 1 })
+    const first = await t.run('computer', { action: 'left_click', coordinate: [100, 100] })
+    expect(first.text).toMatch(/NOT performed.*would land in weixin\.exe/)
+    const second = await t.run('computer', { action: 'left_click', coordinate: [100, 100] })
+    expect(second.text).not.toMatch(/NOT performed/)
+  })
+
+  it('holds a click where a closed window used to be', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.foreground = { ...WIN, exe: 'notepad.exe', title: '笔记' }
+    t.helper.extra.window_at = WIN
+    t.helper.extra.window_alive = { alive: false }
+    await t.run('computer', { action: 'wait', duration: 1 })
+    const res = await t.run('computer', { action: 'left_click', coordinate: [100, 100] })
+    expect(res.text).toMatch(/was closed, so this left_click would land/)
+  })
+
+  it('says nothing when the work window stays in front', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.foreground = { ...WIN, exe: 'notepad.exe', title: '笔记' }
+    t.helper.extra.window_alive = { alive: true }
+    const res = await t.run('computer', { action: 'wait', duration: 1 })
+    expect(res.text).not.toMatch(/switched to another window/)
+  })
+})

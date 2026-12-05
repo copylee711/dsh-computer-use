@@ -376,12 +376,55 @@ describe('browser wait action', () => {
     expect(calls.some(c => c.cmd === 'overlay_waiting' && c.args.waiting === false)).toBe(true)
   })
 
-  it('gives up after repeated read failures instead of waiting out the duration', async () => {
+  it('gives up after reads keep failing for a few seconds instead of waiting out the duration', async () => {
     const { browser } = setupWaitTool(() => { throw new Error('Target closed') })
     const started = Date.now()
     await expect(browser.execute({ action: 'wait', tab: 't1', duration: 20, until: 'x' }, {} as never)).rejects.toThrow(/Target closed/)
-    expect(Date.now() - started).toBeLessThan(3000)
-  })
+    expect(Date.now() - started).toBeLessThan(7000)
+  }, 10_000)
+
+  it('rides out a reload: a couple of failed reads, then the page again', async () => {
+    let reads = 0
+    const { browser } = setupWaitTool(() => {
+      reads++
+      if (reads >= 3 && reads <= 5) throw new Error('Execution context was destroyed')
+      return { title: 'Chat', url: 'https://chat.example/', text: reads > 5 ? '回答完成' : '正在思考' }
+    })
+    const res = await browser.execute({ action: 'wait', tab: 't1', duration: 20, until: '回答完成' }, {} as never) as { text: string }
+    expect(res.text).toContain('found "回答完成"')
+  }, 10_000)
+
+  it('returns after a few seconds when the page never changes (the reply finished before the wait)', async () => {
+    const { browser } = setupWaitTool(() => ({ title: 'Chat', url: 'https://chat.example/', text: '回答早就完成了' }))
+    const started = Date.now()
+    const res = await browser.execute({ action: 'wait', tab: 't1', duration: 20 }, {} as never) as { text: string }
+    expect(Date.now() - started).toBeLessThan(4500)
+    expect(res.text).toContain('has not changed')
+  }, 10_000)
+
+  it('holds while the user is typing in the page, then hands back soon after they stop', async () => {
+    const t0 = Date.now()
+    const { browser } = setupWaitTool(() => {
+      const now = Date.now()
+      // The user types for the first 4 s; the text never changes.
+      return { title: 'Chat', url: 'https://chat.example/', text: '回答完成', now, input: now - t0 < 4000 ? now - 50 : t0 + 4000 } as never
+    })
+    const res = await browser.execute({ action: 'wait', tab: 't1', duration: 20 }, {} as never) as { text: string }
+    const took = Date.now() - t0
+    expect(took).toBeGreaterThanOrEqual(4900)
+    expect(took).toBeLessThan(8000)
+    expect(res.text).toContain('has not changed')
+  }, 15_000)
+
+  it('counts DOM changes as activity even when the text is the same', async () => {
+    let muts = 0
+    const t0 = Date.now()
+    const { browser } = setupWaitTool(() => ({ title: 'Chat', url: 'https://chat.example/', text: '同一段文字', muts: Date.now() - t0 < 2000 ? ++muts : muts, now: Date.now() }) as never)
+    const res = await browser.execute({ action: 'wait', tab: 't1', duration: 20 }, {} as never) as { text: string }
+    // Active for 2 s, then 2.5 s without change.
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(4000)
+    expect(res.text).toContain('has not changed')
+  }, 15_000)
 
   it('exits early once `until` text appears on the page', async () => {
     let reads = 0

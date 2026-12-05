@@ -193,6 +193,25 @@ export function textScript(): string {
   return `(() => ({ title: document.title, url: location.href, text: String(document.body ? document.body.innerText : '') }))()`
 }
 
+/**
+ * The page text plus what moved since the wait started watching: DOM changes
+ * (a counter, so a reply that rewrites the same text still counts) and when
+ * someone last typed, clicked or scrolled in the page. Only a wait runs this,
+ * and the agent sends no input while it waits, so that input is the user's.
+ * The watcher lives in the isolated world and is set up again after a reload.
+ */
+export function waitProbeScript(): string {
+  return `(() => {
+    var w = window.__dshWait;
+    if (!w) {
+      w = window.__dshWait = { muts: 0, input: 0 };
+      try { new MutationObserver(function (r) { w.muts += r.length; }).observe(document, { subtree: true, childList: true, characterData: true }); } catch (e) {}
+      ['keydown', 'pointerdown', 'wheel', 'input', 'compositionupdate'].forEach(function (t) { addEventListener(t, function () { w.input = Date.now(); }, true); });
+    }
+    return { title: document.title, url: location.href, text: String(document.body ? document.body.innerText : ''), muts: w.muts, input: w.input, now: Date.now() };
+  })()`
+}
+
 /** Whether the field that has the keyboard is a password field. */
 export function activeIsPasswordScript(): string {
   return `(() => { var a = document.activeElement; return !!a && a.tagName === 'INPUT' && a.type === 'password'; })()`

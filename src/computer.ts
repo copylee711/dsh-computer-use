@@ -454,6 +454,8 @@ export class Computer {
 
   /** The foreground window as of the model's latest look at the screen. */
   private seen: WindowInfo | undefined
+  /** The last wait found the work window closed or behind the user's: the next blind input is held once. */
+  private leftBehind: { win: WindowInfo; gone: boolean } | undefined
   /** Snapshot of the foreground window geometry captured during the latest screenshot/marks look. */
   private lastShotWindow: { hwnd: number; pid: number; exe: string; title: string; x: number; y: number; width: number; height: number } | undefined
   /** Most recent Set-of-Marks element list so `target: "#12"` resolves directly until the screen mutates. */
@@ -1334,6 +1336,49 @@ export class Computer {
     return presses
   }
 
+  /** The window a wait is watching (the work window in quiet / background modes), if it is the user's app rather than DSH or a shell overlay. */
+  private async watchedWindow(): Promise<WindowInfo | undefined> {
+    const win = (this.isQuiet() ? await this.workWindow().catch(() => undefined) : undefined) ?? await this.foreground().catch(() => undefined)
+    if (!win || isHostWindow(win) || isTransientShell(win) || win.exe.toLowerCase() === 'explorer.exe') return undefined
+    return win
+  }
+
+  /** Whether `win` is still open; undefined when that cannot be told. */
+  private async alive(win: WindowInfo): Promise<boolean | undefined> {
+    const res = await this.helper.call<{ alive?: boolean } | null>('window_alive', { hwnd: win.hwnd, pid: win.pid }, 2000).catch(() => null)
+    return typeof res?.alive === 'boolean' ? res.alive : undefined
+  }
+
+  /**
+   * The window the agent was working in closed while it waited (the user shut
+   * the app or the browser): say so plainly, so the next step does not click
+   * where it used to be.
+   */
+  private async goneNote(win: WindowInfo | undefined): Promise<string> {
+    if (!win || await this.alive(win) !== false) return ''
+    return ` The window you were working in (${win.exe} "${win.title.slice(0, 60)}") was closed while you waited, most likely by the user. `
+      + 'Do not act on where it was: the screenshot shows what is there now. If the task still needs it, reopen it (open_application, or browser open) and check what state it comes back in; '
+      + 'if the user may have closed it on purpose, ask them before continuing.'
+  }
+
+  /**
+   * The user brought another app to the front while the agent waited (to answer
+   * a message, look something up): the work window is still open but behind it,
+   * and the next click or key would land in the user's window. Say which one.
+   */
+  private async focusNote(win: WindowInfo | undefined): Promise<string> {
+    if (!win || this.isQuiet()) return ''
+    const fg = await this.foreground().catch(() => undefined)
+    if (!fg || fg.hwnd === win.hwnd) return ''
+    // The same app's own dialog or popup is not the user switching away; another
+    // top-level window of it (a second browser window) is.
+    if (fg.pid === win.pid && (fg.className !== win.className || fg.className === '#32770')) return ''
+    if (isHostWindow(fg) || isTransientShell(fg)) return ''
+    if (await this.alive(win) === false) return ''
+    return ` While you waited the user switched to another window (${fg.exe} "${fg.title.slice(0, 60)}"); the window you were working in (${win.exe} "${win.title.slice(0, 60)}") is still open behind it. `
+      + "The screenshot shows the user's window, not yours: do not click or type into it. If the user is still busy there, wait or ask them; once they are done, bring your window back (open_application or click its taskbar button) and check its state before continuing."
+  }
+
   /** wait with `until`: done as soon as the window or control is there (or gone), or the user clicks "跳过等待". */
   private async waitUntil(input: ActionInput, signal: AbortSignal, wait?: WaitHandle): Promise<string> {
     const waitSignal = wait?.signal ?? signal
@@ -1405,6 +1450,11 @@ export class Computer {
       if (signal.aborted) throw new Error('Cancelled.')
       if (wait?.skipped()) return skipMsg()
       const found = await present()
+      // The window whose text it reads went away: that text will never come.
+      if (found === undefined && textWindow) {
+        const gone = await this.goneNote(textWindow)
+        if (gone) return `Stopped waiting for text "${subject}" after ${((Date.now() - started) / 1000).toFixed(1)}s.${gone}`
+      }
       if (wait?.controlStopped()) throw new Error(CONTROL_STOPPED_MESSAGE)
       if (signal.aborted) throw new Error('Cancelled.')
       if (wait?.skipped()) return skipMsg()
@@ -1541,6 +1591,21 @@ export class Computer {
         return {
           text: `Not done: since your last look the foreground window changed to ${changed.exe} ("${changed.title.slice(0, 60)}") without you acting, most likely the user opened it. ${action} was NOT performed.${userNotes}\nLook at the new screenshot and decide whether to continue there, switch back, or ask the user.`,
           ...(image ? { image } : {}),
+          skipped: true,
+        }
+      }
+    }
+    const behind = this.leftBehind
+    if (behind && action !== 'wait') this.leftBehind = undefined
+    if (behind && !quiet && INPUT.has(action) && action !== 'ui_action') {
+      const fg = await this.foreground().catch(() => undefined)
+      if (behind.gone || !fg || fg.hwnd !== behind.win.hwnd) {
+        const there = fg && !isHostWindow(fg) ? `${fg.exe} ("${fg.title.slice(0, 60)}")` : 'whatever window is there now'
+        const what = behind.gone ? 'was closed' : 'is behind the window the user switched to'
+        return {
+          text: `Not done: ${action} was NOT performed. Your last wait reported that the window you were working in (${behind.win.exe} "${behind.win.title.slice(0, 60)}") ${what}, so this ${action} would land in ${there}. `
+            + 'If that is really where you mean to act, look at the screenshot and repeat it; otherwise reopen or switch back to your window first, or ask the user.',
+          ...(call.vision ? { image: await this.screenshot() } : {}),
           skipped: true,
         }
       }
@@ -1829,23 +1894,30 @@ export class Computer {
           if (wait?.ready) await wait.ready
           if (input.until) return { text: await this.waitUntil(input, call.signal, wait) }
           const seconds = Math.min(30, Math.max(0, Number(input.duration ?? 1) || 0))
+          const watched = await this.watchedWindow()
           const res = await this.waitForQuiet(seconds * 1000, call.signal, wait)
+          const gone = await this.goneNote(watched)
+          this.leftBehind = gone && watched ? { win: watched, gone: true } : undefined
+          if (gone) return { text: `Waited ${(res.ms / 1000).toFixed(1)}s.${gone}` }
+          const moved = await this.focusNote(watched)
+          if (moved && watched) this.leftBehind = { win: watched, gone: false }
+          const said = (text: string): { text: string } => ({ text: text + moved })
           if (res.skipped) {
-            return { text: `Wait skipped early by the user after ${(res.ms / 1000).toFixed(1)}s — inspect the new screenshot and continue now.` }
+            return said(`Wait skipped early by the user after ${(res.ms / 1000).toFixed(1)}s — inspect the new screenshot and continue now.`)
           }
           if (res.checkpoint === true && res.changed === true) {
-            return { text: `Waited ${(res.ms / 1000).toFixed(1)}s (screen updated — progress checkpoint while still changing; act now if ready, or wait again if still loading).` }
+            return said(`Waited ${(res.ms / 1000).toFixed(1)}s (screen updated — progress checkpoint while still changing; act now if ready, or wait again if still loading).`)
           }
           if (res.checkpoint === true && res.changed === false) {
-            return { text: `Waited ${(res.ms / 1000).toFixed(1)}s (no major visual change yet — check the screenshot; act if already ready, or wait again).` }
+            return said(`Waited ${(res.ms / 1000).toFixed(1)}s (no major visual change yet — check the screenshot; act if already ready, or wait again).`)
           }
           if (res.changed === true && res.ms < seconds * 1000 - 200) {
-            return { text: `Waited ${(res.ms / 1000).toFixed(1)}s (screen updated and settled).` }
+            return said(`Waited ${(res.ms / 1000).toFixed(1)}s (screen updated and settled).`)
           }
           if (res.changed === false && seconds >= 4) {
-            return { text: `Waited ${seconds}s (no major visual change detected).` }
+            return said(`Waited ${seconds}s (no major visual change detected).`)
           }
-          return { text: res.ms < seconds * 1000 - 200 ? `Waited ${(res.ms / 1000).toFixed(1)}s (the screen settled early).` : `Waited ${seconds}s.` }
+          return said(res.ms < seconds * 1000 - 200 ? `Waited ${(res.ms / 1000).toFixed(1)}s (the screen settled early).` : `Waited ${seconds}s.`)
         } finally {
           wait?.done()
         }

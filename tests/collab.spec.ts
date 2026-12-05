@@ -517,3 +517,44 @@ describe('the user brings another window to the front during a wait', () => {
     expect(res.text).not.toMatch(/switched to another window/)
   })
 })
+
+describe('a coordinate click just off a small control', () => {
+  const tiny = { role: 'Button', name: '·', x: 890, y: 856, width: 28, height: 24, enabled: true }
+  const clickAt = (t: ReturnType<typeof setup>) => t.helper.calls.filter(c => c.cmd === 'click').map(c => c.args as { x: number; y: number }).at(-1)
+
+  it('goes to the control when it lands on bare background next to it', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.window_at = WIN
+    t.helper.extra.foreground = WIN
+    t.helper.extra.ui_point_probe = (a: { x: number; y: number }) => ({ hit: { role: 'Pane', name: '', x: 0, y: 0, width: 2000, height: 1400 }, clickable: false, near: [{ ...tiny, x: a.x + 4, y: a.y - 12 }] })
+    const res = await t.run('computer', { action: 'left_click', coordinate: [400, 400] })
+    const probe = t.helper.calls.find(c => c.cmd === 'ui_point_probe')!.args as { x: number; y: number }
+    expect(clickAt(t)).toMatchObject({ x: probe.x + 4 + 14, y: probe.y - 12 + 12 })
+    expect(res.text).toMatch(/off Button "·" on bare background, so the click went to its centre/)
+  })
+
+  it('leaves a click on text alone', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.window_at = WIN
+    t.helper.extra.foreground = WIN
+    t.helper.extra.ui_point_probe = (a: { x: number; y: number }) => ({ hit: { role: 'Text', name: '尺寸', x: a.x - 10, y: a.y - 10, width: 40, height: 20 }, clickable: false, near: [{ ...tiny, x: a.x + 4, y: a.y }] })
+    const res = await t.run('computer', { action: 'left_click', coordinate: [400, 400] })
+    const probe = t.helper.calls.find(c => c.cmd === 'ui_point_probe')!.args as { x: number; y: number }
+    expect(clickAt(t)).toMatchObject({ x: probe.x, y: probe.y })
+    expect(res.text).not.toMatch(/centre/)
+  })
+
+  it('does not guess between two controls in reach', async () => {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.window_at = WIN
+    t.helper.extra.foreground = WIN
+    t.helper.extra.ui_point_probe = (a: { x: number; y: number }) => ({ hit: { role: 'Pane', name: '', x: 0, y: 0, width: 2000, height: 1400 }, clickable: false,
+      near: [{ ...tiny, x: a.x + 4, y: a.y }, { ...tiny, name: '×', x: a.x - 32, y: a.y }] })
+    await t.run('computer', { action: 'left_click', coordinate: [400, 400] })
+    const probe = t.helper.calls.find(c => c.cmd === 'ui_point_probe')!.args as { x: number; y: number }
+    expect(clickAt(t)).toMatchObject({ x: probe.x, y: probe.y })
+  })
+})

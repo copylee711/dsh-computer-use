@@ -34,6 +34,8 @@ This bench drives the real stack: the C# helper, the koffi fast path, the overla
 - `toInput`: the time from the tool call until the press reached the page
 - `total`: the tool's total time, including settle and screenshot
 
+Three cases (`偏左 btn-14`, `偏下 btn-14`, `偏上 btn-24`) aim a few pixels off a small button on purpose, the way a model reading a downscaled screenshot misses: they pass only if the click is snapped onto the button. They leave the landing error out of the median.
+
 It takes about a minute.
 
 ## Wait bench: how soon a finished page is handed back

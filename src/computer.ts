@@ -300,6 +300,13 @@ export const MAX_SETTLE_MS = 2500
 const REPEAT_WINDOW_MS = 2 * 60_000
 const REPEAT_RADIUS_PX = 24
 
+/** Near-miss snapping: how far (screenshot pixels) a click may land off a small control and still go to it. */
+const SNAP_MODEL_PX = 8
+/** Only controls up to this many snap radii across (about 64 screenshot pixels) are small enough to snap to. */
+const SNAP_MAX_SIZE = 8
+/** What a near-miss may land on: bare page or window background, never text or a field. */
+const SNAP_FROM = new Set(['Pane', 'Group', 'Document', 'Custom'])
+
 function displayKey(display: Display): string {
   return `${display.x},${display.y},${display.width},${display.height}`
 }
@@ -1250,6 +1257,37 @@ export class Computer {
     }
   }
 
+  /**
+   * A coordinate click that lands on bare background a few pixels from one small
+   * control (a 14 px icon button, a radio dot) was almost surely meant for it: the
+   * model's estimate from a downscaled screenshot is off by a few pixels. Move the
+   * click to that control's centre. Text, fields and large controls are never
+   * snapped to, and nothing moves when two controls are in reach.
+   */
+  private async snapToSmall(
+    h: HelperLike,
+    p: Point,
+    coordinate: readonly number[],
+    win: WindowInfo,
+  ): Promise<{ point: Point; note: string } | undefined> {
+    const step = await this.point([coordinate[0]! + SNAP_MODEL_PX, coordinate[1]!]).catch(() => undefined)
+    const radius = Math.max(6, Math.min(40, step ? Math.abs(step.x - p.x) : 12))
+    type Box = { role: string; name: string; x: number; y: number; width: number; height: number; enabled?: boolean }
+    const res = await h.call<{ hit?: Box; clickable?: boolean; near?: Box[] } | null>('ui_point_probe', { x: p.x, y: p.y, radius, hwnd: win.hwnd }, 1500).catch(() => null)
+    if (!res?.hit || res.clickable !== false || !SNAP_FROM.has(res.hit.role)) return undefined
+    const gap = (b: Box): number => Math.hypot(Math.max(b.x - p.x, 0, p.x - (b.x + b.width)), Math.max(b.y - p.y, 0, p.y - (b.y + b.height)))
+    const reach = (res.near ?? []).filter(b => b.enabled !== false && b.role !== 'Edit' && b.width > 0 && b.height > 0
+      && Math.max(b.width, b.height) <= radius * SNAP_MAX_SIZE && gap(b) <= radius)
+      .sort((a, b) => gap(a) - gap(b))
+    // One in reach, or one clearly nearer than the next (the dot right beside a "×").
+    if (reach.length === 0 || (reach.length > 1 && !(gap(reach[0]!) <= radius / 2 && gap(reach[0]!) * 2 < gap(reach[1]!)))) return undefined
+    const b = reach[0]!
+    const point = { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) }
+    const m = await this.toModel(point)
+    const off = Math.round(gap(b) * SNAP_MODEL_PX / radius)
+    return { point, note: ` The point was ${off || 1} px off ${b.role}${b.name ? ` "${b.name.slice(0, 40)}"` : ''} on bare background, so the click went to its centre (${m.x}, ${m.y}).` }
+  }
+
   /** The point an action aims at: a named control, a coordinate, or nothing (the cursor). */
   private async aim(input: ActionInput, call: CallContext): Promise<{ point: Point | undefined; label: string; named?: { window: WindowInfo; element: UiElement; point: Point } }> {
     if (typeof input.target === 'string' && input.target.trim() !== '') {
@@ -2003,7 +2041,12 @@ export class Computer {
           }
         }
         if (named) p = await this.namedClickPoint(call, input.target!, named)
-        const labelCoord = input.coordinate
+        let snapNote = ''
+        if (!named && p && input.coordinate && hitWin && !this.isQuiet(call.session)) {
+          const snapped = await this.snapToSmall(h, p, input.coordinate, hitWin)
+          if (snapped) { p = snapped.point; snapNote = snapped.note }
+        }
+        const labelCoord = input.coordinate && !snapNote
           ? { labelX: Math.round(input.coordinate[0]!), labelY: Math.round(input.coordinate[1]!) }
           : p ? await this.toModel(p).then(m => ({ labelX: m.x, labelY: m.y })) : {}
         const tClick = Date.now()
@@ -2031,7 +2074,7 @@ export class Computer {
         const repeat = this.noteClick(clickedAt, clickRes?.repeat, 'physical', { session: call.session, ...(clickHwnd !== undefined ? { hwnd: clickHwnd } : {}) })
         const repeatHint = repeat >= 3 ? ` (same spot clicked ${repeat} times — screenshot before clicking again)` : ''
         const fallbackNote = retryAfterUia ? ' (physical click after prior UIA invoke at same spot)' : ''
-        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${pointedControl}${fallbackNote}${repeatHint}` }
+        return { text: `${action.replace('_', ' ')}${label}${modifiers.length ? ` holding ${input.modifiers ?? input.text}` : ''}.${snapNote}${pointedControl}${fallbackNote}${repeatHint}` }
       }
       case 'left_click_drag': {
         const from = await this.point(input.start_coordinate, 'start_coordinate')

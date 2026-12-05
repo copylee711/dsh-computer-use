@@ -91,7 +91,8 @@ async function click(name, win, id, { action = 'left_click', expect, fx, fy } = 
   const hitId = ev?.t
   const path = /Invoked|in background/.test(res.text) ? 'uia' : /Uncertain/.test(res.text) ? 'uncertain' : 'pointer'
   // A UIA invoke fires a click with no pointer position: there is no landing point to measure.
-  const errPx = ev && path === 'pointer' ? Math.round(Math.hypot((ev.x - (r[0] + r[2] * (fx ?? 0.5))) * w.dpr, (ev.y - (r[1] + r[3] * (fy ?? 0.5))) * w.dpr)) : undefined
+  const offTarget = [fx, fy].some(f => f !== undefined && (f < 0 || f > 1))
+  const errPx = ev && path === 'pointer' && !offTarget ? Math.round(Math.hypot((ev.x - (r[0] + r[2] * (fx ?? 0.5))) * w.dpr, (ev.y - (r[1] + r[3] * (fy ?? 0.5))) * w.dpr)) : undefined
   let ok = hitId === id
   if (expect) ok = ok && Boolean(await lab.waitFor(expect, 2000))
   results.push({ name, ok, hit: hitId, errPx, size: `${Math.round(p.w)}x${Math.round(p.h)}`, toInput: ev ? ev.ts - res.t0 : undefined, total: res.ms, path, trusted: ev?.trusted, error: res.error, note: res.error ? undefined : res.text.split('\n')[0].slice(0, 90) })
@@ -122,6 +123,10 @@ const SCENARIOS = {
   },
   async sizes() {
     for (const id of ['btn-80', 'btn-40', 'btn-24', 'btn-14']) await click(`按钮 ${id}`, 'main', id)
+    // Near misses, as a model aiming from a downscaled screenshot makes them: just off a small button.
+    await click('偏左 btn-14', 'main', 'btn-14', { fx: -0.15 })
+    await click('偏下 btn-14', 'main', 'btn-14', { fy: 1.35 })
+    await click('偏上 btn-24', 'main', 'btn-24', { fy: -0.3 })
   },
   async form() {
     await click('复选框', 'main', 'check-1', { expect: () => lab.state['check-1'] === true })

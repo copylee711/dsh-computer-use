@@ -1130,6 +1130,99 @@ namespace DshComputerUse
             return d;
         }
 
+        static bool IsClickable(ControlType ct)
+        {
+            return ct == ControlType.Button || ct == ControlType.CheckBox || ct == ControlType.RadioButton
+                || ct == ControlType.MenuItem || ct == ControlType.TabItem || ct == ControlType.Hyperlink
+                || ct == ControlType.ListItem || ct == ControlType.TreeItem || ct == ControlType.SplitButton
+                || ct == ControlType.ComboBox || ct == ControlType.Edit;
+        }
+
+        /** The clickable control at or just above a hit element (a link's text run, a button's label). */
+        static AutomationElement ClickableAt(AutomationElement el)
+        {
+            for (int i = 0; el != null && i < 3; i++)
+            {
+                var ct = el.Current.ControlType;
+                if (IsClickable(ct)) return el;
+                if (ct == ControlType.Window || ct == ControlType.Document || ct == ControlType.Pane) return null;
+                el = TreeWalker.ControlViewWalker.GetParent(el);
+            }
+            return null;
+        }
+
+        static Dictionary<string, object> Describe(AutomationElement el)
+        {
+            var b = el.Current.BoundingRectangle;
+            var d = new Dictionary<string, object>();
+            d["role"] = el.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+            string n = (el.Current.Name ?? "").Trim();
+            d["name"] = n.Length > 60 ? n.Substring(0, 60) : n;
+            d["x"] = (int)b.X; d["y"] = (int)b.Y; d["width"] = (int)b.Width; d["height"] = (int)b.Height;
+            d["enabled"] = el.Current.IsEnabled;
+            return d;
+        }
+
+        /**
+         * What a click at physical (x, y) would hit, and, when that is not a clickable
+         * control, the clickable controls whose edge is within `radius` px: probed by hit
+         * tests on two rings around the point, so only what is really on top there counts.
+         */
+        public static object PointProbe(Dictionary<string, object> r)
+        {
+            int x = Args.Int(r, "x", 0), y = Args.Int(r, "y", 0);
+            int radius = Math.Max(2, Math.Min(40, Args.Int(r, "radius", 12)));
+            long expectedHwnd = Args.Has(r, "hwnd") ? Convert.ToInt64(r["hwnd"]) : 0;
+            var result = new Dictionary<string, object>();
+            var near = new List<object>();
+            var worker = new Thread(delegate ()
+            {
+                try
+                {
+                    var hit = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                    if (hit == null) return;
+                    if (expectedHwnd != 0)
+                    {
+                        int nh = hit.Current.NativeWindowHandle;
+                        for (var el = hit; nh == 0 && el != null; el = TreeWalker.ControlViewWalker.GetParent(el)) nh = el.Current.NativeWindowHandle;
+                        IntPtr root = nh != 0 ? Native.GetAncestor(new IntPtr(nh), 2) : IntPtr.Zero;
+                        if (root != IntPtr.Zero && root.ToInt64() != expectedHwnd) { result["otherWindow"] = true; return; }
+                    }
+                    var at = ClickableAt(hit);
+                    if (at != null) { result["hit"] = Describe(at); result["clickable"] = true; return; }
+                    var hd = Describe(hit);
+                    result["hit"] = hd;
+                    result["clickable"] = false;
+                    // Only bare background can be a near miss: text, fields and images were aimed at.
+                    var hct = hit.Current.ControlType;
+                    if (hct != ControlType.Pane && hct != ControlType.Group && hct != ControlType.Document && hct != ControlType.Custom) return;
+                    var seen = new HashSet<string>();
+                    int[] radii = new int[] { (radius + 1) / 2, radius };
+                    foreach (int rr in radii)
+                    {
+                        for (int k = 0; k < 12; k++)
+                        {
+                            double a = Math.PI * 2 * k / 12;
+                            int px = x + (int)Math.Round(rr * Math.Cos(a)), py = y + (int)Math.Round(rr * Math.Sin(a));
+                            var e = AutomationElement.FromPoint(new System.Windows.Point(px, py));
+                            var c = e == null ? null : ClickableAt(e);
+                            if (c == null) continue;
+                            string id = String.Join(",", c.GetRuntimeId());
+                            if (!seen.Add(id)) continue;
+                            near.Add(Describe(c));
+                        }
+                    }
+                }
+                catch (Exception e) { result["error"] = e.Message ?? "uia_error"; }
+            });
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
+            if (!worker.Join(600)) result["timeout"] = true;
+            lock (near) result["near"] = near.ToArray();
+            return result;
+        }
+
         /**
          * Set-of-Marks annotated screenshot: capture the display, draw crisp numbered
          * badges [1..N] over interactive UIA controls of the target window, and return

@@ -325,6 +325,7 @@ namespace DshComputerUse
                 case "password_focus": return Uia.PasswordFocus();
                 case "focused_value": return Uia.FocusedValue(Math.Max(64, Math.Min(20000, Args.Int(r, "maxChars", 4000))));
                 case "ui_point_click": return Uia.ClickAtPoint(r);
+                case "ui_point_probe": return Uia.PointProbe(r);
                 case "act_bg": return Background.Act(r);
                 case "occluded": return Background.Occluded(new IntPtr(Convert.ToInt64(r["hwnd"])));
                 case "desktop_launch": return HiddenDesktop.Launch(r);

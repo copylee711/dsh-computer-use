@@ -484,6 +484,17 @@ namespace DshComputerUse
         readonly int[] oldEx;
         bool active;
 
+        /** How many PassThroughs are open right now; the overlay heals a stuck capsule only at 0. */
+        static int open;
+        public static bool Idle { get { return Thread.VolatileRead(ref open) == 0; } }
+
+        // Style changes run one at a time, in order, on one thread: a restore must never
+        // overtake the change it undoes (both may wait on a busy overlay UI thread).
+        static readonly Queue<KeyValuePair<IntPtr, int>> pending = new Queue<KeyValuePair<IntPtr, int>>();
+        static readonly object gate = new object();
+        static Thread worker;
+        static int applied, queued;
+
         /**
          * The DSH card and our progress card let injected pointer input through,
          * but only the ones that lie under one of `points`: changing a window's
@@ -497,9 +508,11 @@ namespace DshComputerUse
             for (int i = 0; i < hwnds.Length; i++)
             {
                 if (hwnds[i] == IntPtr.Zero || !Native.IsWindow(hwnds[i]) || !Under(hwnds[i], points)) { hwnds[i] = IntPtr.Zero; continue; }
-                oldEx[i] = Native.GetWindowLong(hwnds[i], -20);
+                // Neither window is click-through by design: a TRANSPARENT bit found here is one
+                // an earlier pass left behind, so it is not what to restore to.
+                oldEx[i] = Native.GetWindowLong(hwnds[i], -20) & ~0x20;
+                if (!active) { Interlocked.Increment(ref open); active = true; }
                 SetExStyle(hwnds[i], oldEx[i] | 0x20 | 0x80000); // WS_EX_TRANSPARENT (layered already)
-                active = true;
             }
         }
 
@@ -513,14 +526,68 @@ namespace DshComputerUse
             return false;
         }
 
-        /** SetWindowLong on another thread's window, without waiting more than 200 ms for that thread. */
+        /** Queue SetWindowLong on another thread's window and wait at most 200 ms for it to be applied. */
         static void SetExStyle(IntPtr hwnd, int ex)
         {
-            var t = new Thread(delegate () { try { Native.SetWindowLong(hwnd, -20, ex); } catch (Exception) { } });
-            t.IsBackground = true;
-            t.Start();
-            t.Join(200);
+            int ticket;
+            lock (gate)
+            {
+                pending.Enqueue(new KeyValuePair<IntPtr, int>(hwnd, ex));
+                ticket = ++queued;
+                if (worker == null)
+                {
+                    worker = new Thread(Apply);
+                    worker.IsBackground = true;
+                    worker.Start();
+                }
+                Monitor.PulseAll(gate);
+                var until = Environment.TickCount + 200;
+                while (applied < ticket)
+                {
+                    int left = until - Environment.TickCount;
+                    if (left <= 0) break;
+                    Monitor.Wait(gate, left);
+                }
+            }
         }
+
+        static void Apply()
+        {
+            while (true)
+            {
+                KeyValuePair<IntPtr, int> job;
+                lock (gate)
+                {
+                    while (pending.Count == 0) Monitor.Wait(gate);
+                    job = pending.Dequeue();
+                }
+                try { if (Native.IsWindow(job.Key)) Native.SetWindowLong(job.Key, -20, job.Value); } catch (Exception) { }
+                lock (gate) { applied++; Monitor.PulseAll(gate); }
+            }
+        }
+
+        /**
+         * A capsule or card left click-through (no pass is open, yet the bit is set) would
+         * stop taking the user's clicks for good: clear it. Queued, so it never blocks.
+         */
+        public static void Heal(IntPtr hwnd)
+        {
+            if (!Idle || hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return;
+            int ex = Native.GetWindowLong(hwnd, -20);
+            if ((ex & 0x20) == 0) return;
+            lock (gate)
+            {
+                if (!Idle) return;
+                pending.Enqueue(new KeyValuePair<IntPtr, int>(hwnd, ex & ~0x20));
+                ++queued;
+                if (worker == null) { worker = new Thread(Apply); worker.IsBackground = true; worker.Start(); }
+                Monitor.PulseAll(gate);
+            }
+            Healed++;
+        }
+
+        /** How many times a stuck click-through bit was cleared (diagnostics). */
+        public static int Healed;
 
         public void Dispose()
         {
@@ -528,6 +595,7 @@ namespace DshComputerUse
             Thread.Sleep(60); // let the injected input reach its target first
             for (int i = 0; i < hwnds.Length; i++)
                 if (hwnds[i] != IntPtr.Zero && Native.IsWindow(hwnds[i])) SetExStyle(hwnds[i], oldEx[i]);
+            Interlocked.Decrement(ref open);
         }
     }
 

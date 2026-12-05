@@ -1653,8 +1653,16 @@ namespace DshComputerUse
         /** The user is at the keyboard or mouse, so the agent holds (never in quiet / background modes, where it works beside them). */
         static bool Typing() { return userPauses && unchecked(Environment.TickCount - lastTyping) < idleMs; }
 
+        static int lastHealTick;
+
         static void Tick()
         {
+            if (unchecked(Environment.TickCount - lastHealTick) > 1000)
+            {
+                lastHealTick = Environment.TickCount;
+                PassThrough.Heal(PetHwnd);
+                PassThrough.Heal(CardLayer.Hwnd);
+            }
             if (markActive && DateTime.UtcNow >= markExpiresAt)
             {
                 if (visible && clickTargetEnabled && !petFinished && !paused)

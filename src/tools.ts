@@ -193,6 +193,7 @@ const actionProperties = {
   scroll_amount: { type: 'integer', description: 'Wheel notches (default 3).' },
   duration: { type: 'number', description: 'Seconds for wait / hold_key (with until: the timeout, default 10).' },
   target: { type: 'string', description: 'Instead of coordinate: the visible name of a control in the foreground window or its open menu, e.g. "保存" or "按钮:保存", or a Set-of-Marks badge like "#12" from ui_elements({ marks: true }). Works for controls that were not in your last screenshot; waits up to 3 s for it. With type: clicks the field first.' },
+  label: { type: 'string', description: 'Click: the text/name of what you aim at ("输出PDF"); an off point moves onto it.' },
   operation: { type: 'string', enum: ['invoke', 'focus', 'set_checked', 'expand', 'collapse', 'select', 'set_value'], description: 'ui_action: idempotent native UIA Control Pattern operation to run on target.' },
   checked: { type: 'boolean', description: 'ui_action (set_checked): desired checked state (true = checked, false = unchecked).' },
   value: { type: 'string', description: 'ui_action (set_value): text value to set directly via UIA ValuePattern.' },
@@ -202,7 +203,7 @@ const actionProperties = {
   force: { type: 'boolean', description: 'screenshot / zoom: capture and return a fresh image even when the pixels look identical to your previous view.' },
   detail: { type: 'string', enum: ['high', 'low'], description: 'Screenshot detail: "high" uses full configured resolution; "low" uses a smaller, cheaper image for quick visual confirmation.' },
   replace: { type: 'boolean', description: 'type: select all (Ctrl+A) before entering replacement text.' },
-  feedback: { type: 'string', enum: ['auto', 'state', 'diff', 'screenshot', 'none'], description: 'Post-action feedback: "auto" (default: skips settle/screenshot for verified ui_action, returns screenshot otherwise), "state"/"none" (skip screenshot), "diff" (UIA delta instead of screenshot), "screenshot" (force visual screenshot).' },
+  feedback: { type: 'string', enum: ['auto', 'state', 'diff', 'screenshot', 'none'], description: 'After the action: auto (default; no screenshot after a verified ui_action), state/none (no screenshot), diff (UIA delta), screenshot (always).' },
 } as const
 
 const BATCH_ACTIONS = ACTIONS.filter(action => action !== 'screenshot')

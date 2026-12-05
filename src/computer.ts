@@ -12,7 +12,7 @@ import type { HelperLike } from './helper-client.js'
 import type { ElevatedHelperLike } from './elevated-helper.js'
 import { parseKeys, parseModifiers } from './keys.js'
 import { DesktopLease } from './lease.js'
-import { matchTarget, parseTarget, type UiElement } from './target.js'
+import { matchTarget, normalizeName, parseTarget, type UiElement } from './target.js'
 import { splitBlocks, typingPieces } from './text.js'
 import { UiDiffTracker } from './ui-diff.js'
 import { insideZone, noGoRects, ocrTextIn, strokeBounds, type NoGoZone, type SketchCircle } from './collab.js'
@@ -150,6 +150,8 @@ export interface ActionInput {
   region?: number[]
   /** A control named by what it says, instead of a coordinate. */
   target?: string
+  /** With a coordinate click: the visible text or name of what the model means to hit; a wrong point is moved onto it. */
+  label?: string
   /** ui_action: deterministic UIA Control Pattern operation on `target`. */
   operation?: UiSemanticOperation
   /** ui_action (set_checked): desired idempotent checked state (true/false). */
@@ -876,6 +878,17 @@ export class Computer {
     if (win && s.harnessUrl && isBrowser(win) && win.className !== '#32770') {
       const shared = this.overlay.isRememberedWebWindow(win)
       const tab = await readBrowserTab(this.helper, win, shared)
+      // A browser popup (download bubble, menu, permission prompt) has no address bar: vouch for it with the tab of the browser window it belongs to.
+      if (!shared && (typeof tab?.url !== 'string' || !tab.tab) && !win.title.trim()) {
+        const owner = (await this.windows().catch(() => [] as WindowInfo[]))
+          .find(w => w.pid === win.pid && w.hwnd !== win.hwnd && w.title.trim() && !w.minimized && !w.hidden && isBrowser(w))
+        if (owner) {
+          const ownerShared = this.overlay.isRememberedWebWindow(owner)
+          const ownerTab = await readBrowserTab(this.helper, owner, ownerShared)
+          if (typeof ownerTab?.url === 'string' && ownerTab.tab && !isHarnessAddress(ownerTab.url, s.harnessUrl)
+            && (!ownerShared || this.overlay.isWorkTab(ownerTab.tab))) return undefined
+        }
+      }
       if (isHarnessAddress(tab?.url, s.harnessUrl) || (shared && (!tab?.tab || !this.overlay.isWorkTab(tab.tab))))
         throw new Error('The DeepSeek Harness Web tab is protected. Use open_application with the target URL to open a work tab in the current browser.')
       if (typeof tab?.url !== 'string' || !tab.tab)
@@ -1286,6 +1299,40 @@ export class Computer {
     const m = await this.toModel(point)
     const off = Math.round(gap(b) * SNAP_MODEL_PX / radius)
     return { point, note: ` The point was ${off || 1} px off ${b.role}${b.name ? ` "${b.name.slice(0, 40)}"` : ''} on bare background, so the click went to its centre (${m.x}, ${m.y}).` }
+  }
+
+  /**
+   * The model named what it means to click (`label`). Reading a coordinate off a
+   * downscaled screenshot can be tens of pixels off; the name is not. When the point
+   * is not on that control, find the control by its name (UIA, then OCR) and click
+   * its centre: the nearest one when the name is on screen more than once.
+   */
+  private async aimAtLabel(h: HelperLike, p: Point, label: string, win: WindowInfo): Promise<{ point: Point; note: string } | undefined> {
+    type Box = { role: string; name: string; x: number; y: number; width: number; height: number }
+    const want = normalizeName(label)
+    if (!want) return undefined
+    const probe = await h.call<{ hit?: Box } | null>('ui_point_probe', { x: p.x, y: p.y, radius: 2, hwnd: win.hwnd }, 1500).catch(() => null)
+    const hitName = normalizeName(probe?.hit?.name ?? '')
+    const inside = (b: Box): boolean => p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
+    // On it already (its own name, or a small element that carries the text).
+    if (probe?.hit && hitName.includes(want) && (hitName.length <= want.length * 3 || probe.hit.width * probe.hit.height < 200 * 80)) return undefined
+    const match = await this.find(label, win.hwnd, true).catch(() => undefined)
+    if (!match || match.kind === 'missing') {
+      return { point: p, note: ` No control named "${label.slice(0, 40)}" was found, so the click went to the coordinate as given.` }
+    }
+    const pool = match.kind === 'found' ? [match.element] : match.candidates
+    const dist = (b: Box): number => Math.hypot(Math.max(b.x - p.x, 0, p.x - (b.x + b.width)), Math.max(b.y - p.y, 0, p.y - (b.y + b.height)))
+    const sorted = [...pool].sort((a, b) => dist(a) - dist(b))
+    const best = sorted[0]!
+    if (inside(best)) return undefined
+    // Several on screen: only move when one is clearly the nearest.
+    if (sorted.length > 1 && !(dist(best) * 2 < dist(sorted[1]!))) {
+      return { point: p, note: ` "${label.slice(0, 40)}" is on screen ${sorted.length} times and none is clearly nearest, so the click went to the coordinate as given.` }
+    }
+    const point = { x: Math.round(best.x + best.width / 2), y: Math.round(best.y + best.height / 2) }
+    const [from, to] = await Promise.all([this.toModel(p), this.toModel(point)])
+    const off = Math.round(Math.hypot(to.x - from.x, to.y - from.y))
+    return { point, note: ` Your point (${from.x}, ${from.y}) was not on "${label.slice(0, 40)}"; it is at (${to.x}, ${to.y}), ${off} px away, so the click went there.` }
   }
 
   /** The point an action aims at: a named control, a coordinate, or nothing (the cursor). */
@@ -2043,8 +2090,13 @@ export class Computer {
         if (named) p = await this.namedClickPoint(call, input.target!, named)
         let snapNote = ''
         if (!named && p && input.coordinate && hitWin && !this.isQuiet(call.session)) {
-          const snapped = await this.snapToSmall(h, p, input.coordinate, hitWin)
-          if (snapped) { p = snapped.point; snapNote = snapped.note }
+          const label = typeof input.label === 'string' ? input.label.trim() : ''
+          const aimed = label ? await this.aimAtLabel(h, p, label, hitWin) : undefined
+          if (aimed) { p = aimed.point; snapNote = aimed.note }
+          else {
+            const snapped = await this.snapToSmall(h, p, input.coordinate, hitWin)
+            if (snapped) { p = snapped.point; snapNote = snapped.note }
+          }
         }
         const labelCoord = input.coordinate && !snapNote
           ? { labelX: Math.round(input.coordinate[0]!), labelY: Math.round(input.coordinate[1]!) }

@@ -558,3 +558,47 @@ describe('a coordinate click just off a small control', () => {
     expect(clickAt(t)).toMatchObject({ x: probe.x, y: probe.y })
   })
 })
+
+describe('a coordinate click with a label', () => {
+  const clickAt = (t: ReturnType<typeof setup>) => t.helper.calls.filter(c => c.cmd === 'click').map(c => c.args as { x: number; y: number }).at(-1)
+  const probeAt = (t: ReturnType<typeof setup>) => t.helper.calls.find(c => c.cmd === 'ui_point_probe')!.args as { x: number; y: number }
+  const pane = { role: 'Pane', name: '', x: 0, y: 0, width: 2000, height: 1400 }
+  const button = { role: 'Button', name: '输出PDF', width: 120, height: 40, enabled: true, clickable: true }
+  async function ready() {
+    const t = setup()
+    await t.overlay.begin(t.agent, 'working')
+    t.helper.extra.window_at = WIN
+    t.helper.extra.foreground = WIN
+    return t
+  }
+
+  it('moves an off point onto the named control', async () => {
+    const t = await ready()
+    t.helper.extra.ui_point_probe = { hit: pane, clickable: false, near: [] }
+    t.helper.extra.ui_find = () => { const p = probeAt(t); return { ...WIN, elements: [{ ...button, x: p.x - 40, y: p.y + 60 }] } }
+    const res = await t.run('computer', { action: 'left_click', coordinate: [400, 400], label: '输出PDF' })
+    const p = probeAt(t)
+    expect(clickAt(t)).toMatchObject({ x: p.x - 40 + 60, y: p.y + 60 + 20 })
+    expect(res.text).toMatch(/was not on "输出PDF"; it is at .* so the click went there/)
+  })
+
+  it('leaves a point that is already on it', async () => {
+    const t = await ready()
+    t.helper.extra.ui_point_probe = (a: { x: number; y: number }) => ({ hit: { ...button, x: a.x - 10, y: a.y - 10 }, clickable: true, near: [] })
+    const res = await t.run('computer', { action: 'left_click', coordinate: [400, 400], label: '输出PDF' })
+    const p = probeAt(t)
+    expect(clickAt(t)).toMatchObject({ x: p.x, y: p.y })
+    expect(t.helper.calls.some(c => c.cmd === 'ui_find')).toBe(false)
+    expect(res.text).not.toMatch(/went there/)
+  })
+
+  it('clicks the coordinate as given when no control has that name', async () => {
+    const t = await ready()
+    t.helper.extra.ui_point_probe = { hit: pane, clickable: false, near: [] }
+    t.helper.extra.ui_find = { ...WIN, elements: [] }
+    const res = await t.run('computer', { action: 'left_click', coordinate: [400, 400], label: '输出PDF' })
+    const p = probeAt(t)
+    expect(clickAt(t)).toMatchObject({ x: p.x, y: p.y })
+    expect(res.text).toMatch(/No control named "输出PDF" was found/)
+  })
+})

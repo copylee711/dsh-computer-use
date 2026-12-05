@@ -36,6 +36,8 @@ This bench drives the real stack: the C# helper, the koffi fast path, the overla
 
 Three cases (`偏左 btn-14`, `偏下 btn-14`, `偏上 btn-24`) aim a few pixels off a small button on purpose, the way a model reading a downscaled screenshot misses: they pass only if the click is snapped onto the button. They leave the landing error out of the median.
 
+Two more (`远偏 label 确定`, `远偏 label 表单`) aim 50 to 90 px off a button and a tab, with the `label` the model would pass: they pass only if the click is moved onto the control with that name.
+
 It takes about a minute.
 
 ## Wait bench: how soon a finished page is handed back

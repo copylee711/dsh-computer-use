@@ -79,13 +79,13 @@ async function act(input) {
 }
 
 /** Click a lab target the way the model would (screenshot coordinates) and grade it. */
-async function click(name, win, id, { action = 'left_click', expect, fx, fy } = {}) {
+async function click(name, win, id, { action = 'left_click', expect, fx, fy, label } = {}) {
   const p = physical(win, id, fx, fy)
   if (!p) { results.push({ name, ok: false, why: `target ${id} not visible` }); return }
   const w = lab.windows[win]
   const r = [...w.rects[id]] // where the target was when we aimed (clicking may move it)
   const from = lab.events.length
-  const res = await act({ action, coordinate: await model(p) })
+  const res = await act({ action, coordinate: await model(p), ...(label ? { label } : {}) })
   const downKind = action === 'right_click' ? 'contextmenu' : 'mousedown'
   const ev = await lab.waitFor(() => lab.since(from, e => e.win === win && (e.kind === downKind || e.kind === 'click'))[0], 1500)
   const hitId = ev?.t
@@ -127,6 +127,10 @@ const SCENARIOS = {
     await click('偏左 btn-14', 'main', 'btn-14', { fx: -0.15 })
     await click('偏下 btn-14', 'main', 'btn-14', { fy: 1.35 })
     await click('偏上 btn-24', 'main', 'btn-24', { fy: -0.3 })
+    // A coordinate tens of pixels off, as read off a screenshot, with the label the model saw.
+    await click('远偏 label 确定', 'main', 'btn-80', { fy: 2.2, label: '确定' })
+    await click('远偏 label 表单', 'main', 'tab-forms', { fx: 1.8, fy: 1.6, label: '表单', expect: () => lab.state.tab === 'tab-forms' })
+    await act({ action: 'left_click', coordinate: await model(physical('main', 'tab-feed')) })
   },
   async form() {
     await click('复选框', 'main', 'check-1', { expect: () => lab.state['check-1'] === true })

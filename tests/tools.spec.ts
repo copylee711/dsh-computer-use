@@ -24,6 +24,8 @@ class FakeHelper implements HelperLike {
   failOn = ''
   hit?: typeof CHROME & { elevated?: boolean }
   tab: BrowserTab | null = null
+  /** Per-window tabs, when a test needs a popup and its browser window to differ. */
+  tabs: Record<number, BrowserTab | null> = {}
   acted = false
   /** UI Automation elements the window reports; a function lets a test change them between looks. */
   elements: unknown[] | (() => unknown[]) = []
@@ -39,7 +41,7 @@ class FakeHelper implements HelperLike {
       screenshot: { data: Buffer.from('jpeg').toString('base64'), width: args.outWidth, height: args.outHeight },
       foreground: this.foreground,
       window_at: this.hit ?? this.foreground,
-      browser_tab: this.tab,
+      browser_tab: (args.hwnd as number) in this.tabs ? this.tabs[args.hwnd as number] : this.tab,
       act: { performed: this.acted },
       focus: { focused: true },
       windows: this.windowList ?? [CHROME, HOST],
@@ -223,6 +225,24 @@ describe('browser host and semantic actions', () => {
   it('leaves the browser untouched if the active tab cannot be verified', async () => {
     const t = setup({ mode: 'allow-all', harnessUrl: 'http://127.0.0.1:3080' })
     await expect(t.run('computer', { action: 'key', text: 'ctrl+l' })).rejects.toThrow(/Could not verify the active browser tab/)
+    expect(t.helper.calls.some(c => c.cmd === 'keys')).toBe(false)
+  })
+
+  it('works in a browser popup (download bubble) whose browser window shows an ordinary tab', async () => {
+    const t = setup({ mode: 'allow-all', harnessUrl: 'http://127.0.0.1:3080' })
+    t.helper.foreground = { ...CHROME, hwnd: 78, title: '', x: 2000, y: 100, width: 400, height: 300, maximized: false }
+    t.helper.windowList = [CHROME, HOST]
+    t.helper.tabs = { 78: null, 11: { url: 'https://jw.example.edu/report', tab: 'work' } }
+    await t.run('computer', { action: 'key', text: 'Escape' })
+    expect(t.helper.calls.filter(c => c.cmd === 'keys')).toHaveLength(1)
+  })
+
+  it('still refuses a browser popup over the DeepSeek Harness tab', async () => {
+    const t = setup({ mode: 'allow-all', harnessUrl: 'http://127.0.0.1:3080' })
+    t.helper.foreground = { ...CHROME, hwnd: 78, title: '', x: 2000, y: 100, width: 400, height: 300, maximized: false }
+    t.helper.windowList = [CHROME, HOST]
+    t.helper.tabs = { 78: null, 11: { url: '127.0.0.1:3080/chat', tab: 'host-tab' } }
+    await expect(t.run('computer', { action: 'key', text: 'Escape' })).rejects.toThrow(/Could not verify the active browser tab/)
     expect(t.helper.calls.some(c => c.cmd === 'keys')).toBe(false)
   })
 

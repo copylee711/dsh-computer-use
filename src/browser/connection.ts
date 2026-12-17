@@ -105,10 +105,25 @@ export class PipeConnection extends MessageConnection {
     })
     input.on('close', () => this.closedByPeer())
     input.on('error', () => this.closedByPeer())
+    // A write error (EPIPE when the browser closed its end) and a closed
+    // writable both mean the pipe is gone; without these listeners an emitted
+    // error crashes the host as an uncaught exception.
+    out.on('error', () => this.closedByPeer())
+    out.on('close', () => this.closedByPeer())
   }
 
   protected write(message: Record<string, unknown>): void {
-    this.out.write(`${JSON.stringify(message)}\0`)
+    const out = this.out as NodeJS.WritableStream & { destroyed?: boolean; writableEnded?: boolean; writable?: boolean }
+    if (this.closed || out.destroyed || out.writableEnded || out.writable === false) {
+      this.closedByPeer()
+      throw new Error('The browser connection is closed.')
+    }
+    try {
+      this.out.write(`${JSON.stringify(message)}\0`)
+    } catch (error) {
+      this.closedByPeer()
+      throw error
+    }
   }
 
   close(): void {

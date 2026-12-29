@@ -68,7 +68,7 @@ export function parentSessionChain(agent: AgentLineageLike | undefined, registry
 
     if (!parentId && registry?.list && registry.isOwnedBy) {
       const currentId: string = current.id ?? current.session.id
-      const isOwnedBy = registry.isOwnedBy
+      const isOwnedBy = registry.isOwnedBy.bind(registry)
       const owner: AgentLineageLike | undefined = registry.list().find(candidate => candidate !== current && isOwnedBy(currentId, candidate))
       if (owner) {
         parentAgent = owner

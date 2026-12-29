@@ -57,6 +57,18 @@ describe('SessionGate (#14)', () => {
     expect(reloaded.isEnabled('s1')).toBe(false)
   })
 
+  it('preserves the registry receiver when resolving runtime ownership', () => {
+    const parent = { session: { id: 'parent', header: { parentSession: 'root' } } }
+    const child = { id: 'child-agent', session: { id: 'child-session' } }
+    class Registry implements AgentRegistryLike {
+      readonly store = new Map([[child.id, parent]])
+      list() { return [child, parent] }
+      isOwnedBy(id: string, owner: AgentLineageLike) { return this.store.get(id) === owner }
+    }
+
+    expect(parentSessionChain(child, new Registry())).toEqual(['parent', 'root'])
+  })
+
   it('inherits ancestor decisions for subagents and forks while allowing explicit child overrides', () => {
     const root: AgentLineageLike = { id: 'root', session: { id: 'root' } }
     const child: AgentLineageLike = { id: 'child', session: { id: 'child', header: { parentSession: 'root' } } }
